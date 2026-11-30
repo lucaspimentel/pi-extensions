@@ -801,7 +801,12 @@ test("an out-of-band config write during the open dialog is absorbed by the post
 });
 
 test("a config write after the post-dialog snapshot fails closed at the signature revalidation", async (t) => {
-	assert.equal(existsSync("/usr/bin/setsid"), true, "the deterministic race window needs setsid");
+	if (!existsSync("/usr/bin/setsid")) {
+		// The window below is held open by a setsid'd grandchild (its own
+		// session, the child's stdio pipe kept open); nothing else pins it.
+		t.skip("the deterministic race window needs setsid");
+		return;
+	}
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();

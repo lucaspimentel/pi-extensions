@@ -8,7 +8,7 @@
 // Run: node --test tests/guard-shell-hints.test.mts
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -157,7 +157,9 @@ test("unmountedPathCandidates returns [] without mount data", () => {
 });
 
 test("unmountedPathCandidates flags a workspace symlink resolving outside the mounts", () => {
-	const base = mkdtempSync(path.join(os.tmpdir(), "guard-hints-"));
+	// Canonicalize the temp root: the mounts below are compared against host
+	// realpaths, and macOS resolves os.tmpdir() through /private.
+	const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "guard-hints-")));
 	try {
 		const ws = path.join(base, "ws");
 		mkdirSync(ws);

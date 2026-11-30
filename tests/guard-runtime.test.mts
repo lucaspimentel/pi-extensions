@@ -5,6 +5,8 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, existsSync, writeFileSync
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { GuardRuntime, validateReadGrant, type WorkerController } from "../extensions/guard/runtime.ts";
+import { RESERVED_MOUNTPOINTS } from "../extensions/guard/sandbox/bwrap.ts";
+import { realpathOrSelf } from "../extensions/guard/sandbox/launcher.ts";
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
 import type { PolicyState } from "../extensions/guard/policy/decision.ts";
 import type { SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
@@ -301,7 +303,16 @@ test("read grants reject hard exclusions and their covering directories", (t) =>
 	mkdirSync(readable);
 	assert.throws(() => validateReadGrant(home, "/different-workspace", home), /hard-excluded/);
 	assert.throws(() => validateReadGrant(join(home, ".ssh"), "/different-workspace", home), /hard-excluded/);
-	assert.throws(() => validateReadGrant(readable, "/different-workspace", home), /reserved sandbox mount/);
+	// A reserved sandbox mountpoint is refused end to end. The harness tmpdir is
+	// a second, deeper case: reserved mountpoints are matched on the RESOLVED
+	// path, so it only qualifies where TMPDIR is itself reserved (Linux /tmp;
+	// macOS resolves TMPDIR to /private/var).
+	const reservedRoot = RESERVED_MOUNTPOINTS.find((m) => existsSync(m) && realpathOrSelf(m) === m);
+	assert.ok(reservedRoot, "the host must expose a reserved mountpoint that resolves to itself");
+	assert.throws(() => validateReadGrant(reservedRoot!, "/different-workspace", home), /reserved sandbox mount/);
+	if (RESERVED_MOUNTPOINTS.some((m) => readable === m || readable.startsWith(`${m}/`))) {
+		assert.throws(() => validateReadGrant(readable, "/different-workspace", home), /reserved sandbox mount/);
+	}
 	const external = realpathSync(mkdtempSync(join(homedir(), ".guard-grant-test-")));
 	t.after(() => rmSync(external, { recursive: true, force: true }));
 	assert.equal(validateReadGrant(external, "/different-workspace", home), external);

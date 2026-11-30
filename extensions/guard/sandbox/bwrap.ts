@@ -222,6 +222,11 @@ export interface BwrapContext {
 	/** Final allowlisted environment. */
 	env: Record<string, string>;
 	cwd: string;
+	/**
+	 * Merged-/usr host layout. Undefined probes the host, which is what every
+	 * launch does; tests set it so both layouts are asserted wherever they run.
+	 */
+	mergedUsr?: boolean;
 }
 
 /** Reject overlay option paths that cannot be encoded in the option string. */
@@ -303,7 +308,7 @@ export function buildBwrapArgs(spec: LaunchSpec, ctx: BwrapContext): string[] {
 		"/usr",
 	];
 
-	if (mergedUsrLayout()) {
+	if (ctx.mergedUsr ?? mergedUsrLayout()) {
 		args.push(
 			"--symlink", "usr/bin", "/bin",
 			"--symlink", "usr/lib", "/lib",

@@ -188,10 +188,13 @@ spec = importlib.util.spec_from_file_location("worker", sys.argv[1])
 w = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(w)
 
-# parse_mounted_prefixes: real /proc on Linux; root "/" excluded.
-prefixes = w.parse_mounted_prefixes()
-assert prefixes, "no mountpoints parsed"
-assert "/" not in prefixes
+# parse_mounted_prefixes reads the sandbox's /proc/self/mounts, which only the
+# Linux sandbox provides: the bare interpreter this harness runs in has no
+# /proc on macOS, and the live worker never reaches that state inside bwrap.
+if os.path.exists("/proc/self/mounts"):
+    prefixes = w.parse_mounted_prefixes()
+    assert prefixes, "no mountpoints parsed"
+    assert "/" not in prefixes
 
 # _path_outside_mounts: inside a mount allowed, outside denied.
 assert not w._path_outside_mounts("/usr/lib", ["/usr"])
@@ -199,7 +202,9 @@ assert w._path_outside_mounts("/etc/passwd", ["/usr"])
 assert w._path_outside_mounts("/usrx", ["/usr"]), "prefix must not match partial components"
 
 # Hook + execute_code end to end, with cwd as the only writable location.
-cwd = tempfile.mkdtemp()
+# Canonicalize the fixture: the hook compares resolved paths against the
+# prefix list, and macOS resolves its temp dir through /private.
+cwd = os.path.realpath(tempfile.mkdtemp())
 os.chdir(cwd)
 with open(os.path.join(cwd, "allow.txt"), "w") as fh:
     fh.write("fixture")

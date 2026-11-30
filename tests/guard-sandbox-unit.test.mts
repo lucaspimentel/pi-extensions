@@ -16,7 +16,9 @@ import {
 	defaultCacheRoot,
 	findLibseccomp,
 	launcherCachePath,
+	launcherSourcePath,
 	pruneLauncherCacheSiblings,
+	realpathOrSelf,
 	resolveCompiler,
 	verifyCachePathPermissions,
 } from "../extensions/guard/sandbox/launcher.ts";
@@ -108,7 +110,8 @@ test("cache key changes with source and flags", () => {
 	assert.notEqual(a, b, "different source, different dir");
 	assert.notEqual(a, c, "different flags, different dir");
 	assert.equal(a, launcherCachePath("source-v1", { cacheRoot: root }), "same input, same dir");
-	assert.match(path.basename(a), /^x64-[0-9a-f]{16}$/);
+	// The arch segment defaults to process.arch, so it is not pinned to x64.
+	assert.match(path.basename(a), new RegExp(`^${process.arch}-[0-9a-f]{16}$`));
 	assert.ok(path.dirname(a).endsWith(path.basename(root)));
 });
 
@@ -149,12 +152,34 @@ test("cache path checks refuse foreign ownership and group/world-writable modes"
 	assert.match(modeDiag ?? "", new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
+/**
+ * Plant a cached binary where launcherCachePath looks for it. At a hand-named
+ * version dir the existing-binary check misses and the toolchain diagnostics
+ * preempt the permission refusals under test.
+ */
+function plantCachedLauncher(cacheRoot: string): void {
+	const sourcePath = launcherSourcePath();
+	assert.ok(sourcePath, "the launcher source must sit next to the sandbox modules");
+	const versionDir = launcherCachePath(fs.readFileSync(sourcePath, "utf8"), { cacheRoot });
+	fs.mkdirSync(versionDir, { recursive: true });
+	fs.writeFileSync(path.join(versionDir, "pi-guard-launch"), "#!/bin/sh\n");
+}
+
 test("compileLauncher refuses a group-writable cache root with an existing binary", () => {
 	const root = makeTempDir("guard-unit-refuse-");
-	const versionDir = path.join(root, "x64-deadbeefdeadbeef");
-	fs.mkdirSync(versionDir, { recursive: true });
+	plantCachedLauncher(root);
 	fs.chmodSync(root, 0o775);
-	fs.writeFileSync(path.join(versionDir, "pi-guard-launch"), "#!/bin/sh\n");
+	const r = compileLauncher({ cacheRoot: root });
+	assert.equal(r.ok, false);
+	assert.match(r.diagnostic ?? "", /group or world writable/);
+});
+
+test("compileLauncher refuses a group-writable cache root before it compiles", (skip) => {
+	// The cache-creation path sits behind both toolchain probes; the
+	// existing-binary case above covers the same bad mode without them.
+	if (!hasLibseccomp || !hasCompiler) return skip("the cache-creation check needs libseccomp and a C compiler");
+	const root = makeTempDir("guard-unit-refuse-compile-");
+	fs.chmodSync(root, 0o775);
 	const r = compileLauncher({ cacheRoot: root });
 	assert.equal(r.ok, false);
 	assert.match(r.diagnostic ?? "", /group or world writable/);
@@ -172,9 +197,7 @@ test("runtime dir checks skip POSIX mode verification on Windows", (skip) => {
 
 test("compileLauncher refuses a foreign-owned cache dir (injected stat)", () => {
 	const root = makeTempDir("guard-unit-foreign-");
-	const versionDir = path.join(root, "x64-deadbeefdeadbeef");
-	fs.mkdirSync(versionDir, { recursive: true });
-	fs.writeFileSync(path.join(versionDir, "pi-guard-launch"), "#!/bin/sh\n");
+	plantCachedLauncher(root);
 	const realStat = fs.statSync;
 	const r = compileLauncher({
 		cacheRoot: root,
@@ -188,10 +211,13 @@ test("compileLauncher refuses a foreign-owned cache dir (injected stat)", () => 
 
 test("pruning deletes only siblings older than 7 days", () => {
 	const root = makeTempDir("guard-unit-prune-");
-	const keep = path.join(root, `x64-${"0".repeat(16)}`);
-	const oldSibling = path.join(root, `x64-${"a".repeat(16)}`);
-	const youngSibling = path.join(root, `x64-${"b".repeat(16)}`);
-	const foreignArch = path.join(root, `arm64-${"c".repeat(16)}`);
+	// Pruning only touches siblings of the RUNNING arch, so the fixture follows
+	// process.arch and the other arch carries the never-touched case.
+	const otherArch = process.arch === "x64" ? "arm64" : "x64";
+	const keep = path.join(root, `${process.arch}-${"0".repeat(16)}`);
+	const oldSibling = path.join(root, `${process.arch}-${"a".repeat(16)}`);
+	const youngSibling = path.join(root, `${process.arch}-${"b".repeat(16)}`);
+	const foreignArch = path.join(root, `${otherArch}-${"c".repeat(16)}`);
 	for (const d of [keep, oldSibling, youngSibling, foreignArch]) {
 		fs.mkdirSync(d, { recursive: true });
 		fs.writeFileSync(path.join(d, "marker"), "x");
@@ -630,12 +656,15 @@ test("a timeout override is named in the failure and no partial scan is accepted
 
 test("read-root filter applies reserved, workspace, and nested dedupe rules", () => {
 	const ws = "/home/user/proj";
+	// Reserved mountpoints are matched on the RESOLVED path, so a candidate is
+	// only reserved where its spelling survives realpath: macOS aliases /tmp
+	// and /etc into /private, where they become mountable read roots.
+	const reservedCandidates = ["/usr", "/etc/ssl", "/tmp", "/.guard"];
+	const aliased = reservedCandidates.filter((p) => realpathOrSelf(p) !== p);
+	const stillReserved = reservedCandidates.filter((p) => !aliased.includes(p));
 	const r = filterMountableReadRoots(
 		[
-			"/usr",
-			"/etc/ssl",
-			"/tmp",
-			"/.guard",
+			...reservedCandidates,
 			ws,
 			`${ws}/sub`,
 			"/home/user",
@@ -646,10 +675,10 @@ test("read-root filter applies reserved, workspace, and nested dedupe rules", ()
 		],
 		ws,
 	);
-	assert.deepEqual(r.mountable, ["/home/user"]);
-	assert.ok(r.skipped.some((s) => s.root === "/usr" && /reserved/.test(s.reason)));
-	assert.ok(r.skipped.some((s) => s.root === "/tmp" && /reserved/.test(s.reason)));
-	assert.ok(r.skipped.some((s) => s.root === "/.guard" && /reserved/.test(s.reason)));
+	assert.deepEqual(r.mountable, ["/home/user", ...aliased.map(realpathOrSelf)].sort());
+	for (const root of stillReserved) {
+		assert.ok(r.skipped.some((s) => s.root === root && /reserved/.test(s.reason)), `${root} must be reserved`);
+	}
 	assert.ok(r.skipped.some((s) => s.root === ws && /covered by the workspace/.test(s.reason)));
 	assert.ok(r.skipped.some((s) => s.root === `${ws}/sub` && /covered by the workspace/.test(s.reason)));
 	assert.ok(r.skipped.some((s) => s.root === "/home/user/other" && /covered by/.test(s.reason)));
@@ -757,6 +786,8 @@ function makeCtx(overrides: Partial<BwrapContext> = {}): BwrapContext {
 		worktreeCommonDir: null,
 		env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8" },
 		cwd: ws,
+		// Pinned so no argv assertion depends on the running host's /usr layout.
+		mergedUsr: true,
 		...overrides,
 	};
 }
@@ -796,8 +827,14 @@ test("argv golden: full mode with rw workspace and rlimits", () => {
 	for (const pair of [["--proc", "/proc"], ["--dev", "/dev"], ["--tmpfs", "/dev/shm"], ["--tmpfs", "/tmp"], ["--ro-bind", "/usr", "/usr"]]) {
 		assert.ok(indexOfAllPairs(args, pair[0], pair[1]).length > 0, `missing ${pair.join(" ")}`);
 	}
-	// Merged /usr symlinks on this layout.
+	// Both /usr layouts are asserted here, so neither branch depends on the host
+	// this suite runs on (CI is merged-/usr; the classic dirs exist for hosts
+	// that are not).
 	assert.ok(indexOfAllPairs(args, "--symlink", "usr/bin").length > 0);
+	assert.equal(indexOfAllPairs(args, "--ro-bind-try", "/bin").length, 0);
+	const classic = buildBwrapArgs(spec, makeCtx({ mergedUsr: false }));
+	assert.ok(indexOfAllPairs(classic, "--ro-bind-try", "/bin").length > 0);
+	assert.equal(indexOfAllPairs(classic, "--symlink", "usr/bin").length, 0);
 	// Minimal /etc.
 	for (const p of ["/etc/ld.so.cache", "/etc/localtime", "/etc/alternatives", "/etc/ssl", "/etc/ca-certificates", "/etc/gitconfig"]) {
 		const i = args.indexOf("--ro-bind-try");
