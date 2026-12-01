@@ -5,7 +5,7 @@
  * Line 1 (colored):   cwd • session name (name omitted when not set)
  * Line 2 (colored):   branch [PR icon + number]
  * Line 3 (stats):     model • thinking   ↑10 ↓5.4k $0.285   ctx-icon X% context used        
- * Line 4+:            extension statuses (if any)
+ * Line 4+:            extension status pills (see "Status pills" below)
  *
  * Colors: configurable via `<agent dir>/colored-footer.json`. By default every
  * colored segment uses the pi theme (accent/success/warning/error/...), so it
@@ -19,12 +19,18 @@
  * separators), the footer shows a single name. The top-level "routedModel"
  * key in colored-footer.json controls this: "dedupe" (default), "always",
  * or "never".
+ *
+ * Status pills: extension statuses (guard, ponytail, session-cost, ...) render
+ * as pills with rounded Nerd Font caps (U+E0B6/U+E0B4) filled with a tint of
+ * each status's own foreground color, so a row of widgets reads as separate
+ * chips. A status whose text sets no foreground color renders unchanged, and
+ * every status keeps the colors its own extension chose.
  */
 
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { parseColor, type Color, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { backgroundAnsi, foregroundAnsi, indexedColor, mixColors, parseColor, rgbColor, truncateToWidth, visibleWidth, type Color } from "@earendil-works/pi-tui";
 import { execFile } from "child_process";
 import { readFileSync } from "node:fs";
 import * as os from "os";
@@ -139,6 +145,80 @@ function formatTokens(n: number): string {
 
 function sanitize(text: string): string {
 	return text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+}
+
+// ── Status pills ────────────────────────────────────────────────────────────────
+// Each extension status renders as a pill, so a row of unrelated widgets reads as
+// separate chips instead of one run-on line: rounded caps and a fill, both in a
+// tint of the status's own foreground color, with the caps drawn on the terminal
+// background. The status text is passed through untouched, so every widget keeps
+// its own colors.
+const PILL_CAP_LEFT  = "\uE0B6";  // nf-pl-left_half_circle_thick
+const PILL_CAP_RIGHT = "\uE0B4";  // nf-pl-right_half_circle_thick
+
+// How far the fill moves from the status color toward the background. At full
+// depth the deep mix reads as a subtle chip; at 256-color depth it quantizes to
+// black, which would hide the pill against the background, so the mix stops
+// short of that (indices 17/52/58/235 rather than 16).
+const PILL_TINT = 0.8;
+const PILL_TINT_256 = 0.65;
+
+// How many parameters an SGR code carries, so an extended color's arguments are
+// never read as codes of their own: "38;2;r;g;b" carries four after the 38, which
+// otherwise makes a trailing 0 look like a reset.
+function sgrArgs(codes: number[], i: number): number {
+	if (codes[i] !== 38 && codes[i] !== 48) return 0;
+	return codes[i + 1] === 2 ? 4 : codes[i + 1] === 5 ? 2 : 0;
+}
+
+// The first foreground color set by a status text. pi's styling helpers emit
+// truecolor, 256-color, or basic SGR codes depending on the terminal depth, and
+// combine a color with other attributes in the same sequence.
+function firstForeground(text: string): Color | undefined {
+	for (const [, params] of text.matchAll(/\x1b\[([0-9;]*)m/g)) {
+		const codes = params.split(";").map(Number);
+		for (let i = 0; i < codes.length; i++) {
+			const code = codes[i];
+			if (code === 38 && codes[i + 1] === 2) return rgbColor(codes[i + 2], codes[i + 3], codes[i + 4]);
+			if (code === 38 && codes[i + 1] === 5) return indexedColor(codes[i + 2]);
+			if (code >= 30 && code <= 37) return indexedColor(code - 30);
+			if (code >= 90 && code <= 97) return indexedColor(code - 82);
+			i += sgrArgs(codes, i);
+		}
+	}
+	return undefined;
+}
+
+// A status text can reset colors part way through (a full reset such as "\x1b[0m"
+// or "\x1b[0;1m", or a background reset), which would drop the fill for the rest
+// of the pill.
+function rearmFill(text: string, bg: string): string {
+	return text.replace(/\x1b\[([0-9;]*)m/g, (seq, params: string) => {
+		const codes = params.split(";").map(Number);
+		let resets = false;
+		for (let i = 0; i < codes.length; i++) {
+			if (codes[i] === 0 || codes[i] === 49) resets = true;
+			i += sgrArgs(codes, i);
+		}
+		return resets ? `${seq}${bg}` : seq;
+	});
+}
+
+// A status that sets no foreground color has nothing to tint, so it renders as
+// before rather than in an arbitrary pill color.
+function renderStatusPill(text: string, theme: Theme): string {
+	const statusColor = firstForeground(text);
+	if (!statusColor) return text;
+
+	const mode = theme.getColorMode();
+	const background = theme.appearance === "dark" ? rgbColor(0, 0, 0) : rgbColor(255, 255, 255);
+	const fill = mixColors(statusColor, background, mode === "truecolor" ? PILL_TINT : PILL_TINT_256);
+	const fg = foregroundAnsi(fill, mode);
+	const bg = backgroundAnsi(fill, mode);
+
+	// The caps sit on the terminal background: the fill starts after the left cap
+	// and ends before the right one, both caps drawn in the fill color.
+	return `${fg}${PILL_CAP_LEFT}\x1b[39m${bg} ${rearmFill(text, bg)} \x1b[49m${fg}${PILL_CAP_RIGHT}\x1b[39m`;
 }
 
 // Providers echo model ids back in their own canonical form ("zai-org/GLM-5.3-Flash"
@@ -406,12 +486,12 @@ export default function (pi: ExtensionAPI) {
 					}
 					lines.push(renderLineWithRightItem(line3Parts.join("  "), "", width));
 
-					// LINE 3+ — extension statuses (same as default)
+					// LINE 3+ — extension status pills, sorted by key like the built-in footer
 					const statuses = footerData.getExtensionStatuses();
 					if (statuses.size > 0) {
 						const statusLine = Array.from(statuses.entries())
 							.sort(([a], [b]) => a.localeCompare(b))
-							.map(([, t]) => sanitize(t))
+							.map(([, t]) => renderStatusPill(sanitize(t), theme))
 							.join(" ");
 						lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
 					}

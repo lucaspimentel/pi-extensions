@@ -33,7 +33,7 @@ pi -e git:github.com/lucaspimentel/pi-extensions
 
 ### Extensions
 
-- **colored-footer** – custom footer styling
+- **colored-footer** – custom footer styling: configurable per-role colors, plus extension statuses rendered as pills (rounded caps, fill tinted from each status's own color)
 - **herdr-ask-user-bridge** – reports "waiting for user to answer question" to [herdr](https://herdr.dev) while the `ask_user_question` tool is awaiting input, so herdr panes show blocked state with a reason (requires the `@juicesharp/rpiv-ask-user-question` extension and herdr's pi integration)
 - **herdr-tab-name** – mirrors the pi session display name onto the herdr pane label (always) and the tab label (single-pane tabs only) via `herdr pane rename` / `herdr tab rename`; unnamed sessions reset the labels (`/new`, `/resume`, `/fork`, and name clears: pane label cleared, single-pane tab set to `pi`; plain launches exempt); no-op outside herdr, and subagent child sessions never touch either surface
 - **herdr-fork-session** – `/herdr-fork-session [branch]` creates a sibling git worktree for the branch (or a slug of the session name) and, inside herdr, opens a new unfocused tab that runs a pi session forked from the current one (`pi --fork <file|id>`), reporting the worktree, the base commit, and the `herdr tab focus <tabId>` line; it refuses non-interactively, never installs dependencies, and never sends input to the new session. See [extensions/herdr-fork-session/README.md](extensions/herdr-fork-session/README.md).

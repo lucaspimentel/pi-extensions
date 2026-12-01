@@ -21,7 +21,7 @@ import coloredFooter from "../extensions/colored-footer.ts";
 // (zero-width for visibleWidth, like the actual renderer) with per-source
 // codes so assertions can tell which path a segment took. colorToHex
 // normalizes parsed Color objects back to "#rrggbb" for the truecolor code.
-import { colorToHex, visibleWidth } from "@earendil-works/pi-tui";
+import { backgroundAnsi, colorToHex, foregroundAnsi, indexedColor, mixColors, rgbColor, visibleWidth, type Color } from "@earendil-works/pi-tui";
 
 const TOKEN_CODES: Record<string, string> = {
 	dim: "2",
@@ -37,8 +37,17 @@ function hexToAnsi(hex: string): string {
 	return `\x1b[38;2;${parseInt(h.slice(0, 2), 16)};${parseInt(h.slice(2, 4), 16)};${parseInt(h.slice(4, 6), 16)}m`;
 }
 
+// The pill fill the extension computes for a status color on a dark theme: the
+// color mixed toward black, as the caps' foreground and the body's background.
+function pillFill(color: Color, tint: number, mode: "truecolor" | "256color" = "truecolor"): { fg: string; bg: string } {
+	const fill = mixColors(color, rgbColor(0, 0, 0), tint);
+	return { fg: foregroundAnsi(fill, mode), bg: backgroundAnsi(fill, mode) };
+}
+
 const theme: any = {
 	appearance: "dark",
+	// Default depth, so pill assertions are deterministic; makeCase overrides it for the 256-color cases.
+	getColorMode: () => "truecolor",
 	fg(role: string, text: string) {
 		return `\x1b[${TOKEN_CODES[role] ?? "0"}m${text}\x1b[0m`;
 	},
@@ -129,8 +138,11 @@ async function makeCase(options: {
 	agentDir?: string;
 	ctxPercent?: number;
 	sessionName?: string;
+	statuses?: Record<string, string>;
+	// Terminal depth the pill fill and caps are emitted at; truecolor by default.
+	colorMode?: "truecolor" | "256color";
 }): Promise<CaseResult> {
-	const { config, branch = ALIAS_BRANCH, model, ctxPercent = 24, sessionName } = options;
+	const { config, branch = ALIAS_BRANCH, model, ctxPercent = 24, sessionName, statuses, colorMode } = options;
 
 	let agentDir = options.agentDir;
 	let createdDir: string | undefined;
@@ -178,14 +190,14 @@ async function makeCase(options: {
 		onBranchChange(_cb: () => void) {
 			return () => {};
 		},
-		getExtensionStatuses: () => new Map<string, string>(),
+		getExtensionStatuses: () => new Map<string, string>(Object.entries(statuses ?? {})),
 	};
 
 	coloredFooter(pi);
 	assert.ok(sessionStartHandler, "extension did not register session_start");
 	sessionStartHandler({}, ctx);
 	assert.ok(footerFactory, "extension did not call ctx.ui.setFooter");
-	const footer = footerFactory(tui, theme, footerData);
+	const footer = footerFactory(tui, { ...theme, getColorMode: () => colorMode ?? "truecolor" }, footerData);
 
 	// Let async PR/repo lookups settle so renders are deterministic.
 	await delay(50);
@@ -460,6 +472,136 @@ async function main() {
 		test("long name: the overflowing tail is clipped", !narrow.join("\n").includes(name), narrow.join("\n"));
 		test("long name: the visible prefix survives", narrow[1].includes(name.slice(0, 4)), narrow.join("\n"));
 		test("long name: every line fits the width", narrow.every((line) => visibleWidth(line) <= width), narrow.join("\n"));
+		cleanup();
+	}
+
+	// ── Status pills: fill tinted from each status's own foreground color ──────
+	{
+		const { rendered, cleanup } = await makeCase({
+			statuses: {
+				guard: "\x1b[38;2;255;255;0mguard: no sandbox\x1b[39m",
+				ponytail: "\x1b[94m🐴 ponytail: FULL\x1b[39m",
+				plain: "no color at all",
+			},
+		});
+		const line = rendered.split("\n").at(-1)!;
+		const guard = pillFill(rgbColor(255, 255, 0), 0.8);
+		test(
+			"pill: truecolor status is filled with a tint of its own color",
+			line.includes(`${guard.fg}\uE0B6\x1b[39m${guard.bg} \x1b[38;2;255;255;0mguard: no sandbox`),
+			line,
+		);
+		test(
+			"pill: the fill closes before the right cap",
+			line.includes(`\x1b[49m${guard.fg}\uE0B4`),
+			line,
+		);
+		const pony = pillFill(indexedColor(12), 0.8);
+		test(
+			"pill: a 16-color status is tinted from its palette color",
+			line.includes(`${pony.bg} \x1b[94m🐴 ponytail: FULL`),
+			line,
+		);
+		test(
+			"pill: the fill closes before the right cap of every pill",
+			line.includes(`\x1b[49m${pony.fg}\uE0B4`) && line.includes(`\x1b[49m${guard.fg}\uE0B4`),
+			line,
+		);
+		const plainAt = line.indexOf("no color at all");
+		test(
+			"pill: a status with no color of its own renders unchanged",
+			plainAt > 0 && !line.slice(plainAt - 1, plainAt + 16).includes("\x1b"),
+			line,
+		);
+		cleanup();
+	}
+
+	// ── Status pills: 256-color statuses and resets inside the text ────────────
+	{
+		const { rendered, cleanup } = await makeCase({
+			statuses: {
+				bold: "\x1b[1;38;2;255;255;0mguard: bold and colored\x1b[22;39m",
+				cost: "\x1b[38;5;208m💸 pup not authenticated\x1b[0m \x1b[2m(dim)\x1b[0;1m \x1b[49m end\x1b[22m",
+			},
+		});
+		const line = rendered.split("\n").at(-1)!;
+		const cost = pillFill(indexedColor(208), 0.8);
+		test(
+			"pill: a 256-color status is tinted from its palette color",
+			line.includes(`${cost.bg} \x1b[38;5;208m💸 pup not authenticated`),
+			line,
+		);
+		test(
+			"pill: the fill is re-armed after full, compound, and background resets",
+			line.includes(`\x1b[0m${cost.bg} \x1b[2m(dim)`)
+				&& line.includes(`\x1b[0;1m${cost.bg} `)
+				&& line.includes(`\x1b[49m${cost.bg} end`),
+			line,
+		);
+		test(
+			"pill: a color combined with another attribute in one sequence still tints",
+			line.includes(`${pillFill(rgbColor(255, 255, 0), 0.8).bg} \x1b[1;38;2;255;255;0mguard: bold and colored`),
+			line,
+		);
+		cleanup();
+	}
+
+	// ── Status pills: a truncated status line leaves no fill open ──────────────
+	{
+		const { footer, cleanup } = await makeCase({
+			statuses: { guard: "\x1b[38;2;255;255;0mguard: no sandbox, long enough to be cut\x1b[39m" },
+		});
+		const line = footer.render(20).at(-1)!;
+		const lastOpen = line.lastIndexOf("\x1b[48;2;");
+		test(
+			"pill: a cut pill closes its fill before the ellipsis",
+			line.includes("...") && lastOpen !== -1 && /(\x1b\[49m|\x1b\[0m)/.test(line.slice(lastOpen)),
+			line,
+		);
+		cleanup();
+	}
+
+	// ── Status pills: 256-color terminal depth ─────────────────────────────────
+	// At this depth a mix as deep as the truecolor one quantizes to black, which
+	// would hide the pill against the background, so the mix stops short.
+	{
+		const { rendered, cleanup } = await makeCase({
+			colorMode: "256color",
+			statuses: { guard: "\x1b[38;5;226mguard: no sandbox\x1b[39m" },
+		});
+		const line = rendered.split("\n").at(-1)!;
+		const fill = pillFill(indexedColor(226), 0.65, "256color");
+		test(
+			"pill: at 256-color depth the fill is a real color, not black",
+			line.includes(`${fill.bg} \x1b[38;5;226mguard: no sandbox`) && !line.includes("\x1b[48;5;16m"),
+			line,
+		);
+		test(
+			"pill: the caps use the same 256-color fill",
+			line.includes(`${fill.fg}\uE0B6`) && line.includes(`${fill.fg}\uE0B4`),
+			line,
+		);
+		cleanup();
+	}
+
+	// ── Status pills: caps count as one column, so the width math holds ────────
+	{
+		const { footer, cleanup } = await makeCase({
+			statuses: { aaa: "\x1b[94mAAAA\x1b[39m", bbb: "\x1b[94mBBBB\x1b[39m" },
+		});
+		const statusLine = footer.render(200).at(-1)!;
+		const exact = footer.render(visibleWidth(statusLine));
+		test("pill: each cap is one column", visibleWidth("\uE0B6") === 1 && visibleWidth("\uE0B4") === 1);
+		test(
+			"pill: one pill per status",
+			(statusLine.match(/\uE0B6/g) ?? []).length === 2 && (statusLine.match(/\uE0B4/g) ?? []).length === 2,
+			statusLine,
+		);
+		test(
+			"pill: a status line that exactly fits the width is not truncated",
+			exact.at(-1) === statusLine,
+			`${visibleWidth(statusLine)} | ${exact.at(-1)}`,
+		);
 		cleanup();
 	}
 
