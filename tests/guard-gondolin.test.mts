@@ -13,6 +13,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readdirSync,
 	realpathSync,
 	rmSync,
 	statSync,
@@ -262,6 +263,26 @@ test("resolveAndVerifyGondolinAssets clones to private 0700 dir, pins hashes, an
 	});
 	assert.equal(badImage.ok, false);
 	if (!badImage.ok) assert.match(badImage.diagnostic, /SHA-256/);
+});
+
+test("failed image validation removes temporary image copies", { skip: TEST_PYTHON ? false : "python3 unavailable" }, (t) => {
+	for (const failure of ["missing", "non-regular", "digest"]) {
+		const f = makeFakeGondolinFixture(t);
+		const asset = path.join(f.imageSourceDir, "rootfs.ext4");
+		if (failure === "digest") writeFileSync(asset, "tampered");
+		else {
+			rmSync(asset);
+			if (failure === "non-regular") mkdirSync(asset);
+		}
+		const result = resolveAndVerifyGondolinAssets({
+			platform: "darwin", arch: "arm64", pythonPath: TEST_PYTHON!,
+			cacheRoot: f.cacheRoot, imageSourceDir: f.imageSourceDir,
+			resolvePackage: f.resolvePackage, runnerDigests: f.runnerDigests,
+			imageDigests: f.imageDigests, buildId: "test-build", probeXcodeSelect: () => true,
+		});
+		assert.equal(result.ok, false, failure);
+		assert.deepEqual(readdirSync(f.cacheRoot), [], `${failure} left temporary image copies`);
+	}
 });
 
 test("detectSandboxMode fails closed to degraded when opted-in Gondolin probe fails", () => {

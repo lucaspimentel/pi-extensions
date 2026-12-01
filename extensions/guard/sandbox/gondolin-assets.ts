@@ -236,6 +236,7 @@ export function resolveAndVerifyGondolinAssets(options: GondolinProbeOptions = {
 	// Clone into a private 0700 temp directory first, verify SHA-256 on the
 	// cloned files (closing cache-source TOCTOU), then atomically publish.
 	const tmpDir = path.join(cacheRoot, `.tmp-gondolin-image-${buildId}-${process.pid}-${Date.now().toString(36)}`);
+	let published = false;
 	try {
 		mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
 		chmodSync(tmpDir, 0o700);
@@ -258,9 +259,13 @@ export function resolveAndVerifyGondolinAssets(options: GondolinProbeOptions = {
 		}
 		rmSync(privateImageDir, { recursive: true, force: true });
 		renameSync(tmpDir, privateImageDir);
+		published = true;
 	} catch (err) {
-		rmSync(tmpDir, { recursive: true, force: true });
 		return { ok: false, diagnostic: `Failed to stage pinned Gondolin image: ${err instanceof Error ? err.message : String(err)}` };
+	} finally {
+		if (!published) {
+			try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* preserve the probe diagnostic */ }
+		}
 	}
 
 	return { ok: true, assets: { runnerPath, imageDir: privateImageDir, buildId, pythonPath: py.pythonPath } };
