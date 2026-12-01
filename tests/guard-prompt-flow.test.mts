@@ -9,12 +9,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+	COMMAND_TRUNCATE_BUDGET,
 	collectSteering,
 	executionPromptTitle,
+	formatCommandBlock,
 	runExecutionPrompt,
 	runReadGrantPrompt,
 	runWriteEditPrompt,
 	switchProfileLabel,
+	truncateCommand,
+	truncateWindow,
 	writeEditPromptTitle,
 	type ExecutionFlowOutcome,
 	type PromptFlowIO,
@@ -22,7 +26,7 @@ import {
 } from "../extensions/guard/prompt-flow.ts";
 import type { AllowSavePlan } from "../extensions/guard/policy/save.ts";
 import { mergeConfig, type GuardConfig } from "../extensions/guard/policy/config.ts";
-import { decide as decidePolicy, explainHostShellCommand as explainHostShellCommandPolicy, type Decision, type GuardCall, type PolicyState } from "../extensions/guard/policy/decision.ts";
+import { decide as decidePolicy, explainHostShellCommand as explainHostShellCommandPolicy, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "../extensions/guard/policy/decision.ts";
 import { parseReadRootInput, parseShellRuleLines, planAllowSave as planAllowSavePolicy, planDenyRules as planDenyRulesPolicy, validateShellAllowSave as validateShellAllowSavePolicy, validateShellSave as validateShellSavePolicy } from "../extensions/guard/policy/save.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 
@@ -234,6 +238,204 @@ test("an unavailable breakdown renders the offending fragment for a hidden condi
 	const title = calls.select[0].split("\n@@")[0];
 	assert.ok(title.includes("Breakdown unavailable: the command uses a grouping construct (loop, conditional, or block)"), title);
 	assert.ok(!title.includes("Breakdown:\n"), title);
+});
+
+// ── Display window and the duplicate reason line ────────────────────────────
+
+/** The approval title for one real command under the default profile. */
+function titleFor(command: string, configOverrides: Partial<GuardConfig> = {}, shell: "host-bash" | "pwsh" = "host-bash"): string {
+	const policy = makePolicy({ config: makeConfig(configOverrides) });
+	const explanation = explainHostShellCommand(shellCall(command, shell), policy);
+	return executionPromptTitle({ toolName: shell === "pwsh" ? "pwsh" : "host_bash", command, decision: explanation.decision, explanation, shell });
+}
+
+/** A compound command long enough to exceed the display budget. */
+const longCompound = `curl https://example.com/${"a".repeat(200)} && curl https://example.org/${"b".repeat(100)}`;
+
+/** A loop command over the budget, whose body and `done` sit past the cut. */
+const longLoop = `cd /home/user/proj && for spec in ${["DataDog/dd-trace-dotnet 4281", "DataDog/dd-trace-py 12893", "DataDog/dd-trace-js 5102", "DataDog/serverless-e2e-tests 1358", "DataDog/dd-trace-go 3097", "DataDog/dd-trace-rb 3918", "DataDog/datadog-lambda-extension 812"].map((spec) => `"${spec}"`).join(" ")}; do set -- $spec; gh pr view $2 --repo $1 --json number,title,state,headRefName,mergeable; done`;
+
+const GROUPING_REASON = "the command uses a grouping construct (loop, conditional, or block)";
+
+/** The head, the hidden count, and the tail of a windowed string. */
+function windowParts(text: string): { head: string; hidden: number; tail: string } {
+	const match = /^([\s\S]*?)\.\.\. \(\+(\d+) more chars\) \.\.\.([\s\S]*)$/.exec(text);
+	assert.ok(match, `no window marker in: ${text}`);
+	return { head: match[1], hidden: Number(match[2]), tail: match[3] };
+}
+
+test("the command window keeps the head, the hidden count, and the tail", () => {
+	assert.ok(longLoop.length > COMMAND_TRUNCATE_BUDGET);
+	const window = truncateWindow(longLoop);
+	assert.equal(window.truncated, true);
+	assert.ok(window.text.length <= COMMAND_TRUNCATE_BUDGET, `${window.text.length} chars`);
+	const { head, hidden, tail } = windowParts(window.text);
+	// The marker reports exactly what is not shown, and the shown text is the
+	// original text's own head and tail (never resynthesized).
+	assert.equal(hidden, longLoop.length - head.length - tail.length);
+	assert.ok(longLoop.startsWith(head), head);
+	assert.ok(longLoop.endsWith(tail), tail);
+	assert.ok(tail.includes("done"), `the loop body and its terminator stay visible: ${tail}`);
+	// The window is stable: a windowed string is inside the budget, so a second
+	// call returns it unchanged.
+	assert.equal(truncateCommand(window.text), window.text);
+
+	// Text at or under the budget is returned verbatim with no marker.
+	for (const size of [COMMAND_TRUNCATE_BUDGET - 1, COMMAND_TRUNCATE_BUDGET]) {
+		const exact = "echo ".repeat(size).slice(0, size);
+		assert.deepEqual(truncateWindow(exact), { text: exact, truncated: false });
+		assert.equal(truncateCommand(exact), exact);
+	}
+
+	// One very long token has no whitespace to snap to, so the arithmetic split
+	// stands, the budget is exact, and both sides keep their text.
+	const token = "x".repeat(600);
+	const tokenWindow = truncateWindow(token);
+	assert.equal(tokenWindow.text.length, COMMAND_TRUNCATE_BUDGET);
+	const tokenParts = windowParts(tokenWindow.text);
+	assert.equal(tokenParts.head, token.slice(0, tokenParts.head.length));
+	assert.equal(tokenParts.hidden, 600 - tokenParts.head.length - tokenParts.tail.length);
+
+	// Every length and shape stays inside the budget, including the digit-count
+	// boundary where the hidden count gains a digit.
+	for (const size of [301, 330, 376, 377, 500, 999, 1000]) {
+		const inputs = [
+			"echo abcdefgh ".repeat(Math.ceil(size / 13)).slice(0, size),
+			"cmd-abcdef\n".repeat(Math.ceil(size / 11)).slice(0, size),
+			"x".repeat(size),
+		];
+		for (const input of inputs) {
+			assert.equal(input.length, size);
+			const out = truncateWindow(input).text;
+			assert.ok(out.length <= COMMAND_TRUNCATE_BUDGET, `${size} chars in, ${out.length} chars out`);
+			assert.equal(truncateCommand(out), out, `not idempotent for a ${size}-char input`);
+			assert.ok(out.startsWith(input.slice(0, 1)), `the head starts where the text does: ${out.slice(0, 20)}`);
+		}
+	}
+});
+
+test("an over-budget command gets the truncated label, its tail, and never an empty side", () => {
+	const title = titleFor(longCompound);
+	assert.ok(title.includes("Full command (truncated):"), title);
+	assert.ok(!title.includes("Full command:\n"), title);
+	const { tail } = windowParts(title);
+	assert.ok(tail.trim().length > 0, `tail is blank: ${JSON.stringify(tail)}`);
+	assert.ok(tail.includes("example.org"), tail);
+
+	// A command inside the budget is untouched and keeps both the old label and
+	// the whole-command claim it makes.
+	const short = "echo a && curl https://example.com";
+	const shortTitle = titleFor(short);
+	assert.ok(shortTitle.includes(`Full command:\n  ${short}`), shortTitle);
+	assert.ok(!shortTitle.includes("(truncated)"), shortTitle);
+
+	// Non-shell executors use the same window under their own label, and the
+	// "Why:" line stays whatever the reason is (there is no breakdown line to
+	// duplicate when the explanation is absent).
+	const code = "print('x')\n".repeat(40);
+	const codeTitle = executionPromptTitle({ toolName: "python", command: code, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" });
+	assert.ok(codeTitle.includes("Code (truncated):"), codeTitle);
+	assert.ok(codeTitle.includes("Why: unreliable parsing"), codeTitle);
+	const shortCode = "print(1)";
+	assert.ok(executionPromptTitle({ toolName: "python", command: shortCode, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" }).includes(`Code:\n  ${shortCode}`));
+});
+
+test("the window is built from one truncation, so label and text cannot disagree", () => {
+	const long = formatCommandBlock(longCompound);
+	assert.deepEqual(long, { label: "Full command (truncated):", text: truncateCommand(longCompound), truncated: true });
+	const short = formatCommandBlock("echo ok");
+	assert.deepEqual(short, { label: "Full command:", text: "echo ok", truncated: false });
+	const code = formatCommandBlock(longCompound, "code");
+	assert.equal(code.label, "Code (truncated):");
+	assert.equal(code.text, long.text);
+	assert.equal(formatCommandBlock("echo ok", "code").label, "Code:");
+});
+
+test("a long loop command keeps its tail and prints its reason exactly once", () => {
+	assert.ok(longLoop.length > COMMAND_TRUNCATE_BUDGET);
+	const title = titleFor(longLoop);
+	assert.ok(title.includes("Full command (truncated):"), title);
+	assert.ok(title.includes("done"), title);
+	assert.equal(title.split(GROUPING_REASON).length - 1, 1, title);
+	assert.ok(!title.includes("Why:"), title);
+});
+
+test("the Why line is dropped exactly when the breakdown line already printed it", () => {
+	// Whole-command cause: the decision reason IS the breakdown reason.
+	assert.ok(!titleFor("for x in a b; do curl https://example.com; done").includes("Why:"));
+	// A single incomplete call: the step's own reason is the same sentence.
+	const single = titleFor("echo $(date)");
+	assert.ok(!single.includes("Why:"), single);
+	assert.ok(single.includes("Breakdown unavailable: the command uses command substitution"), single);
+	// A multi-step where the incomplete step lost: the subcommand prefix is
+	// stripped before the comparison, and the failing step is still labeled.
+	const multi = titleFor("echo a && echo $(date)");
+	assert.ok(!multi.includes("Why:"), multi);
+	assert.ok(multi.includes("Failing step:\n  echo $(date)"), multi);
+	// A multi-step where a different step lost: the two reasons differ.
+	assert.ok(titleFor("curl https://example.com && echo $(date)").includes("Why: host shell: prompts in this profile"));
+	// Pwsh: the breakdown sentence is fixed, so the reason is never a duplicate.
+	assert.ok(titleFor("Get-ChildItem -Path /tmp", {}, "pwsh").includes("Why: host shell: prompts in this profile"));
+	// A matching ask rule is its own reason, not the parse cause.
+	assert.ok(titleFor("for x in a b; do curl https://example.com; done", { hostBash: { ask: ["HostBash(for x in a b; do curl https://example.com; done)"] } }).includes("Why: matched HostBash ask rule"));
+	// A nested codemode call keeps its origin suffix, which the breakdown line
+	// never carries, so its reason is not a duplicate either.
+	const policy = makePolicy();
+	const command = "for x in a b; do curl https://example.com; done";
+	const explanation = explainHostShellCommand(shellCall(command), policy);
+	const nested = executionPromptTitle({ toolName: "host_bash", command, decision: { action: "prompt", reason: `${explanation.decision.reason} (from codemode script)` }, explanation, shell: "host-bash" });
+	assert.ok(nested.includes("(from codemode script)"), nested);
+});
+
+test("a failing step over the budget shows both notes on one line", () => {
+	// Synthetic explanation: a failing step whose first line alone exceeds the
+	// budget and which spans further lines (a real one needs a heredoc body).
+	const failing = `echo ${"a".repeat(320)}\nrm -f x\necho done`;
+	const explanation = {
+		decision: { action: "prompt", reason: `subcommand '${failing}': ${GROUPING_REASON}` },
+		steps: [],
+		failingSub: failing,
+		breakdown: { available: false, reason: GROUPING_REASON },
+	} as unknown as HostShellExplanation;
+	const title = executionPromptTitle({ toolName: "host_bash", command: failing, decision: explanation.decision, explanation, shell: "host-bash" });
+	const failingLine = title.split("Failing step:\n  ")[1]?.split("\n")[0] ?? "";
+	assert.ok(failingLine.startsWith("echo a"), failingLine);
+	assert.match(failingLine, /\(\+\d+ more chars\)/, failingLine);
+	assert.ok(failingLine.endsWith("(+2 more lines)"), failingLine);
+	// The stripped reason equals the breakdown reason, so no Why line.
+	assert.ok(!title.includes("Why:"), title);
+});
+
+test("the picker and editor stages name the command with the same window and label", async () => {
+	const allow = makeIO({ select: ["Save allow for project", "Deny once"], picker: [undefined] });
+	await runExecutionPrompt(baseExecutionDeps({ io: allow.io, command: longCompound }));
+	const allowPicker = allow.calls.picker[0]?.split("\n@@")[0] ?? "";
+	assert.ok(allowPicker.includes("Full command (truncated):"), allowPicker);
+	assert.ok(windowParts(allowPicker).tail.includes("example.org"), allowPicker);
+
+	// An unreliable breakdown keeps the whole-call path, so the allow action
+	// opens the rule editor instead of the picker. A grouping construct yields
+	// no allow plan of its own, so this case supplies the plan the menu offers
+	// (the editor is cancelled, so nothing validates it).
+	const allowEditor = makeIO({ select: ["Save allow for project"], editor: [undefined] });
+	await runExecutionPrompt(baseExecutionDeps({
+		io: allowEditor.io,
+		command: longLoop,
+		allowPlan: { kind: "whole-call", rules: ["HostBash(for *)"], patch: { hostBash: { allow: ["HostBash(for *)"] } } },
+	}));
+	const allowTitle = allowEditor.calls.editor[0]?.split("\n@@")[0] ?? "";
+	assert.ok(allowTitle.includes("Full command (truncated):"), allowTitle);
+	assert.ok(allowTitle.includes("done"), allowTitle);
+
+	const deny = makeIO({ select: ["Save deny for project"], picker: [undefined] });
+	await runExecutionPrompt(baseExecutionDeps({ io: deny.io, command: longCompound }));
+	const denyPicker = deny.calls.picker[0]?.split("\n@@")[0] ?? "";
+	assert.ok(denyPicker.includes("Full command (truncated):"), denyPicker);
+
+	const denyEditor = makeIO({ select: ["Save deny for project"], editor: [undefined] });
+	await runExecutionPrompt(baseExecutionDeps({ io: denyEditor.io, command: longLoop, allowPlan: null }));
+	const denyTitle = denyEditor.calls.editor[0]?.split("\n@@")[0] ?? "";
+	assert.ok(denyTitle.includes("Full command (truncated):"), denyTitle);
 });
 
 // ── Once outcomes and steering ──────────────────────────────────────────────

@@ -60,7 +60,7 @@ export interface PromptRecordBase {
 	kind: string;
 	/** Omitted only when no decision was reached (an abort or a dead runtime). */
 	action?: PromptAction;
-	/** Guard's canonical per-step subjects, capped like `display`. */
+	/** Guard's canonical per-step subjects, capped at PROMPT_RECORD_SUBJECT_LIMIT. */
 	subjects: string[];
 	/** The capped text the dialog showed: the command, or the path. */
 	display: string;
@@ -92,9 +92,27 @@ export interface PromptRecordDetails {
 	reason?: string;
 }
 
-/** Cap one ledger string: the same 200-char rule the dialogs display with. */
+/**
+ * Cap one ledger string: the same head+tail window the dialogs display with.
+ * Used for `display` (a command or a path), `rules`, and `root`.
+ */
 export function promptRecordText(text: string): string {
 	return truncateCommand(text);
+}
+
+/**
+ * Per-subject bound for ledger subjects. Much larger than the dialog window on
+ * purpose: a subject is guard's canonical text, not something a dialog showed,
+ * and it is the field the ledger's own analysis reads (two records of the same
+ * command shape differ past the dialog's cut). The bound only stops a
+ * pathological command from writing an arbitrary amount of text into the
+ * session file, and truncation above it still uses the shared window.
+ */
+export const PROMPT_RECORD_SUBJECT_LIMIT = 4000;
+
+/** Cap one ledger subject: exact canonical text, windowed only past the bound. */
+export function promptRecordSubject(text: string): string {
+	return truncateCommand(text, PROMPT_RECORD_SUBJECT_LIMIT);
 }
 
 /** Normalize a decision action: an unresolved "classify" is a prompt. */
@@ -137,7 +155,7 @@ export function buildPromptRecord(base: PromptRecordBase, outcome: PromptOutcome
 		class: base.class,
 		kind: base.kind,
 		outcome,
-		subjects: base.subjects.map(promptRecordText),
+		subjects: base.subjects.map(promptRecordSubject),
 		display: promptRecordText(base.display),
 		reason: details.reason ?? base.reason,
 		profile: base.profile,

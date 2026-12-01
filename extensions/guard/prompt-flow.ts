@@ -89,12 +89,127 @@ function notExactNoteFor(text: string, references: readonly string[]): string | 
 const TOOL_LABELS: Record<string, string> = { bash: "Bash", host_bash: "Bash", pwsh: "Pwsh", python: "Python", node: "Node" };
 
 /**
- * Match pi-tool-permissions' old prompt: full command truncated at 200 chars.
- * Also the cap for prompt records (prompt-record.ts), so the ledger shows
- * exactly what the dialog showed.
+ * The display budget for command text, in characters INCLUDING the marker that
+ * stands in for hidden text. A head-only cut was misleading: everything past
+ * the cut (the flags a command ends with, a loop's body and `done`) was
+ * invisible, while the prompt still called itself the full command. The budget
+ * stays close to the old 200 because the approval title shares the action
+ * menu's row budget (ask-components.ts): every extra wrapped title line eats
+ * into the row count before the stage blocks into its esc-only fallback.
  */
-export function truncateCommand(text: string): string {
-	return text.length > 200 ? `${text.slice(0, 197)}...` : text;
+export const COMMAND_TRUNCATE_BUDGET = 300;
+
+/** A display string and whether it was shortened. */
+export interface TruncatedText {
+	text: string;
+	truncated: boolean;
+}
+
+/** A command block's label and text, derived from one truncation. */
+export interface LabeledCommand {
+	label: string;
+	text: string;
+	truncated: boolean;
+}
+
+/** The marker standing in for hidden text; its own length is budgeted. */
+function hiddenMarker(hidden: number): string {
+	return `... (+${hidden} more chars) ...`;
+}
+
+const WHITESPACE = /\s/;
+
+/**
+ * Move a head boundary outward (backward) to the nearest whitespace so no
+ * token is split, keeping the whitespace in the head. Three fallbacks keep the
+ * arithmetic boundary instead: no whitespace is reachable, reaching one would
+ * spend most of the head (a single token longer than half the head is not
+ * worth showing a token-boundary fragment for), or the snapped head would be
+ * empty or whitespace-only.
+ */
+function snapHeadEnd(text: string, nominalEnd: number): number {
+	if (nominalEnd <= 0 || nominalEnd >= text.length) return nominalEnd;
+	// A whitespace on either side of the cut already means no token straddles it.
+	if (WHITESPACE.test(text[nominalEnd - 1]) || WHITESPACE.test(text[nominalEnd])) return nominalEnd;
+	const keepAtLeast = Math.floor(nominalEnd / 2);
+	for (let i = nominalEnd - 2; i >= keepAtLeast; i--) {
+		if (!WHITESPACE.test(text[i])) continue;
+		const candidate = i + 1;
+		return text.slice(0, candidate).trim().length > 0 ? candidate : nominalEnd;
+	}
+	return nominalEnd;
+}
+
+/**
+ * Move a tail boundary outward (forward) to the nearest whitespace, keeping
+ * that whitespace as the separator after the marker. Same three fallbacks as
+ * the head, mirrored: the arithmetic boundary when the whitespace is further
+ * than half the tail away, when it is unreachable, or when the snapped tail
+ * would be whitespace-only.
+ */
+function snapTailStart(text: string, nominalStart: number): number {
+	if (nominalStart <= 0 || nominalStart >= text.length) return nominalStart;
+	if (WHITESPACE.test(text[nominalStart]) || WHITESPACE.test(text[nominalStart - 1])) return nominalStart;
+	const keepAtLeast = nominalStart + Math.floor((text.length - nominalStart) / 2);
+	for (let i = nominalStart + 1; i <= keepAtLeast; i++) {
+		if (!WHITESPACE.test(text[i])) continue;
+		return text.slice(i).trim().length > 0 ? i : nominalStart;
+	}
+	return nominalStart;
+}
+
+/**
+ * Truncate display text to a head+tail window: the first and last halves of
+ * the budget, cut at whitespace where possible, with a marker reporting the
+ * exact number of hidden characters between them. Text within the budget is
+ * returned verbatim. The window is over raw characters including newlines, so
+ * a multi-line command keeps its shape and a loop's `done` stays visible.
+ * `budget` must be comfortably larger than the marker itself. One case is left
+ * as it is rather than special-cased: a region that is entirely whitespace
+ * (a command padded with hundreds of spaces, say) is still displayed, and the
+ * marker still reports the exact hidden count.
+ */
+export function truncateWindow(text: string, budget: number = COMMAND_TRUNCATE_BUDGET): TruncatedText {
+	if (text.length <= budget) return { text, truncated: false };
+	// The marker's own length depends on the digit count of the hidden length,
+	// which depends on the marker's length: converge before splitting so a
+	// hidden count crossing a digit boundary cannot overshoot the budget.
+	let markerLength = hiddenMarker(text.length - budget).length;
+	for (let i = 0; i < 4; i++) {
+		const available = Math.max(0, budget - markerLength);
+		const next = hiddenMarker(text.length - available).length;
+		if (next === markerLength) break;
+		markerLength = next;
+	}
+	const available = Math.max(0, budget - markerLength);
+	const nominalHeadEnd = Math.ceil(available / 2);
+	const nominalTailStart = text.length - (available - nominalHeadEnd);
+	const headEnd = snapHeadEnd(text, nominalHeadEnd);
+	const tailStart = snapTailStart(text, nominalTailStart);
+	const head = text.slice(0, headEnd);
+	const tail = text.slice(tailStart);
+	return { text: `${head}${hiddenMarker(tailStart - headEnd)}${tail}`, truncated: true };
+}
+
+/**
+ * Truncate display text to the head+tail window. Also the cap for prompt
+ * records (prompt-record.ts), so the ledger shows exactly what the dialog
+ * showed (subjects keep their own, much larger bound).
+ */
+export function truncateCommand(text: string, budget: number = COMMAND_TRUNCATE_BUDGET): string {
+	return truncateWindow(text, budget).text;
+}
+
+/**
+ * One command block: its label and text from a single truncation, so the label
+ * can never claim more than the text shows. The label distinguishes a shell
+ * command from a non-shell executor's code and reports truncation, which is
+ * why it is not a literal at the call sites.
+ */
+export function formatCommandBlock(text: string, kind: "command" | "code" = "command"): LabeledCommand {
+	const window = truncateWindow(text);
+	const base = kind === "code" ? "Code" : "Full command";
+	return { label: window.truncated ? `${base} (truncated):` : `${base}:`, text: window.text, truncated: window.truncated };
 }
 
 /** Step action icon: allow ✓, deny ✗, ask/classify ? (matches the old breakdown icons). */
@@ -119,9 +234,10 @@ function breakdownRows(explanation: HostShellExplanation): string[] {
 	});
 }
 
-/** One-line failing-step display: first line, capped like the full command,
- *  plus a line-count note when the subcommand spans more lines (commit
- *  messages, heredocs); the full text stays in the Full command block. */
+/** One-line failing-step display: first line through the same window as the
+ *  full command, plus a line-count note when the subcommand spans more lines
+ *  (commit messages, heredocs). Both notes may appear: the character count is
+ *  about that line, the line count is about what follows it. */
 function failingStepLine(sub: string): string {
 	const lines = sub.split("\n");
 	const line = truncateCommand(lines[0]);
@@ -130,10 +246,12 @@ function failingStepLine(sub: string): string {
 
 /**
  * One approval prompt in the pi-tool-permissions prompt format: a friendly
- * header, the full command, the per-step icon breakdown, and a trailing
- * "Why:" line with the aggregate decision reason. An unavailable breakdown is
- * explicitly marked (and the attributed failing step labeled); the original
- * execution is unchanged.
+ * header, the command through the head+tail window, the per-step icon
+ * breakdown, and a trailing "Why:" line with the aggregate decision reason.
+ * An unavailable breakdown is explicitly marked (and the attributed failing
+ * step labeled), and the "Why:" line is dropped when the reason it would show
+ * is the same reason that line already printed; the original execution is
+ * unchanged.
  */
 export function executionPromptTitle(input: {
 	toolName: string;
@@ -159,17 +277,24 @@ export function executionPromptTitle(input: {
 		: stepsAvailable && explanation.steps.length > 1 ? `Allow ${shellLabel} subcommand?` : `Allow ${shellLabel}?`;
 
 	const lines: string[] = [header, ""];
-	lines.push(explanation === null ? "Code:" : "Full command:", `  ${truncateCommand(input.command)}`);
+	const block = formatCommandBlock(input.command, explanation === null ? "code" : "command");
+	lines.push(block.label, `  ${block.text}`);
+	// The reason the unavailable-breakdown line printed, when it printed one.
+	// A decision reason that equals it is the same sentence twice, so the
+	// trailing "Why:" line is dropped; every other branch keeps its own reason
+	// (a matching ask rule, pwsh, a step that lost to a different step).
+	let unavailableReason: string | undefined;
 	if (explanation) {
 		if (stepsAvailable) {
 			lines.push("", "Breakdown:", ...breakdownRows(explanation));
 		} else {
-			lines.push("", `Breakdown unavailable: ${explanation.breakdown.reason ?? "unreliable parsing"}`);
+			unavailableReason = explanation.breakdown.reason ?? "unreliable parsing";
+			lines.push("", `Breakdown unavailable: ${unavailableReason}`);
 			if (explanation.breakdown.offending) lines.push(`  Offending step: ${truncateCommand(explanation.breakdown.offending)}`);
 			if (failingSub) lines.push("", "Failing step:", `  ${failingStepLine(failingSub)}`);
 		}
 	}
-	lines.push("", `Why: ${why}`);
+	if (why !== unavailableReason) lines.push("", `Why: ${why}`);
 	return lines.join("\n");
 }
 
@@ -302,6 +427,8 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 	const { io, signal } = deps;
 	const editorAvailable = typeof io.editor === "function";
 	const title = executionPromptTitle(deps);
+	// Every stage of this flow names the command the same way, label included.
+	const commandBlock = formatCommandBlock(deps.command, deps.explanation === null ? "code" : "command");
 	const sessionLabel = deps.sessionScopeLabel ?? "this workspace";
 	const switchRungs = deps.switchProfileRungs ?? [];
 	for (;;) {
@@ -355,7 +482,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 					// Prefills may be glob or exact regex, so the picker
 					// deliberately does not call them "exact".
 					const picked = await io.picker(
-						`Select the steps to allow (${target})\nFull command:\n  ${truncateCommand(deps.command)}\nEach selected step gets an allow rule that also authorizes matching commands outside this sequence; deselect steps to narrow the ${session ? "grant" : "save"}`,
+						`Select the steps to allow (${target})\n${commandBlock.label}\n  ${commandBlock.text}\nEach selected step gets an allow rule that also authorizes matching commands outside this sequence; deselect steps to narrow the ${session ? "grant" : "save"}`,
 						pickerSteps,
 						signal,
 						{ preselectedOccurrenceIds: prompting.map((step) => step.occurrenceId), requireSelection: false },
@@ -384,7 +511,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 				? selected.map((id) => stepById.get(id)?.allowSubject).filter((value): value is string => value !== undefined)
 				: [deps.command];
 			const noteFor = (text: string): string | undefined => notExactNoteFor(text, allowReferences);
-			const baseTitle = `Edit the allow rules to ${session ? "grant" : "save"} (${target})\nFull command:\n  ${truncateCommand(deps.command)}\nWhy: ${deps.decision.reason}`;
+			const baseTitle = `Edit the allow rules to ${session ? "grant" : "save"} (${target})\n${commandBlock.label}\n  ${commandBlock.text}\nWhy: ${deps.decision.reason}`;
 			const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
 				title: baseTitle,
 				consequence: session ? SESSION_EDITOR_CONSEQUENCE : ALLOW_EDITOR_CONSEQUENCE,
@@ -460,7 +587,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 					detail: `${step.decision.action} (${step.decision.reason})`,
 				}));
 				const selected = await io.picker(
-					`Select the steps to deny (${scope})\nFull command:\n  ${truncateCommand(deps.command)}\nMatching a selected step denies the whole call; the rules also deny matching commands outside this sequence`,
+					`Select the steps to deny (${scope})\n${commandBlock.label}\n  ${commandBlock.text}\nMatching a selected step denies the whole call; the rules also deny matching commands outside this sequence`,
 					pickerSteps,
 					signal,
 				);
@@ -474,7 +601,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 					.map((step) => step.subject ?? step.rawSubject);
 			}
 			const noteFor = (text: string): string | undefined => notExactNoteFor(text, denyReferences);
-			const baseTitle = `Edit the deny rules to save (${scope})\nFull command:\n  ${truncateCommand(deps.command)}\nWhy: ${deps.decision.reason}`;
+			const baseTitle = `Edit the deny rules to save (${scope})\n${commandBlock.label}\n  ${commandBlock.text}\nWhy: ${deps.decision.reason}`;
 			const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
 				title: baseTitle,
 				consequence: DENY_EDITOR_CONSEQUENCE,

@@ -16,10 +16,12 @@ import { initTheme } from "@earendil-works/pi-coding-agent";
 import guardExtension from "../extensions/guard/index.ts";
 import {
 	GUARD_PROMPT_CUSTOM_TYPE,
+	PROMPT_RECORD_SUBJECT_LIMIT,
 	buildPromptRecord,
 	promptActionFor,
 	promptCallSubjects,
 	promptCallText,
+	promptRecordSubject,
 	promptRefusal,
 	recordedRefusal,
 	refusalOutcomeFor,
@@ -98,9 +100,12 @@ test("buildPromptRecord caps every ledger string and omits absent fields", () =>
 		subjects: [long], display: long, reason: "widened by the default profile cell",
 		profile: "default", fromCodemode: false, toolCallId: "call_1",
 	}, "allow-once", { dialogMs: -5, rules: [long] });
-	assert.equal(record.display.length, 200);
-	assert.equal(record.subjects[0]?.length, 200);
-	assert.equal(record.rules?.[0]?.length, 200);
+	assert.equal(record.display.length, 300);
+	assert.match(record.display, /^x+\.\.\. \(\+\d+ more chars\) \.\.\.x+$/);
+	// Subjects are guard's own canonical text, not something a dialog showed, so
+	// they keep their exact spelling up to their own (much larger) bound.
+	assert.equal(record.subjects[0], long);
+	assert.equal(record.rules?.[0]?.length, 300);
 	assert.equal(record.reason, "widened by the default profile cell");
 	assert.equal(record.dialogMs, 0, "a negative measurement is clamped, never dropped");
 	assert.equal("scope" in record, false);
@@ -116,6 +121,26 @@ test("buildPromptRecord caps every ledger string and omits absent fields", () =>
 	assert.equal("action" in aborted, false);
 	assert.equal(aborted.fromCodemode, true);
 	assert.equal("dialogMs" in aborted, false, "no dialog opened");
+});
+
+test("ledger subjects keep their own bound while dialog text takes the window", () => {
+	const exact = "y".repeat(PROMPT_RECORD_SUBJECT_LIMIT);
+	const over = "z".repeat(PROMPT_RECORD_SUBJECT_LIMIT + 1000);
+	const base = {
+		tool: "host_bash", class: "host-shell", kind: "host-shell", action: "prompt" as const,
+		profile: "default", fromCodemode: false, toolCallId: "call_bound",
+	};
+	const record = buildPromptRecord({ ...base, subjects: [exact, over], display: "echo ok", reason: "widened by the default profile cell" }, "allow-once", { root: "/" + "d".repeat(400) });
+	assert.equal(record.subjects[0], exact);
+	assert.equal(record.subjects[1]?.length, PROMPT_RECORD_SUBJECT_LIMIT);
+	assert.match(record.subjects[1] ?? "", /\.\.\. \(\+\d+ more chars\) \.\.\./);
+	assert.equal(promptRecordSubject(over).length, PROMPT_RECORD_SUBJECT_LIMIT);
+	assert.equal(record.root?.length, 300);
+	// A local path in `display` takes the same window a command does.
+	const longPath = { kind: "local-write", tool: "write", path: "/" + "d".repeat(400) + "/file.ts" } as const;
+	assert.ok(promptCallText(longPath).length <= 300);
+	assert.match(promptCallText(longPath), /\.\.\. \(\+\d+ more chars\) \.\.\./);
+	assert.equal(GUARD_PROMPT_CUSTOM_TYPE, "guard-prompt-v1");
 });
 
 test("promptActionFor, promptCallText, and promptCallSubjects project one call", () => {
