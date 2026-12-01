@@ -30,7 +30,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { backgroundAnsi, foregroundAnsi, indexedColor, mixColors, parseColor, rgbColor, truncateToWidth, visibleWidth, type Color } from "@earendil-works/pi-tui";
+import { backgroundAnsi, colorToOkhsl, foregroundAnsi, indexedColor, mixColors, okhslColor, parseColor, rgbColor, truncateToWidth, visibleWidth, type Color } from "@earendil-works/pi-tui";
 import { execFile } from "child_process";
 import { readFileSync } from "node:fs";
 import * as os from "os";
@@ -156,12 +156,17 @@ function sanitize(text: string): string {
 const PILL_CAP_LEFT  = "\uE0B6";  // nf-pl-left_half_circle_thick
 const PILL_CAP_RIGHT = "\uE0B4";  // nf-pl-right_half_circle_thick
 
-// How far the fill moves from the status color toward the background. At full
-// depth the deep mix reads as a subtle chip; at 256-color depth it quantizes to
-// black, which would hide the pill against the background, so the mix stops
-// short of that (indices 17/52/58/235 rather than 16).
+// How far the fill moves from the status color toward the background.
 const PILL_TINT = 0.8;
-const PILL_TINT_256 = 0.65;
+
+// The fill's lightness is held in this band, at the level pi's own dark
+// background tokens use. Left alone it follows the status color's, and a bright
+// status color mixes to a fill that lands on the terminal background: session-cost's
+// near-white #dee0e1 mixed to #121212, one thousandth of lightness away from a
+// #0f1217 background, so its pill was invisible. Holding the level also keeps the
+// fill off black at 256-color depth, where a deeper mix quantizes to index 16.
+const PILL_LIGHTNESS_DARK = 0.24;
+const PILL_LIGHTNESS_LIGHT = 0.76;
 
 // How many parameters an SGR code carries, so an extended color's arguments are
 // never read as codes of their own: "38;2;r;g;b" carries four after the 38, which
@@ -210,9 +215,14 @@ function renderStatusPill(text: string, theme: Theme): string {
 	const statusColor = firstForeground(text);
 	if (!statusColor) return text;
 
+	const dark = theme.appearance === "dark";
+	const mixed = mixColors(statusColor, dark ? rgbColor(0, 0, 0) : rgbColor(255, 255, 255), PILL_TINT);
+	// Keep the status color's hue, hold its lightness (see PILL_LIGHTNESS_*).
+	const channels = colorToOkhsl(mixed);
+	const lightness = dark ? Math.max(channels.l, PILL_LIGHTNESS_DARK) : Math.min(channels.l, PILL_LIGHTNESS_LIGHT);
+	const fill = okhslColor(channels.h, channels.s, lightness);
+
 	const mode = theme.getColorMode();
-	const background = theme.appearance === "dark" ? rgbColor(0, 0, 0) : rgbColor(255, 255, 255);
-	const fill = mixColors(statusColor, background, mode === "truecolor" ? PILL_TINT : PILL_TINT_256);
 	const fg = foregroundAnsi(fill, mode);
 	const bg = backgroundAnsi(fill, mode);
 

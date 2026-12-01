@@ -21,7 +21,7 @@ import coloredFooter from "../extensions/colored-footer.ts";
 // (zero-width for visibleWidth, like the actual renderer) with per-source
 // codes so assertions can tell which path a segment took. colorToHex
 // normalizes parsed Color objects back to "#rrggbb" for the truecolor code.
-import { backgroundAnsi, colorToHex, foregroundAnsi, indexedColor, mixColors, rgbColor, visibleWidth, type Color } from "@earendil-works/pi-tui";
+import { backgroundAnsi, colorToHex, colorToOkhsl, foregroundAnsi, indexedColor, mixColors, okhslColor, rgbColor, visibleWidth, type Color } from "@earendil-works/pi-tui";
 
 const TOKEN_CODES: Record<string, string> = {
 	dim: "2",
@@ -38,9 +38,11 @@ function hexToAnsi(hex: string): string {
 }
 
 // The pill fill the extension computes for a status color on a dark theme: the
-// color mixed toward black, as the caps' foreground and the body's background.
-function pillFill(color: Color, tint: number, mode: "truecolor" | "256color" = "truecolor"): { fg: string; bg: string } {
-	const fill = mixColors(color, rgbColor(0, 0, 0), tint);
+// color mixed toward black with its lightness held at the token level (0.24), as
+// the caps' foreground and the body's background.
+function pillFill(color: Color, mode: "truecolor" | "256color" = "truecolor"): { fg: string; bg: string } {
+	const mixed = colorToOkhsl(mixColors(color, rgbColor(0, 0, 0), 0.8));
+	const fill = okhslColor(mixed.h, mixed.s, Math.max(mixed.l, 0.24));
 	return { fg: foregroundAnsi(fill, mode), bg: backgroundAnsi(fill, mode) };
 }
 
@@ -485,7 +487,7 @@ async function main() {
 			},
 		});
 		const line = rendered.split("\n").at(-1)!;
-		const guard = pillFill(rgbColor(255, 255, 0), 0.8);
+		const guard = pillFill(rgbColor(255, 255, 0));
 		test(
 			"pill: truecolor status is filled with a tint of its own color",
 			line.includes(`${guard.fg}\uE0B6\x1b[39m${guard.bg} \x1b[38;2;255;255;0mguard: no sandbox`),
@@ -496,7 +498,7 @@ async function main() {
 			line.includes(`\x1b[49m${guard.fg}\uE0B4`),
 			line,
 		);
-		const pony = pillFill(indexedColor(12), 0.8);
+		const pony = pillFill(indexedColor(12));
 		test(
 			"pill: a 16-color status is tinted from its palette color",
 			line.includes(`${pony.bg} \x1b[94m🐴 ponytail: FULL`),
@@ -525,7 +527,7 @@ async function main() {
 			},
 		});
 		const line = rendered.split("\n").at(-1)!;
-		const cost = pillFill(indexedColor(208), 0.8);
+		const cost = pillFill(indexedColor(208));
 		test(
 			"pill: a 256-color status is tinted from its palette color",
 			line.includes(`${cost.bg} \x1b[38;5;208m💸 pup not authenticated`),
@@ -540,7 +542,7 @@ async function main() {
 		);
 		test(
 			"pill: a color combined with another attribute in one sequence still tints",
-			line.includes(`${pillFill(rgbColor(255, 255, 0), 0.8).bg} \x1b[1;38;2;255;255;0mguard: bold and colored`),
+			line.includes(`${pillFill(rgbColor(255, 255, 0)).bg} \x1b[1;38;2;255;255;0mguard: bold and colored`),
 			line,
 		);
 		cleanup();
@@ -562,15 +564,15 @@ async function main() {
 	}
 
 	// ── Status pills: 256-color terminal depth ─────────────────────────────────
-	// At this depth a mix as deep as the truecolor one quantizes to black, which
-	// would hide the pill against the background, so the mix stops short.
+	// The held lightness also keeps the fill off black here, where a mix as deep
+	// as the truecolor one would quantize to index 16 and hide the pill.
 	{
 		const { rendered, cleanup } = await makeCase({
 			colorMode: "256color",
 			statuses: { guard: "\x1b[38;5;226mguard: no sandbox\x1b[39m" },
 		});
 		const line = rendered.split("\n").at(-1)!;
-		const fill = pillFill(indexedColor(226), 0.65, "256color");
+		const fill = pillFill(indexedColor(226), "256color");
 		test(
 			"pill: at 256-color depth the fill is a real color, not black",
 			line.includes(`${fill.bg} \x1b[38;5;226mguard: no sandbox`) && !line.includes("\x1b[48;5;16m"),
@@ -579,6 +581,29 @@ async function main() {
 		test(
 			"pill: the caps use the same 256-color fill",
 			line.includes(`${fill.fg}\uE0B6`) && line.includes(`${fill.fg}\uE0B4`),
+			line,
+		);
+		cleanup();
+	}
+
+	// ── Status pills: a bright status color still gets a visible fill ─────────
+	// Mixing a near-white status color toward black lands the fill on the terminal
+	// background (#121212 against the #0f1217 this terminal reports), so the fill's
+	// lightness is held at the token level instead of following the status color's.
+	{
+		const bright = rgbColor(222, 224, 225);
+		const { rendered, cleanup } = await makeCase({
+			statuses: { cost: "\x1b[38;2;222;224;225m$0.47 session\x1b[39m" },
+		});
+		const line = rendered.split("\n").at(-1)!;
+		test(
+			"pill: a bright status color gets a fill lifted off the background",
+			line.includes(`${pillFill(bright).bg} \x1b[38;2;222;224;225m$0.47 session`),
+			line,
+		);
+		test(
+			"pill: the fill is not the plain mix, which would land on the background",
+			!line.includes(backgroundAnsi(mixColors(bright, rgbColor(0, 0, 0), 0.8), "truecolor")),
 			line,
 		);
 		cleanup();
