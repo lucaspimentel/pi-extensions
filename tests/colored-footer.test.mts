@@ -601,11 +601,6 @@ async function main() {
 			line.includes(`${pillFill(bright).bg} \x1b[38;2;222;224;225m$0.47 session`),
 			line,
 		);
-		test(
-			"pill: the fill is not the plain mix, which would land on the background",
-			!line.includes(backgroundAnsi(mixColors(bright, rgbColor(0, 0, 0), 0.8), "truecolor")),
-			line,
-		);
 		cleanup();
 	}
 

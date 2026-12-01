@@ -159,12 +159,10 @@ const PILL_CAP_RIGHT = "\uE0B4";  // nf-pl-right_half_circle_thick
 // How far the fill moves from the status color toward the background.
 const PILL_TINT = 0.8;
 
-// The fill's lightness is held in this band, at the level pi's own dark
-// background tokens use. Left alone it follows the status color's, and a bright
-// status color mixes to a fill that lands on the terminal background: session-cost's
-// near-white #dee0e1 mixed to #121212, one thousandth of lightness away from a
-// #0f1217 background, so its pill was invisible. Holding the level also keeps the
-// fill off black at 256-color depth, where a deeper mix quantizes to index 16.
+// The fill's lightness is held in this band, near where pi's own dark background
+// tokens sit, since pi exposes no token for it. Left to follow the status color's,
+// a bright color mixes to a fill that lands on the terminal background and the pill
+// disappears, and a deeper mix quantizes to black at 256-color depth.
 const PILL_LIGHTNESS_DARK = 0.24;
 const PILL_LIGHTNESS_LIGHT = 0.76;
 
