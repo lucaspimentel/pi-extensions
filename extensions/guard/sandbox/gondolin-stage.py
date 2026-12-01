@@ -26,7 +26,7 @@ def compile_patterns(patterns, case_insensitive: bool):
 
 
 def matches_any(name_nfc: str, regexes) -> bool:
-    return any(r.match(name_nfc) is not None for r in regexes)
+    return any(r.fullmatch(name_nfc) is not None for r in regexes)
 
 
 def copy_reg_fd(src_fd: int, dst_fd: int, max_remaining: int) -> int:

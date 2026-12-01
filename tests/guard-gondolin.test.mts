@@ -37,7 +37,7 @@ import {
 	type GondolinAssets,
 } from "../extensions/guard/sandbox/gondolin-assets.ts";
 import { buildGondolinVmOptions, executeGondolinBash, type GondolinVmLike } from "../extensions/guard/sandbox/gondolin-run.ts";
-import { stageWorkspaceSnapshot } from "../extensions/guard/sandbox/gondolin-stage.ts";
+import { compileExceptionRegexes, stageWorkspaceSnapshot } from "../extensions/guard/sandbox/gondolin-stage.ts";
 import { isMaskedName } from "../extensions/guard/sandbox/spec.ts";
 import {
 	SHELL_GONDOLIN_FAILURE_HINT,
@@ -430,6 +430,29 @@ test("TS spec mask semantics match staged snapshot omissions", { skip: TEST_PYTH
 		assert.equal(existsSync(path.join(stagedCase.stagedDir, entry.name)), !entry.masked, `case-insensitive parity for ${entry.name}`);
 	}
 	stagedCase.cleanup();
+});
+
+test("literal asterisks in mask exceptions do not expose .env", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+	const exception = new RegExp(compileExceptionRegexes([".env.*"])[0]);
+	assert.equal(exception.test(".env.*"), true);
+	assert.equal(exception.test(".env"), false);
+	const base = makeTempDir(t, "guard-stage-literal-exception-");
+	const ws = path.join(base, "ws");
+	const rt = path.join(base, "rt");
+	mkdirSync(ws);
+	mkdirSync(rt);
+	writeFileSync(path.join(ws, ".env"), "secret");
+	if (process.platform !== "win32") {
+		writeFileSync(path.join(ws, ".env.*"), "literal exception");
+		writeFileSync(path.join(ws, ".env.example\n"), "secret");
+	}
+	const staged = await stageWorkspaceSnapshot({ workspace: ws, runtimeDir: rt, pythonPath: TEST_PYTHON!, maskExceptions: [".env.*"] });
+	assert.equal(existsSync(path.join(staged.stagedDir, ".env")), false);
+	if (process.platform !== "win32") {
+		assert.equal(readFileSync(path.join(staged.stagedDir, ".env.*"), "utf8"), "literal exception");
+		assert.equal(existsSync(path.join(staged.stagedDir, ".env.example\n")), false);
+	}
+	staged.cleanup();
 });
 
 test("stageWorkspaceSnapshot enforces byte, file-count, depth, and timeout caps without publishing", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {

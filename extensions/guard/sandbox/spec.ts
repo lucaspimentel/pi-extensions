@@ -263,7 +263,7 @@ export function protectedTopLevelNames(extra: readonly string[] = []): string[] 
 
 /** Compile a basename pattern into an anchored regex source string (`*` wildcard optional). */
 export function patternToRegexSource(pattern: string, allowWildcard = true): string {
-	const escape = (part: string) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+	const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	return allowWildcard
 		? `^${pattern.split("*").map(escape).join("[^/]*")}$`
 		: `^${escape(pattern)}$`;
