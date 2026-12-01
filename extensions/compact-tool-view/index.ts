@@ -15,9 +15,6 @@
  * own fallback would have drawn (see `fallbackBodyText`), so expanding is never
  * a no-op. Display-only: the model-facing content and `structuredContent` are
  * never changed, and neither guard policy nor the call row is touched.
- *
- * timestamps registers its own resolver for every tool name and both delegate
- * through `next()`, so the two compose in either load order.
  */
 
 import {

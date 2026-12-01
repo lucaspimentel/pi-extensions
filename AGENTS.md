@@ -15,7 +15,7 @@ npm ci                    # install (CI uses this)
 npx tsc --noEmit          # typecheck (covers extensions/**/*.ts only; tests are not typechecked)
 npm run test:ci           # CI suite (Node 22 and 26)
 npm run test:guard        # guard suite (also runs the git-read and gh-read tests)
-npm run test:gh-read      # also: test:git-read, test:jira, test:timestamps
+npm run test:gh-read      # also: test:git-read, test:jira
 node --test tests/<name>.test.mts   # single test file
 node --test --test-name-pattern="<substring>" tests/<name>.test.mts   # single test
 ```

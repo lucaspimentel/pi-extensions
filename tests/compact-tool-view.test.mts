@@ -13,7 +13,6 @@ import { join } from "node:path";
 import { Text } from "@earendil-works/pi-tui";
 
 import compactToolView from "../extensions/compact-tool-view/index.ts";
-import timestampsExtension from "../extensions/timestamps/index.ts";
 import { DEFAULT_MODES, loadModes, resolveMode } from "../extensions/compact-tool-view/config.ts";
 import { gistFor } from "../extensions/compact-tool-view/gist.ts";
 
@@ -789,32 +788,4 @@ test("codemode result lines render in the normal output role", () => {
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9Script failed, 0 calls")), JSON.stringify(lines));
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9boom")), JSON.stringify(lines));
 	assert.ok(!lines.some((line) => line.includes("\u27e8muted\u27e9")), JSON.stringify(lines));
-});
-
-test("composition: timestamps wraps the collapsed gist when it loads first", () => {
-	// pi builds the chain in load order: the first resolver is outermost and
-	// calls next(). timestamps is listed before compact-tool-view in
-	// package.json, so it wraps our collapsed gist and still adds its dim
-	// result line. Both delegate through next(), so neither assumes the order.
-	const handlers = new Map<string, (...args: any[]) => any>();
-	let tsResolver: any;
-	const tsPi: any = {
-		on(event: string, handler: (...args: any[]) => any) {
-			handlers.set(event, handler);
-			return () => {};
-		},
-		registerToolRenderer(r: any) {
-			tsResolver = r;
-		},
-	};
-	(timestampsExtension as any)(tsPi);
-	const loaded = loadExtension(emptyDir());
-	const wrapped = tsResolver("read", () => loaded.resolver("read", () => makeBase()));
-	handlers.get("tool_execution_start")!({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: {} });
-	handlers.get("tool_execution_end")!({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: {}, isError: false, durationMs: 2000 });
-	const lines = renderLines(
-		wrapped.renderResult(textResult("a\nb\nc"), { expanded: false, isPartial: false }, theme, makeContext()),
-	);
-	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e93 lines")), JSON.stringify(lines));
-	assert.ok(lines.some((line) => line.includes("\u27e8dim\u27e9ran ")), JSON.stringify(lines));
 });

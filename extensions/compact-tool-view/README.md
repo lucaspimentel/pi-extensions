@@ -81,8 +81,6 @@ returns a copy of the base renderers with only `renderResult` replaced, so
 `renderShell` and `renderCall` (including guard's shell call header) are
 preserved. The gist is collapsed-only; expanded and streaming views delegate to
 the base renderer, or to a synthesized fallback body when the base has none.
-Composition: `timestamps` registers its own resolver and
-both delegate through `next()`, so they compose in either load order.
 
 `host_bash`, `ffgrep`, and `fffind` are deliberate overrides of renderers those
 extensions register, and `codemode` is a deliberate collapsed-only override of

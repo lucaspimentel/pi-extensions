@@ -209,8 +209,7 @@ that collapsed body: expanded and streaming views still show pi's own view (the
 last 8 nested calls with status icons and durations, the `Model calls: $x`
 total, a 5-line output preview, a `Full output: <path>` line, and the
 `Elapsed`/`Took` timer). Those are deliberate losses while collapsed, as is the
-duration: the collapsed row still gets `timestamps`' own `ended <time>` line
-when the run crossed a displayed second, but never a duration.
+duration: the collapsed row never shows one.
 
 | Case | Gist |
 | --- | --- |
@@ -341,16 +340,6 @@ field, so `context.args.content` is available at render time. This is an
 assumption about the renderer context, stated as such: if a future pi stops
 passing `content` in the render context, the gist falls back to the generic
 `N lines`.
-
-## Composition with `timestamps`
-
-`extensions/timestamps/index.ts` already registers a resolver that delegates
-through `next()` and wraps `renderCall`/`renderResult` for every tool name.
-Resolvers compose in extension load order and both delegate through `next()`, so
-neither assumes it is outermost and both keep working. `next()` is called fresh
-on every invocation.
-
-Verified at the resolver level: pi's chain is `resolvers[0](name, () => resolvers[1](...))`, so the first resolver is outermost. In the shipped order (`timestamps` is listed before `compact-tool-view` in `package.json`), `timestamps` wraps the collapsed gist and its dim result line (`ran 2.0s`) still renders under it, and the call-row `started` line is untouched either way. If `compact-tool-view` were outermost, the collapsed gist replaces the base result wholesale and that result line is not rendered collapsed (expanded still shows it, because expanded delegates to the base). This is a consequence of replacing `renderResult`, accepted by the settled design; only the order in the manifest changes which of the two happens.
 
 ## Out of scope
 
