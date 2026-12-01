@@ -11,11 +11,13 @@ integration) implemented in `extensions/plan.ts` (2026-10-07), retired
 2026-10-26 in favor of the agent-skills plan skill and deleted 2026-10-28;
 step 5 (subagent inheritance) implemented (2026-10-07); dialog gate, spinner,
 cancellation, and owned overlays implemented and visually confirmed by the
-user (2026-10-09). The save/deny/compound prompt contract below is confirmed
-but not implemented; step 6 switchover is not authorized.**
+user (2026-10-09). The save/deny/compound prompt contract below was confirmed
+2026-10-09 and implemented 2026-10-13; the step-6 switchover has happened
+(`extensions/pi-tool-permissions/` was deleted 2026-11-01, see the decision
+log), so the coexistence notes below are historical.**
 
 Scope: a new `guard` extension that replaces `extensions/pi-tool-permissions/`
-(still loaded until switchover), `extensions/python/`, and
+(deleted 2026-11-01; see the decision log), `extensions/python/`, and
 `extensions/node/` (the two standalone directories were deleted 2026-10-28;
 see the decision log), plus changes to `extensions/subagent/`. The standalone
 `extensions/pwsh.ts` extension and the `extensions/plan.ts` integration were
@@ -151,7 +153,8 @@ Holes, verified 2026-10-02:
   2026-10-28.)
 - **Rollout:** build guard alongside the old extensions until it reaches
   parity, then switch over. No patches to the old code in the meantime.
-- **Coexistence (steps 2 through 5):** guard is registered in
+- **Coexistence (steps 2 through 5; historical, the old extension was
+  deleted 2026-11-01):** guard is registered in
   `pi.extensions` from step 2 on and runs next to pi-tool-permissions in
   **observe-only** mode: its `tool_call` hook computes each decision,
   publishes it on the `guard:decision` event, and never blocks or prompts.
@@ -159,7 +162,7 @@ Holes, verified 2026-10-02:
   with the enforcing extension on real sessions. pi-tool-permissions keeps
   enforcing until switchover; guard's own tools (step 3) are the first
   calls guard enforces.
-- **Step 3 coexistence contract (settled 2026-10-06):**
+- **Step 3 coexistence contract (settled 2026-10-06; historical):**
   - guard enforces only its own four tools (`bash`, `host_bash`, `python`,
     `node`); every other tool stays observe-only, except the secret-mask
     `tool_result` filter on grep/ffgrep (filtering, not blocking).
@@ -191,11 +194,13 @@ Holes, verified 2026-10-02:
 - New file **`guard.json`**: user scope at `~/.pi/agent/guard.json`,
   project scope at `<cwd>/.pi/guard.local.json` (machine-local; `.pi/` is a
   protected path, so the model cannot edit it). Keys: `cycleShortcut`,
-  `protectedPaths`, `maskPatterns`, `maskExceptions`, `webFetchAllow`,
-  `hostBash` (`allow`/`ask`/`deny` lists of `HostBash(...)` rules, replacing
-  `Bash(...)`), `readRoots`, `writeRoots`, `toolClasses`, `bashValidators`,
-  the classifier pin, and the natural-language lists. Scalars: project wins;
-  lists: union with dedupe. A corrupt file is ignored with a warning and
+  `protectedPaths`, `maskPatterns`, `maskExceptions`, `discoveryPruneNames`,
+  `webFetchAllow`, `hostBash` (`allow`/`ask`/`deny` lists of `HostBash(...)`
+  rules, replacing `Bash(...)`), `readRoots`, `writeRoots`, `toolClasses`,
+  `bashValidators`, the classifier pin, and the natural-language lists.
+  Scalars: project wins (`discoveryMatchCap` and `discoveryTimeoutMs` fall
+  back project-valid, then user-valid, then the default); lists: union with
+  dedupe. A corrupt file is ignored with a warning and
   never discards the other scope.
 - **Classifier model pin** (2026-10-30, supersedes the `classifier`
   `{ provider, model }` object and its project-wins merge): the top-level
@@ -217,7 +222,7 @@ Holes, verified 2026-10-02:
   in guard carries over:
   - `Bash(...)` rules -> `HostBash(...)` in the same slot;
   - `readAllowPaths` -> `readRoots`; `writeAllowPaths` -> `writeRoots`;
-  - `WebFetch(domain:x)` allow rules -> `webFetchAllow` URL globs;
+  - `WebFetch(https://github.com/*)` allow rules -> `webFetchAllow` URL globs;
   - MCP allow rules -> read entries in `toolClasses`;
   - `bashValidators` and the auto-mode classifier lists as-is; the
     user-scope `autoMode.classifier` becomes `"model": "provider/modelId"`,
@@ -314,8 +319,8 @@ Holes, verified 2026-10-02:
   Other UX items stay separately tracked in the root TODO.md; step 6
   remains unauthorized.
 - **Dialog gate (2026-10-08):** one `DialogGate` instance per guard factory
-  serializes execution approvals, read-grant prompts, the profile picker, and
-  the migrate confirmation. Ordering is FIFO among requests that reach the
+  serializes execution approvals, read-grant prompts, the profile picker, the
+  migrate confirmation, and the `/guard model` classifier picker. Ordering is FIFO among requests that reach the
   gate; ordering by original tool-call invocation is not promised when
   asynchronous classification precedes enqueueing. The gate is independent of
   the execution queue:
@@ -920,7 +925,8 @@ One line, fixed clause order, semicolon separated:
   allow-edits), `rules, then read-only tier, then classifier` (auto),
   `rules, then read-only tier, then allow` (trusted),
   `deny/ask rules, else allow` (yolo), `allow` (unrestricted),
-  `prompted (in-root or not)` (default writes),
+  `prompted (in-root or not), and sandboxed bash writes the workspace
+  directly` (default writes),
   `in-root allowed, out-of-root prompt` (allow-edits),
   `in-root classified, out-of-root prompt` (auto), `allowed`
   (trusted/yolo/unrestricted). Degraded research renders
@@ -930,9 +936,12 @@ One line, fixed clause order, semicolon separated:
   the remote/secret-mask cells are deliberately absent: they are too granular
   for one line or already covered by the tool descriptions and the deny
   reasons the model reads when it hits them.
+- One health clause can be inserted after `writes` and before the lock tail:
+  `bash parser unavailable (<diagnostic>); host shell commands fail closed to
+  a prompt` whenever the shell-ast parser is unavailable.
 - Expected text at full sandbox, unlocked, not inherited:
   - research: `guard: profile research; sandbox full; host shell denied; writes denied`
-  - default: `guard: profile default; sandbox full; host shell rules, then read-only tier, then prompt; writes prompted (in-root or not)`
+  - default: `guard: profile default; sandbox full; host shell rules, then read-only tier, then prompt; writes prompted (in-root or not), and sandboxed bash writes the workspace directly`
   - allow-edits: `guard: profile allow-edits; sandbox full; host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt`
   - auto: `guard: profile auto; sandbox full; host shell rules, then read-only tier, then classifier; writes in-root classified, out-of-root prompt`
   - trusted: `guard: profile trusted; sandbox full; host shell rules, then read-only tier, then allow; writes allowed`
@@ -1042,7 +1051,7 @@ For every profile except yolo and unrestricted:
 Read-only in every sandbox. For write/edit: deny in research, prompt from
 default through trusted, allowed in yolo.
 
-- Workspace: `.git/hooks`, `.git/config`, `.git/info`, `.pi/`, `.claude/`,
+- Workspace: `.git` (the whole top-level entry), `.pi/`, `.claude/`,
   `.agents/`, `.vscode/`, `.idea/`, `.envrc`.
 - Repo instruction files: `AGENTS.md`, `CLAUDE.md`, repo `skills/`.
 - Host: `~/.pi/agent/**` (config, installed extensions, memory) and shell rc
@@ -1111,7 +1120,7 @@ inheritance keep their existing behavior.
 ### Contract
 
 - One environment variable, `PI_GUARD_INHERIT`, carries a bounded, strictly
-  validated JSON object `{ version: 1, profile, nonce }` (`policy/inheritance.ts`,
+  validated JSON object `{ version: 2, profile, nonce }` (`policy/inheritance.ts`,
   pure, no `process.env` access). An absent variable denotes an ordinary
   session; an explicitly present empty or invalid variable blocks the child:
   guard keeps an explicit blocked state (no executable runtime, owned
@@ -1232,8 +1241,8 @@ remain useful.
 
 - This step provides profile inheritance and startup validation only, not
   complete child-tool containment: guard enforces `bash`, `host_bash`,
-  `python`, and `node`; `write`, `edit`, local reads, and remote tools stay
-  observe-only during coexistence.
+  `python`, and `node`, plus `write`/`edit` since 2026-10-16; local reads and
+  remote tools stay observe-only.
 - Child cwd/config differences can change per-call permissions.
 - Running children retain their original snapshot.
 - Environment inheritance governs supported subagent dispatch, not arbitrary
@@ -1476,6 +1485,7 @@ Deliverable: one custom session entry per interactive prompt and per refusal.
 | GitHub read routing in the shell text (2026-11-25) | Trigger: a real session (`/Users/lucas.pimentel/source/datadog/lucas-pimentel`) ran one compound `host_bash` command (`cd`/`echo` plus eight `gh api ... --paginate --jq` reads over PR reviews, issue comments, a PR, PR commits, an issue timeline, more comments, and java PRs) while guard's own text said "(gh, curl, ssh, ...) needs host_bash", even though that session's system prompt already carried gh_read's full `promptGuidelines`. Fix: the routing parentheticals say "gh writes and auth" (plain reads are not the escape), a third ungated, tool-name-free `SANDBOX_TOOL_GUIDELINES` bullet points at the dedicated read tools, and per-request routing is the new pure `readToolRoutingClause(loadout)` (`extensions/guard/tools/shell.ts`), which takes a structural `{ declared, callable }` (no pi types) and is threaded as an optional third argument to both description builders by `prepareSandboxDescriptions(loadout)`. Clause matrix: gh_read declared -> "GitHub reads are gh_read, not a shell." (the fan-out sentence when codemode is also reachable); gh_read reachable only from codemode -> "GitHub reads are gh_read from one codemode script, not a shell."; git_read declared/codemode-only -> the matching local-git sentence; absent or malformed loadout -> the empty string, so a clause failure can never cost the live path substitution. The registration-time call passes no loadout, so the static pre-runtime fallback names no tool; the gh_read tool-side half (merged bullet, recipes routes, snippet clause) is recorded in `docs/gh-read-design.md`. Deliberately excluded: a call-time advisory (record-only policy, TODO.md) and edits to the yesterday-summary skill in another repository. Suites: `tests/guard-shell-hints.test.mts` (parentheticals, placement, the no-clause text, byte-identity, the clause matrix) and `tests/guard-harness.test.mts` (guideline content invariants, loadout threading); `tests/gh-read-tool.test.mts` covers the tool-side merge. The clause is computed where pi applies the active tool set (`prepareLoadout` is called from `_applyToolLoadout`, `dist/core/agent-session.js:1245-1275`, not once per model request), so a session with a stable loadout renders stable description text and the clause cannot churn the request payload on its own. Measurement record (this row is its home; the 2026-11-25 TODO entry was folded into it, and an earlier TODO entry was closed by the `issues/{n}/events` half of this change). Pre-change baseline from a Node scan of this host's session store, current session excluded: 19 files, 18 sessions, `gh_read` declared in every one, 29 `gh api` reads across 12 command lines (3 mutating `--method POST` calls excluded), families `search/*` 5, `pulls/{n}/comments` 4, `pulls/{n}/reviews` 3, `issues/{n}/comments` 3, `releases|tags` 3, `compare/*` 2, `commits/*` 1, `issues/{n}/timeline` 1, user `--jq .login` 1, single-target PR/issue metadata 6, plus 10 `gh pr-threads` and 3 `gh pr view` (one inside a loop); `duckdb` is absent on this host (exit 127), so the endpoint normalization is a Node pass over the calls' argv rather than the duckdb pipeline of the earlier sweeps, and because the store holds two days of sessions these totals are not comparable with the 2026-10-29 sweep in `docs/gh-read-design.md`. Coverage audit against those families: user `--jq .login` -> `auth status`; `issues/{n}/timeline`, push/force-push/review-request events and the `issues/{n}/events` URL -> `issue timeline`; `pulls/{n}/reviews` -> `pr reviews`; `pulls/{n}/comments` -> `pr comments`; `issues/{n}/comments` -> `issue comments`; PR commit lists -> `pr view --json commits`; single-target PR/issue metadata -> the native `pr view`/`issue view`; uncovered by decision with measured counts `search/*` 5, `releases|tags` 3, `compare/*` 2, and `branches/*`, `pulls/{n}/files`, `actions/jobs/*`, `graphql` all 0. Replay (one sample: the same `yesterday-summary` skill request, `baseten/deepseek-v4-1-flash` at `high`, session `01a2141b-540c-76db-990b-e268204626be`): 0 `gh api` commands against 8 in the trigger session, 11 `gh_read` invocations, every one from `codemode` (3 of the 8 scripts, covering `pr reviews`, `pr comments`, `issue timeline`, and `pr batch`) and no top-level `gh_read` call at all; shell-based GitHub reads were 1 `gh auth status`, 1 `gh extension list` with 1 `gh pr-threads list` probe, the skill's own `gh_activity.py` collector (which uses `gh search prs` and contains no `gh api`), and exactly one unprescribed read, `GH_TOKEN=$(gh auth token -u lucas-pimentel_ddog) gh pr view 8 -R ddoghq/apm-serverless-test-apps --json ...`, taken only after two `gh_read` calls were rejected with `unknown field 'repo' for native subcommand 'pr view'`. No rate claim: one session shows the guidance reaches a request, not that it changed a rate, and the post-push rescan that would is the outstanding half of the `Guidance re-check` bullet in TODO.md. The record-only policy held: no call-time advisory and no rewrite of the skill in the other repository; the sandboxed-`gh` failure hint and the two `gh_read` frictions above are filed as their own TODO items. |
 | macOS test-portability pass (2026-11-27) | Five failures that had been red at baseline on this macOS host (guard degraded: no bwrap, no libseccomp, no `/usr/bin/setsid`, no `/proc`) are fixed, all test-side. The setsid race window now `t.skip`s where the binary is absent; `guard-runtime`'s reserved-mount assertion runs against a reserved mountpoint that resolves to itself (`/usr`) plus the harness tmpdir only where TMPDIR is itself reserved, because reserved mountpoints are matched on the RESOLVED path (that one is a test premise, not a product gap); `guard-shell-hints` and the python worker harness canonicalize their temp fixtures (macOS resolves `os.tmpdir()` through `/private`, which made genuinely mounted paths look unmounted); the two `compileLauncher` refusals plant the cached binary where `launcherCachePath` derives the version dir, so the existing-binary permission check is what refuses instead of the libseccomp/compiler diagnostics preempting it, with the cache-creation path covered by a new toolchain-gated case; the cache-key regex and the prune fixture follow `process.arch`; the read-root filter test treats `/tmp` and `/etc/ssl` as mountable where realpath folds them into `/private`; and `BwrapContext` gains an optional `mergedUsr` (undefined probes the host, which is what every launch does) so the full-mode argv golden asserts BOTH `/usr` layouts wherever it runs rather than whichever layout the host has, closing a permanent CI blind spot for the classic-dirs branch. Product behavior is unchanged: the probe stays in `buildBwrapArgs` beside its other probe-then-fail-closed checks, and no call site passes the new field. Evidence: `npm run test:ci` 1672 tests / 1648 pass / 0 fail / 24 skipped against a 1644/5/23 baseline, `npm run test:guard` green, `npx tsc --noEmit` clean (it covers `extensions/**` only, so the test edits rest on the runs). The Linux side of every probe is asserted by CI (ubuntu, merged-/usr, `libseccomp-dev`), not by this host. Two gaps are filed in TODO.md rather than hidden: the setsid window and the `/proc` mount-parse assertions are Linux-only. |
 | Herdr attention for guard dialogs (2026-11-30) | Trigger: guard prompts never showed as needing attention under herdr-app while the rpiv ask-user questionnaire did. Root cause (verified, not inferred): herdr-app derives pane attention from the **OSC 7501 program status** the program in the pane writes. It answers Pi's `ESC]7501;?` query with `states=idle,working,done,blocked,error:kinds=permission,question,auth`, ranks a tab/space by the most urgent agent (`blocked > done > working > idle`), and records `status: {state, app, msg}` per terminal in `~/.local/state/herdr-core/default/terminals.json`. Pi core reports `blocked` only for a dialog that asks: native dialogs do it automatically (`dialogBlockedStatus`), `ui.custom` only when the caller passes `options.blocked` (honored for inline mounts from 1.5.0, which is why the paragraph that follows raises the package floor to 1.7.0). rpiv passes it; guard never did. Guard's legacy `herdr:blocked` bus event has no consumer under herdr-app (nothing in `~/.pi/agent` listens; the herdr pi integration is not installed, and the herdr 0.9.5 TUI product has no OSC 7501 support at all: zero literal `]7501` bytes, state reported through `pane report-agent`), so the event stays for that product only. Implemented: `ask-overlay.ts` exports `GuardBlockedStatus` and `dialogBlockedStatus` (kind `permission`, message = the dialog title's first line, mirroring Pi's own convention), `DialogStageOptions.blocked`, and both mounts carry it; `ask-components.ts` passes its own titles for the editor and picker. Companion migration (user-chosen over "inline only" and "write OSC directly in the owned path"): the guard-owned overlay fallback is replaced by Pi's own overlay mode. `runOwnedStage` is gone (zero-height `setWidget` bridge to borrow the renderer, canary widget-removal preflight, direct `TUI.showOverlay`, guard-owned `OverlayHandle`, and the unused `own`/`isHidden`/`setHidden`/`fail` context members), replaced by `runOverlayStage` mounting `ui.custom({ overlay: true, overlayOptions, onHandle, blocked })` and keeping only the raw ctrl+] toggle listener, abort settlement, and listener cleanup. `supportsOwnedStages` became `supportsOverlayStages` (`ui.custom` + `onTerminalInput`); the `index.ts` gates and names follow (`customStagesFor`). Deliberate deviations: the canary and the bridge are gone because no widget is written any more, so a host that only failed widget deletion no longer matters, while a host without `ui.custom` now falls back (selector stages) or fails closed (editor/picker) instead of borrowing the renderer; and the overlay leg no longer hides or disposes the handle itself, Pi does. Non-TUI hosts cannot reach the adapter: `customStagesFor` and `gatedSelect` both require `ctx.mode === "tui"`, so the widened capability gate cannot capture RPC or print hosts, and the existing RPC suites keep asserting the native-dialog fallback. Dependency floor: the `blocked` option only became effective for overlays in Pi 1.5.1, so the same change bumped the `@earendil-works/pi-coding-agent` peer and dev floor from `^1.5.0` to `^1.7.0` (the release in use; `package-lock.json` pins the matching pi-tui/pi-ai/pi-agent-core set) and the suites were re-run against it, which is also where `Component.render` tightened to `readonly string[]` (two annotations in the adapter). Residual limits, filed rather than hidden: a lifecycle reset (`resetExtensionUI`) can drop a Pi-owned overlay without calling the completion callback (the dialog still settles from its own dialog signal, and a test pins that: guard calls the captured completion on abort, so the promise resolves rather than hanging), and a stage chain can flash `working` between mounts, accepted like the existing back-to-back dialog flash. Suites: `guard-ask-overlay` (fake host migrated to overlay mode, the four real-TUI tests force the overlay path with a backdrop overlay, host mounting and removal emulated in the fake), `guard-ask-inline`, `guard-ask-components`, `guard-dialogs` (`installOverlay` fake), `guard-harness`; `npx tsc --noEmit` clean and `npm run test:guard` green. |
+| pi-tool-permissions retirement (2026-11-01) | `extensions/pi-tool-permissions/` (index, rules, docs, and the legacy `.mjs` suites) was deleted in `5fc63f5` "Remove deprecated extensions", completing the step-6 switchover inside this package: `pi.extensions` no longer lists the old extension and guard is the registered permission layer (`TODO.md` records the same landing). The coexistence contract above (guard observe-only beside an enforcing pi-tool-permissions, the first-extension-wins dormancy, the manual `"host_bash"` allow entry, and the SANDBOXED_TOOLS quirk) is therefore historical. `/guard migrate` still converts an existing `pi-tool-permissions.json`. |
 
 ## Implementation outline (build alongside, switch over)
 
