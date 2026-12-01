@@ -6,7 +6,7 @@ This file provides guidance to coding agents (Claude Code, pi) when working with
 
 A pi package: personal extensions for the [pi-coding-agent](https://github.com/earendil-works/pi) (`@earendil-works/pi-coding-agent`). It is loaded by pi, not run standalone. The `pi` key in `package.json` is the manifest: `pi.extensions` lists every extension entry point (single `.ts` files or directories with an `index.ts`) and `pi.prompts` lists prompt-template globs. A new extension or prompt directory must be added there to be loaded. `README.md` has a per-extension summary; keep it in sync when adding or changing one.
 
-Pi core packages (`pi-coding-agent`, `pi-ai`, `pi-tui`, `pi-agent-core`, `typebox`) are peer dependencies. Only `html-to-text` is a real runtime dependency.
+Pi core packages (`pi-coding-agent`, `pi-ai`, `pi-tui`, `pi-agent-core`, `typebox`) are peer dependencies, and `pi-coding-agent` is also a dev dependency pinned to the peer floor (`^1.7.0`) so typecheck and tests run against the oldest Pi this package supports. Real runtime dependencies are `@questi0nm4rk/shell-ast` and `html-to-text`.
 
 ## Commands
 
