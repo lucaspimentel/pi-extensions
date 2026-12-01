@@ -59,5 +59,5 @@ Every outcome notifies the user; every outcome except a decline also records a `
 
 ## Debugging
 
-- The command never opens a shell: every child process is an argv-array `execFile` call, so a failing step can be reproduced by running the exact same argv (`git worktree add ...`, `herdr tab create ...`, `herdr agent start ...`) reported in the notification.
+- The command never opens a shell: every child process is an argv-array `spawn` call with no shell, so a failing step can be reproduced by running the exact same argv (`git worktree add ...`, `herdr tab create ...`, `herdr agent start ...`) reported in the notification.
 - Set `HERDR_ENV` to a non-`1` value (or clear `HERDR_WORKSPACE_ID`) to exercise the worktree-only path without herdr.

@@ -7,8 +7,9 @@ content, identities, account IDs, emails, attachment links, and sensitive
 custom-field values are replaced with placeholders.
 
 These are parser fixtures, not byte-exact captures. No write-response fixture
-exists: write shapes were inspected from schemas only and remain unverified
-until authorized smoke testing.
+is committed; the write shapes were observed in the 2026-10-07 authorized
+smoke tests (`extensions/update-jira/README.md`, the verification-gates
+section).
 
 - `issue-digest.json`: getJiraIssue, view "full", explicit
   summary/status/assignee/description fields, markdown requested.

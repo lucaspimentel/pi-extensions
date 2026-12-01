@@ -18,7 +18,8 @@ never re-registers a tool with the same name: that replaces the definition and
 loses prompt metadata (`Command`/`ToolDefinition` registration), and it would
 also drop guard's own shell renderers.
 
-Resolver shape (`dist/core/extensions/types.d.ts:540-545`):
+Resolver shape (`ToolRenderers` and `ToolRendererResolver` in
+`dist/core/extensions/types.d.ts`):
 
 ```
 (toolName, next) => ToolRenderers | undefined
@@ -33,9 +34,9 @@ ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderRe
   it also propagates `undefined` for a name with no renderer at all.
 - Otherwise the resolver returns `{ ...base, renderResult }`. The spread keeps
   `renderShell` and `renderCall`; only `renderResult` is replaced.
-- `registerToolRenderer` shipped in pi 1.0.1
-  (`CHANGELOG.md:403`, `:412` in the pi install), below this repo's declared
-  `^1.3.0` floor in `package.json`, so no minimum-version bump is needed.
+- `registerToolRenderer` shipped in pi 1.0.1 (see `CHANGELOG.md` in the pi
+  install), below this repo's declared `^1.7.0` floor in `package.json`, so no
+  minimum-version bump is needed.
 
 Output is a `@earendil-works/pi-tui` `Text`, as the repo's other renderers use.
 
@@ -193,7 +194,7 @@ Every entry below is `gist`.
 | `ffgrep` | `N matches in M files` from `details.{totalMatched,totalFiles}` |
 | `fffind` | `N files` from `details.totalMatched` |
 | `python`, `node` | the worker status from `details.status` (`ok`, `runtime_error`, ...) |
-| `git_read`, `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `jira_update`, `subagent_list`, `request_read_access` | generic `N lines` |
+| `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `jira_update`, `subagent_list`, `request_read_access` | generic `N lines` |
 | `gh_read`, `git_read` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (both tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
 | `write` | `N lines written` from `context.args.content` (see the assumption below) |
 | `codemode` | see the `codemode` section below |

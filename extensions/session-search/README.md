@@ -56,8 +56,8 @@ file and returns a bounded excerpt:
   custom messages), rendered as `[HH:MM:SS] role: text`. Tool results, system
   messages, tool-call-only messages, and blocklisted injected boilerplate are
   excluded.
-- **Caps** (fixed, no parameters): 2KB per message and 16KB total, enforced by
-  UTF-8 byte length; when the budget is tight, entries farthest from the anchor
+- **Caps** (fixed, no parameters): 2KB per message (characters) and 16KB total
+  (UTF-8 bytes); when the budget is tight, entries farthest from the anchor
   are dropped, but anchor entries and the window center always survive.
 - **Path validation**: the path must resolve inside the sessions directory,
   must be an existing regular `*.jsonl` file, and must carry a `session` header.
