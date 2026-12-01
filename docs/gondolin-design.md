@@ -123,11 +123,14 @@ VM is the execution mechanism only; it is never the authorization layer.
 - Because it is a copy, source edits appear only on the next `bash` call, and
   in-guest writes never reach the checkout.
 - The live integration suite self-skips unless opted in on Darwin arm64, and CI
-  has no Windows job, so the Linux side of the new paths is covered only by the
-  unit suite.
-- The `TODO.md` entry beginning "Evaluate an optional Gondolin VM backend"
-  still describes the work as unstarted; it now carries a pointer to this
-  document rather than a status rewrite.
+  runs only on `ubuntu-latest` (Node 22 and 26), so the live suite never runs
+  there and the Linux side of the new paths is covered only by the unit suite.
+- The `TODO.md` entry for this work now reads as phase 2 only ("Gondolin VM
+  backend, phase 2") and points here for the open scope. The comparisons it
+  originally asked for are spread across the phase-1 sections and the phase-2
+  workstreams; the credential and filesystem-exposure comparison stays its own
+  `TODO.md` entry ("Review sandbox credential and filesystem exposure
+  independently of a VM backend").
 
 ## Phase 2 (open): candidate workstreams
 
@@ -158,7 +161,7 @@ Read roots are filtered and ro-bound 1:1 under bwrap
 `extensions/guard/sandbox/bwrap.ts:345`) and are named in `request_read_access`
 grants.
 Gondolin v1 mounts the workspace snapshot only, and the tool descriptions and
-failure hints say so (`extensions/guard/tools/shell.ts:204,237,332`). Options:
+failure hints say so (`extensions/guard/tools/shell.ts:210,243,338`). Options:
 extend the snapshot to cover granted roots (bounded and filtered the same way),
 mount them as a second read-only provider, or keep them host-only. Trade-off:
 root coverage is what makes `request_read_access` meaningful inside the
@@ -172,7 +175,7 @@ This is the only route back to `python`/`node` on macOS; until it lands, `bash`
 is the whole of the sandbox there. The workers need an extra pipe FD (fd 3 for
 the protocol) and workspace overlays
 (`extensions/guard/tools/worker-launch.ts:58`,
-`extensions/guard/sandbox/spec.ts:208-230`,
+`extensions/guard/sandbox/spec.ts:208-232`,
 `extensions/guard/policy/decision.ts:765`). A VM can carry the FD, but v1 has no
 overlays and no
 persistent process across calls, and each `bash` call gets a fresh VM. Options:
@@ -213,12 +216,10 @@ inherits a staleness contract that has to be visible to the model.
 
 ### 7. Host-mediated egress
 
-Today egress is denied outright and network work routes to `host_bash` (the
-`TODO.md` entry beginning "7. Later: investigate optional host-mediated network
-access for sandboxed executors", which names Gondolin's network security model
-as the reference). Options: keep no-network; allow a curated allowlist through
-the existing HTTP hook layer; a package-registry proxy for `dotnet restore` and
-friends; per-command opt-in network. Trade-off (inference, from the hook API
+Today egress is denied outright and network work routes to `host_bash`. Options:
+keep no-network; allow a curated allowlist through the existing HTTP hook
+layer; a package-registry proxy for `dotnet restore` and friends; per-command
+opt-in network. Trade-off (inference, from the hook API
 surface plus the observed MITM behavior rather than from Gondolin's security
 doc): the proxy is hook-based rather than route-based, so an allowlist may be
 cheaper to express here than over bwrap's all-or-nothing network namespace, and
@@ -231,6 +232,11 @@ deciding, and only a request that needs a response reveals the denial
 (measured 2026-12-01). Decision needed: destination and private-address policy,
 DNS and redirect handling, credential scoping, and whether an allowlisted
 endpoint may receive guest-readable data.
+
+Tracker: the `TODO.md` entry "7. Later: investigate optional host-mediated
+network access for sandboxed executors", which names Gondolin's network security
+model as the reference and owns the deliverable (a written spec before any
+implementation); this section records the options and the measurement caveat.
 
 ### 8. Protected-path audit and quarantine
 
@@ -334,9 +340,9 @@ test looks like.
 - `docs/guard-design.md`, "Opt-in Darwin arm64 Gondolin backend for `bash`"
   (settled record of phase 1).
 - `extensions/guard/README.md`, runtime modes table and sandbox file table.
-- `TODO.md`, the entries beginning "Evaluate an optional Gondolin VM backend"
-  (now carrying a pointer to this document) and "7. Later: investigate optional
-  host-mediated network access for sandboxed executors".
+- `TODO.md`, the "Gondolin VM backend, phase 2" entry (the tracker for this
+  document's open scope) and the "7. Later: investigate optional host-mediated
+  network access for sandboxed executors" entry (workstream 7).
 - `extensions/guard/sandbox/gondolin-assets.ts`, `gondolin-stage.py`,
   `gondolin-stage.ts`, `gondolin-run.ts`.
 - PR #14 (`lucaspimentel/pi-extensions`), merged 2026-12-01, for the review
