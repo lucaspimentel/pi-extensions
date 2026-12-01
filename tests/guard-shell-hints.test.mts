@@ -185,6 +185,7 @@ test("unmountedPathCandidates never flags paths under visible standard dirs", ()
 // ── sandboxFailureHint composition ───────────────────────────────────────────
 
 test("sandboxFailureHint: GitHub commands get conditional, step-specific routing", () => {
+	const mounts = fakeMounts();
 	for (const command of [
 		"gh pr list",
 		"gh api repos/owner/repo/issues | jq .",
@@ -192,7 +193,7 @@ test("sandboxFailureHint: GitHub commands get conditional, step-specific routing
 		"gh api --method POST repos/owner/repo/issues",
 		"gh auth login",
 	]) {
-		const hint = sandboxFailureHint(command, fakeMounts(), HOME);
+		const hint = sandboxFailureHint(command, mounts);
 		assert.match(hint, /For GitHub reads, use gh_read when available and supported, via codemode if needed\./, command);
 		assert.match(hint, /For GitHub writes or authentication, use host_bash for that step only\./, command);
 		assert.doesNotMatch(hint, /Re-run this command with host_bash/, command);

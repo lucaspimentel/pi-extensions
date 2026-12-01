@@ -155,15 +155,14 @@ const PKG_NETWORK_SUBCOMMANDS = new Set(["install", "add", "ci", "update", "upgr
 const WRAPPER_PREFIXES = new Set(["sudo", "nohup", "env", "exec", "command", "nice", "stdbuf"]);
 
 /**
- * Advisory detection of network- or credential-dependent commands: returns the
- * first matching command's display name, unless a `gh` step takes precedence.
- * Used only to make the sandboxed-failure hint specific; it never blocks or
+ * Advisory detection of network- or credential-dependent commands: prefer
+ * `gh`, otherwise use the first match. The failure hint never blocks or
  * reroutes execution, and misses (aliases, functions, unlisted tools) fail
  * open to the generic hint.
  */
 export function hostBoundCommandReason(analysis: ShellCommandAnalysis | null): string | null {
 	if (!analysis?.complete) return null;
-	let reason: string | null = null;
+	let fallbackReason: string | null = null;
 	for (const call of analysis.calls) {
 		let argv = [...call.argv];
 		// Skip leading VAR=value assignments and wrapper commands (the adapter
@@ -175,17 +174,17 @@ export function hostBoundCommandReason(analysis: ShellCommandAnalysis | null): s
 		const root = argv[0].toLowerCase();
 		// Even in a compound call, don't recommend replaying a GitHub read on the host.
 		if (root === "gh") return root;
-		if (reason !== null) continue;
+		if (fallbackReason !== null) continue;
 		if (HOST_BOUND_ROOTS.has(root)) {
-			reason = root;
+			fallbackReason = root;
 			continue;
 		}
 		if (root !== "git" && !PKG_NETWORK_ROOTS.has(root)) continue;
 		const subs = root === "git" ? GIT_NETWORK_SUBCOMMANDS : PKG_NETWORK_SUBCOMMANDS;
 		const sub = argv.slice(1).map((t) => t.toLowerCase()).find((t) => subs.has(t));
-		if (sub !== undefined) reason = `${root} ${sub}`;
+		if (sub !== undefined) fallbackReason = `${root} ${sub}`;
 	}
-	return reason;
+	return fallbackReason;
 }
 
 /** The invariant tail every sandbox failure hint ends with. */

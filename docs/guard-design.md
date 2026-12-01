@@ -297,11 +297,10 @@ Holes, verified 2026-10-02:
   it matches a rule.
 - **Failure hints:** when a sandboxed command fails (network unreachable,
   EROFS on a protected or read-only path, path not mounted), the result adds a
-  hint to use `host_bash` if host access is required. For parsed `gh` steps,
-  including in a compound command, the hint instead routes supported reads
-  to `gh_read` when reachable (via `codemode` if needed), and writes and auth
-  to `host_bash` for that step only. The hint does not infer whether a
-  `gh api` invocation is a read or write and never reroutes execution.
+  hint to use `host_bash` if host access is required. If a command has a
+  parsed `gh` step, the hint recommends `gh_read` for supported reads when
+  available (via `codemode` if needed) and `host_bash` for write or auth
+  steps only. It does not infer whether a `gh api` call is a read or a write.
 - **Ask dialogs (implemented step 3):** explicit ask rules currently offer
   allow once or deny. Fallback prompts offer once, save for project, save
   for user, or deny. Host-shell allow suggestions are glob rules for the
