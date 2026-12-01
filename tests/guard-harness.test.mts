@@ -120,8 +120,7 @@ function harnessCtx(h: Harness, cwd: string, selectResult: string | undefined = 
  * menus, Enter to submit editor prefills, Enter to confirm previews, and
  * space+Enter to continue the deny picker. Mirrors the controlled boundary of
  * a real pi TUI host: `ui.custom` mounts stages INLINE (guard's default
- * presentation) and the setWidget/showOverlay bridge covers the stacking
- * fallback. Optional per-stage actions override the automatic answer for the
+ * presentation, with no other overlay on screen). Optional per-stage actions override the automatic answer for the
  * re-prompt loop tests (picker esc, editor cancellation, a paused second
  * selector). */
 function installOwnedAutopilot(ctx: { ui: Record<string, unknown> }, menuDowns: number[], actions: { picker?: (component: any) => void; editor?: (component: any) => void; selector?: (component: any, index: number) => void } = {}): Array<{ kind: string; text: string }> {
@@ -151,25 +150,10 @@ function installOwnedAutopilot(ctx: { ui: Record<string, unknown> }, menuDowns: 
 		terminal: { columns: 120, rows: 40 },
 		requestRender() {},
 		hasOverlay: () => false,
-		showOverlay(component: any) {
-			const handle = {
-				hidden: false, focused: true,
-				isHidden: () => false, setHidden: () => {},
-				isFocused: () => true, hide: () => {},
-			};
-			drive(component);
-			return handle;
-		},
-	};
-	ctx.ui.setWidget = (key: string, content: unknown) => {
-		if (content === undefined) return;
-		if (typeof content === "function") {
-			(content as (t: unknown, th: unknown) => unknown)(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
-		}
 	};
 	ctx.ui.onTerminalInput = () => () => {};
 	ctx.ui.custom = (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => unknown, options: unknown) => {
-		if (JSON.stringify(options) !== JSON.stringify({ overlay: false })) throw new Error(`harness autopilot: unexpected custom options ${JSON.stringify(options)}`);
+		if ((options as { overlay?: boolean } | undefined)?.overlay !== false) throw new Error(`harness autopilot: unexpected custom options ${JSON.stringify(options)}`);
 		return new Promise((resolve) => {
 			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
 			drive(component);

@@ -3,7 +3,7 @@ import { createBashTool, ExtensionSelectorComponent, type ExtensionAPI, type Ext
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { createGuardAskSelect, supportsOwnedStages } from "./ask-overlay.ts";
+import { createGuardAskSelect } from "./ask-overlay.ts";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime.ts";
@@ -192,9 +192,10 @@ export default function guard(pi: ExtensionAPI) {
 	/**
 	 * Open one guard dialog selector. Presentation routing only: TUI hosts
 	 * render inline in the editor slot by default (runDialogStage in
-	 * ask-overlay.ts stacks the guard-owned hideable overlay when another
-	 * overlay is on screen); hosts or modes without the required capabilities
-	 * fall back to the plain signal-aware native selector inside the adapter.
+	 * ask-overlay.ts stacks the hideable overlay through Pi's overlay mode when
+	 * another overlay is on screen); hosts or modes without the required
+	 * capabilities fall back to the plain signal-aware native selector inside
+	 * the adapter.
 	 */
 	async function gatedSelect(ctx: ExtensionContext, title: string, options: string[], signal: AbortSignal): Promise<string | undefined> {
 		if (ctx.mode !== "tui") return ctx.ui.select(title, options, { signal });
@@ -208,12 +209,16 @@ export default function guard(pi: ExtensionAPI) {
 	 * cosmetic and never change the interaction's result; restoration always
 	 * passes true because the UI API has no visibility getter. RPC and print
 	 * have no terminal spinner (the RPC setter is a no-op) but still emit the
-	 * herdr events, matching the previous per-selector coverage.
+	 * herdr events, matching the previous per-selector coverage. The blocked
+	 * program status (OSC 7501) that Herdr's app reads for pane attention is
+	 * carried by the stage mounts themselves (see ask-overlay.ts), each with
+	 * the dialog title's first line as its message.
 	 */
 	async function admittedDialog<T>(ctx: ExtensionContext, body: () => Promise<T>): Promise<T> {
-		// Report blocked to herdr while a guard dialog awaits user input (the
-		// pane would otherwise show "working"). Ignored outside herdr; released
-		// in the finally below on every settle path.
+		// Report blocked to the herdr TUI product (its pi integration listens on
+		// this bus event) while a guard dialog awaits user input; ignored outside
+		// herdr, and released in the finally below on every settle path. Herdr's
+		// app reads the blocked program status above instead.
 		pi.events.emit("herdr:blocked", { active: true, label: "guard: awaiting user input" });
 		try {
 			if (ctx.mode !== "tui") return await body();
@@ -249,21 +254,20 @@ export default function guard(pi: ExtensionAPI) {
 	}
 	/**
 	 * True when the host can mount guard's editor/picker stages (full save
-	 * contract). The inline presentation needs only `ui.custom` (every TUI host
-	 * provides it); the owned overlay remains the stacking fallback inside the
-	 * stages themselves, and hosts missing it fail closed only while another
-	 * overlay is on screen.
+	 * contract). They need `ui.custom` (every TUI host provides it): the inline
+	 * editor slot by default, Pi's overlay mode as the stacking fallback inside
+	 * the stages themselves.
 	 */
-	function ownedStagesFor(ctx: ExtensionContext): boolean {
+	function customStagesFor(ctx: ExtensionContext): boolean {
 		return ctx.mode === "tui" && typeof (ctx.ui as { custom?: unknown }).custom === "function";
 	}
 	/** The prompt-flow IO surface for one dialog body, bound to this context. */
 	function promptIO(ctx: ExtensionContext): PromptFlowIO {
-		const owned = ownedStagesFor(ctx);
+		const stages = customStagesFor(ctx);
 		return {
 			select: (title, options, signal) => gatedSelect(ctx, title, options, signal),
-			editor: owned ? (title, prefill, signal, noteFor) => editorStage(ctx.ui, signal, { title, prefill, noteFor }) : undefined,
-			picker: owned ? (title, steps, signal, options) => pickerStage(ctx.ui, signal, { title, steps, preselectedOccurrenceIds: options?.preselectedOccurrenceIds, requireSelection: options?.requireSelection }) : undefined,
+			editor: stages ? (title, prefill, signal, noteFor) => editorStage(ctx.ui, signal, { title, prefill, noteFor }) : undefined,
+			picker: stages ? (title, steps, signal, options) => pickerStage(ctx.ui, signal, { title, steps, preselectedOccurrenceIds: options?.preselectedOccurrenceIds, requireSelection: options?.requireSelection }) : undefined,
 			inputText: (title, signal) => ctx.ui.input(title, undefined, { signal }),
 			notify: (message, level) => notify(ctx, message, level),
 		};
@@ -826,14 +830,14 @@ export default function guard(pi: ExtensionAPI) {
 		const call: GuardCall = mapped.kind === "sandboxed-exec" && name === "bash" ? { kind: "host-shell", shell: "host-bash", command: String(input.command ?? "") } : mapped;
 		const shellCall = call.kind === "host-shell" ? call : null;
 		const explanation = shellCall ? explainHostShellCommand(shellCall, policy, analysis) : null;
-		// Persistent saves require the owned editor stages. Capability-limited
+		// Persistent saves require guard's editor stages. Capability-limited
 		// hosts keep the once actions; missing capabilities are detected BEFORE
 		// the dialog so save actions are never offered and then fail.
-		const ownedStages = ownedStagesFor(ctx);
-		const allowPlan = shellCall && explanation && ownedStages ? planAllowSave(shellCall, policy, explanation, analysis) : null;
-		const denySaveSupported = shellCall !== null && ownedStages;
+		const stages = customStagesFor(ctx);
+		const allowPlan = shellCall && explanation && stages ? planAllowSave(shellCall, policy, explanation, analysis) : null;
+		const denySaveSupported = shellCall !== null && stages;
 		// Eligibility for "Allow for this session": an eligible allow plan (which
-		// itself requires the owned stages and rejects explicit asks) plus a
+		// itself requires guard's editor stages and rejects explicit asks) plus a
 		// workspace whose canonical identity resolves. An unresolvable identity
 		// fails closed here, before any dialog, so the action is never offered and
 		// then failed.
@@ -1263,7 +1267,7 @@ export default function guard(pi: ExtensionAPI) {
 				// The helper appends the capability note to refused diagnostics;
 				// denied outcomes carry it here because the steering side effect
 				// already ran and the outcome type has no diagnostic field.
-				const note = ownedStagesFor(ctx) ? "" : CAPABILITY_LIMITED_NOTE;
+				const note = customStagesFor(ctx) ? "" : CAPABILITY_LIMITED_NOTE;
 				return errorResult(`Read request denied.${note} No read grant was made: interpreter workers were not stopped and no previously run code was replayed.`);
 			}
 			return errorResult(outcome.diagnostic);
@@ -1322,10 +1326,10 @@ export default function guard(pi: ExtensionAPI) {
 		}
 		const epoch = rt.epoch;
 		const cwd = rt.policy.cwd;
-		// Capability-limited hosts (no owned editor stages) degrade to session
+		// Capability-limited hosts (no guard editor stages) degrade to session
 		// grant and deny; computed once BEFORE the dialog so save actions are
 		// never offered and then failed.
-		const capabilityNote = caller === "tool" && !ownedStagesFor(ctx) ? CAPABILITY_LIMITED_NOTE : "";
+		const capabilityNote = caller === "tool" && !customStagesFor(ctx) ? CAPABILITY_LIMITED_NOTE : "";
 		try {
 			rt.assertAvailable();
 			const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);

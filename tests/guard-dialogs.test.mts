@@ -23,6 +23,7 @@ import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/co
 import { detectSandboxMode } from "../extensions/guard/sandbox/detect.ts";
 import guardExtension from "../extensions/guard/index.ts";
 import { drainTempDirs, makeTempDir, tempDirs } from "./guard-test-temp.mts";
+import { stageMountCustom, stageMountHandle } from "./guard-stage-host.mts";
 
 const sandboxMode = detectSandboxMode().mode;
 
@@ -187,39 +188,22 @@ function installSelector(ctx: Record<string, any>, log?: string[]): SelectorCont
 
 /** Replace the visibility stub with one that records every call and throws
  * for the directions in `fail`, so best-effort handling can be asserted. */
-/** Extend the fake ui with the owned-stage capabilities and a minimal fake
- * TUI renderer so the real editor/picker stages can mount over a controlled
+/** Extend the fake ui with the stage capabilities and a minimal fake TUI
+ * renderer so the real editor/picker stages can mount over a controlled
  * boundary (same contract as the ask-components tests). The fake custom mounts
- * stages INLINE, mirroring guard's default presentation on a real pi TUI
- * host; the setWidget/showOverlay bridge stays installed for the stacking
- * fallback. */
+ * stages INLINE, mirroring guard's default presentation on a real pi TUI host
+ * with no other overlay on screen; the stacking fallback has its own fake
+ * (installOverlay). */
 function installOwnedStages(ctx: Record<string, any>): { overlays: Array<{ component: any; handle: any }>; pressEnter(): void } {
 	const overlays: Array<{ component: any; handle: any }> = [];
 	const fakeTui = {
 		terminal: { columns: 120, rows: 40 },
 		requestRender() {},
 		hasOverlay: () => false,
-		showOverlay(component: any) {
-			const handle = {
-				hidden: false, focused: true,
-				isHidden: () => handle.hidden,
-				setHidden: (v: boolean) => { handle.hidden = v; },
-				isFocused: () => handle.focused,
-				hide: () => { handle.focused = false; },
-			};
-			overlays.push({ component, handle });
-			return handle;
-		},
-	};
-	(ctx.ui as Record<string, unknown>).setWidget = (key: string, content: unknown) => {
-		if (content === undefined) return;
-		if (typeof content === "function") {
-			(content as (t: unknown, th: unknown) => unknown)(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
-		}
 	};
 	(ctx.ui as Record<string, unknown>).onTerminalInput = () => () => {};
 	(ctx.ui as Record<string, unknown>).custom = (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => unknown, options: unknown) => {
-		if (JSON.stringify(options ?? {}) !== JSON.stringify({ overlay: false })) throw new Error(`owned-stages fake: unexpected custom options ${JSON.stringify(options)}`);
+		if ((options as { overlay?: boolean } | undefined)?.overlay !== false) throw new Error(`owned-stages fake: unexpected custom options ${JSON.stringify(options)}`);
 		return new Promise((resolve) => {
 			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
 			overlays.push({ component, handle: undefined });
@@ -1763,47 +1747,30 @@ test("a failed test still drains its tracked fixtures", () => {
 });
 
 // ── Hideable overlay wiring through the real handlers ────────────────────────
-// In TUI mode gatedSelect renders every guard dialog through the guard-owned
-// hideable overlay adapter (extensions/guard/ask-overlay.ts) instead of the
-// native selector. These tests drive the real registered handlers against a
-// fake host whose setWidget/onTerminalInput mirror the TUI contract; layout,
-// focus, and toggle behavior of the adapter itself are covered in
-// tests/guard-ask-overlay.test.mts.
+// In TUI mode gatedSelect renders every guard dialog through the dialog
+// adapter (extensions/guard/ask-overlay.ts) instead of the native selector.
+// These tests drive the real registered handlers against a fake host whose
+// ui.custom mirrors the TUI contract; layout, focus, and toggle behavior of
+// the adapter itself are covered in tests/guard-ask-overlay.test.mts.
 
-/** Install the overlay capabilities on a context's ui: setWidget runs widget
- * factories against a fake TUI whose showOverlay records the mounted overlay
+/** Install the overlay capabilities on a context's ui: `custom` mounts the
+ * stage over a fake TUI whose showOverlay records the mounted overlay
  * component and returns a controllable handle; onTerminalInput records raw
  * listeners. The select recorder stays installed as the fallback spy. */
 function installOverlay(ctx: Record<string, any>) {
 	const rows = { value: 24 };
-	type OverlayComponent = { render(width: number): string[]; handleInput(data: string): void; dispose(): void };
-	let component: OverlayComponent | null = null;
-	let handle: { hidden: boolean; hideCalls: number; isHidden(): boolean; setHidden(hidden: boolean): void } | null = null;
-	const bridgeEntries = new Map<string, unknown>();
 	const handlers: Array<(data: string) => unknown> = [];
 	const fakeTui = {
 		terminal: { get rows() { return rows.value; }, columns: 80 },
+		// An overlay is already on screen, so guard's inline slot yields and the
+		// stage takes Pi's overlay mode (the path these tests cover).
+		hasOverlay: () => true,
 		requestRender() {},
-		showOverlay(overlayComponent: OverlayComponent) {
-			const h = {
-				hidden: false,
-				focused: true,
-				hideCalls: 0,
-				isHidden: () => h.hidden,
-				setHidden: (hidden: boolean) => { h.hidden = hidden; },
-				isFocused: () => h.focused && !h.hidden,
-				hide: () => { h.hideCalls++; },
-			};
-			handle = h;
-			component = overlayComponent;
-			return h;
-		},
+		showOverlay: () => stageMountHandle(),
 	};
 	const ui = ctx.ui as Record<string, unknown>;
-	ui.setWidget = (key: string, content: unknown) => {
-		if (content === undefined) { bridgeEntries.delete(key); return; }
-		if (typeof content === "function") bridgeEntries.set(key, (content as (tui: unknown, theme: unknown) => unknown)(fakeTui, { fg: (_color: string, text: string) => text, bold: (text: string) => text }));
-	};
+	const { custom, mounts } = stageMountCustom(fakeTui, { fg: (_color: string, text: string) => text, bold: (text: string) => text });
+	ui.custom = custom;
 	ui.onTerminalInput = (handler: (data: string) => unknown) => {
 		handlers.push(handler);
 		return () => {
@@ -1811,18 +1778,18 @@ function installOverlay(ctx: Record<string, any>) {
 			if (index >= 0) handlers.splice(index, 1);
 		};
 	};
+	const mounted = () => mounts[0];
 	return {
 		rows,
 		async waitMounted(): Promise<void> {
-			for (let i = 0; i < 200 && !component; i++) await tick();
-			if (!component) throw new Error("the overlay never mounted");
+			for (let i = 0; i < 200 && !mounted(); i++) await tick();
+			if (!mounted()) throw new Error("the overlay never mounted");
 		},
-		answer: () => { component!.handleInput("\r"); },
-		down: () => { component!.handleInput("\x1b[B"); },
+		answer: () => { mounted().component.handleInput("\r"); },
+		down: () => { mounted().component.handleInput("\x1b[B"); },
 		toggle: () => { for (const handler of [...handlers]) handler("\x1d"); },
-		hidden: () => handle?.hidden ?? null,
-		hideCalls: () => handle?.hideCalls ?? 0,
-		bridgeSize: () => bridgeEntries.size,
+		hidden: () => mounted()?.handle?.hidden ?? null,
+		hideCalls: () => mounted()?.handle?.hideCalls ?? 0,
 		handlerCount: () => handlers.length,
 	};
 }
@@ -1846,8 +1813,7 @@ test("an approval renders as the hideable overlay and never opens the native sel
 		const result = await approval;
 		assert.equal(result.structuredContent.exit_code, 0, "the approved call executes");
 		assert.deepEqual(log, ["visible:false", "visible:true"], "the spinner was restored exactly once");
-		assert.equal(overlay.hideCalls(), 1, "the owned handle removed the overlay");
-		assert.equal(overlay.bridgeSize(), 0, "no widget bridge entry remains");
+		assert.equal(overlay.hideCalls(), 1, "the mount's handle removed the overlay");
 		assert.equal(overlay.handlerCount(), 0, "the raw listener was removed");
 	});
 });
@@ -1899,7 +1865,6 @@ test("aborting the call while the approval overlay is hidden still cleans up", a
 		owner.abort();
 		await assert.rejects(approval, /abort|cancel/, "the cancelled call rejects");
 		assert.equal(overlay.hideCalls(), 1, "the hidden overlay was still removed");
-		assert.equal(overlay.bridgeSize(), 0, "no widget bridge entry remains");
 		assert.equal(overlay.handlerCount(), 0, "the raw listener was removed");
 		assert.equal(selector.opened.length, 0, "no native selector was involved");
 		assert.deepEqual(log, ["visible:false", "visible:true"], "the spinner was restored after the cancellation");
@@ -1921,8 +1886,7 @@ test("the profile picker renders as the overlay and applies the chosen profile",
 		overlay.answer();
 		await command;
 		assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "the profile chosen inside the overlay applied");
-		assert.equal(overlay.hideCalls(), 1, "the owned handle removed the overlay");
-		assert.equal(overlay.bridgeSize(), 0, "no widget bridge entry remains");
+		assert.equal(overlay.hideCalls(), 1, "the mount's handle removed the overlay");
 		assert.equal(overlay.handlerCount(), 0, "the raw listener was removed");
 	});
 });
@@ -2072,7 +2036,6 @@ test("RPC keeps once actions and native signal-aware steering without editor req
 		assert.equal(h.steering.length, 1, "RPC steering uses the signal-aware native input");
 		assert.equal(h.steering[0].text, "use a mirror instead");
 		assert.ok(inputCalls[0]?.signal, "the native steering input receives the dialog signal");
-		assert.equal((ctx.ui as Record<string, unknown>).setWidget, undefined, "no editor bridge was ever acquired");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(saved.hostBash?.allow?.length ?? 0, 0, "RPC defers persistent saves");
 	});

@@ -184,8 +184,7 @@ function harnessCtx(h: Harness, cwd: string, options: { hasUI?: boolean; registr
  * TUI and drive mounted stages automatically (mirrors the harness suite):
  * scripted DOWN-count answers for selector menus, Enter for editor prefills
  * and preview confirms. `ui.custom` mounts stages INLINE (guard's default
- * presentation); the setWidget/showOverlay bridge covers the stacking
- * fallback. */
+ * presentation, with no other overlay on screen). */
 function installOwnedAutopilot(ctx: Record<string, any>, menuDowns: number[]): Array<{ kind: string; text: string }> {
 	const overlays: Array<{ kind: string; text: string }> = [];
 	const drive = (component: any): void => {
@@ -209,15 +208,6 @@ function installOwnedAutopilot(ctx: Record<string, any>, menuDowns: number[]): A
 		terminal: { columns: 120, rows: 40 },
 		requestRender() {},
 		hasOverlay: () => false,
-		showOverlay(component: any) {
-			const handle = { hidden: false, focused: true, isHidden: () => false, setHidden: () => {}, isFocused: () => true, hide: () => {} };
-			drive(component);
-			return handle;
-		},
-	};
-	ctx.ui.setWidget = (key: string, content: unknown) => {
-		if (content === undefined) return;
-		if (typeof content === "function") (content as (t: unknown, th: unknown) => unknown)(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s });
 	};
 	ctx.ui.onTerminalInput = () => () => {};
 	ctx.ui.custom = (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => unknown) => {

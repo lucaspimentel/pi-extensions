@@ -1,17 +1,17 @@
 /**
- * Guard-owned stage components for the save/deny/compound prompt flows:
+ * Guard stage components for the save/deny/compound prompt flows:
  * a text editor stage (rule editing, read-root editing, optional steering)
  * and a checkbox picker stage (compound deny selection and per-step allow
  * step selection, with preselection and unselectable context rows). Both run on the
- * shared owned-stage runner (ask-overlay.ts), so every stage keeps ctrl+]
+ * shared overlay-stage runner (ask-overlay.ts), so every stage keeps ctrl+]
  * hide/show, the dialog-signal contract, idempotent cleanup, and the exact
- * owned-handle removal semantics of the guard selector.
+ * hide/show and settlement semantics of the guard selector.
  *
  * Components use public pi-tui API only: Editor and SelectList are
  * constructed directly, focus is set through the public `focused` field, and
  * the host theme is projected onto the public EditorTheme/SelectListTheme
  * shapes. No SDK-private fields, no global dialog coordinator, and no
- * fallbacks: callers must check supportsOwnedStages() and offer native
+ * fallbacks: callers must check supportsOverlayStages() and offer native
  * fallbacks or omit save actions BEFORE invoking these stages (a stage that
  * cannot mount is a setup failure, never an ordinary cancellation).
  */
@@ -32,10 +32,10 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import {
+	dialogBlockedStatus,
 	guardPageKeys,
 	paddedLine,
 	runDialogStage,
-	supportsOwnedStages,
 	textContentWidth,
 	type GuardAskUI,
 	type GuardAskTheme,
@@ -81,7 +81,7 @@ export type GuardEditorStage = (ui: GuardAskUI, signal: AbortSignal, options: Gu
  * string for an empty submission) or undefined on Esc. Multi-line entries
  * use shift+enter where the terminal supports it, the backslash-enter
  * workaround otherwise, or pasted text. The stage mounts inline in Pi's
- * editor slot by default and through the owned overlay when an overlay is
+ * editor slot by default and through Pi's overlay mode when an overlay is
  * already on screen (runDialogStage); layout uses the stage context's
  * row budget either way.
  */
@@ -89,6 +89,7 @@ export function createGuardEditorStage(): GuardEditorStage {
 	return function guardEditorStage(ui: GuardAskUI, signal: AbortSignal, options: GuardEditorStageOptions): Promise<string | undefined> {
 		return runDialogStage<string | undefined>(ui, signal, {
 			build: (ctx) => buildEditorStage(ctx, options),
+			blocked: dialogBlockedStatus(options.title),
 		});
 	};
 }
@@ -223,6 +224,7 @@ export function createGuardPickerStage(): GuardPickerStage {
 		const selectableIds = new Set(options.steps.filter((step) => step.selectable !== false).map((step) => step.occurrenceId));
 		return runDialogStage<number[] | undefined>(ui, signal, {
 			build: (ctx) => buildPickerStage(ctx, options, { requireSelection, selectableIds }),
+			blocked: dialogBlockedStatus(options.title),
 		});
 	};
 }

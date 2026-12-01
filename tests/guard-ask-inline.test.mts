@@ -12,6 +12,7 @@ import { ExtensionSelectorComponent, initTheme } from "@earendil-works/pi-coding
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 import { createGuardEditorStage, createGuardPickerStage, type GuardPickerStep } from "../extensions/guard/ask-components.ts";
 import { createGuardAskSelect, guardPageKeys, inlineRowBudget } from "../extensions/guard/ask-overlay.ts";
+import { stageMountCustom, stageMountHandle, stageMountTick } from "./guard-stage-host.mts";
 
 initTheme("dark", false);
 
@@ -35,82 +36,55 @@ const askSelect = createGuardAskSelect({ matchesKey, isKeyRelease, isKeyRepeat, 
 const editorStage = createGuardEditorStage();
 const pickerStage = createGuardPickerStage();
 
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const tick = stageMountTick;
 
 // ── Inline fake host ──────────────────────────────────────────────────────
 
-interface InlineMount {
-	component: { render(width: number): string[]; handleInput(data: string): void; dispose(): void; invalidate(): void };
-	resolve(result: unknown): void;
+interface InlineComponent {
+	render(width: number): string[];
+	handleInput(data: string): void;
+	dispose(): void;
+	invalidate(): void;
 }
 
-/** A fake TUI with an inline-capable ui.custom. Mirrors the SDK contract:
- * the factory receives (tui, theme, keybindings, done); done resolves the
- * custom promise and the host disposes the component. The overlay leg's
- * setWidget bridge and showOverlay are also provided so yield tests exercise
- * the stacking fallback. */
+/** A fake TUI host with an inline-capable ui.custom, over the shared stage
+ * mount fake: every call and every landed mount is recorded, so a test can
+ * assert the inline slot and the overlay fallback from the same state. */
 function makeInlineHost(rows = 24, opts: { hasOverlay?: boolean; mode?: string } = {}) {
 	const terminal = { columns: 80, get rows() { return rows; } };
-	const overlays: Array<{ component: unknown }> = [];
-	const widgetEntries = new Map<string, unknown>();
-	const selectCalls: Array<{ title: string; options: string[] }> = [];
-	let inline: InlineMount | undefined;
 	const tui: any = {
 		terminal,
 		mode: opts.mode ?? "regular",
 		hasOverlay: () => opts.hasOverlay ?? false,
 		requestRender() {},
-		showOverlay(component: unknown) {
-			overlays.push({ component });
-			return {
-				hidden: false,
-				focused: true,
-				isHidden: () => false,
-				setHidden: () => {},
-				isFocused: () => true,
-				hide: () => {},
-			};
-		},
+		showOverlay: () => stageMountHandle(),
 	};
+	// Every landed mount carries the blocked program status (OSC 7501): it is
+	// what a pane-attention consumer reads, and pi reports it only for a dialog
+	// that asks.
+	const { custom, calls, mounts } = stageMountCustom(tui, THEME, {
+		onMount: (mount) => {
+			assert.equal(mount.options.blocked?.kind, "permission", "every mount reports a permission block");
+			assert.ok((mount.options.blocked?.message ?? "").length > 0, "the block carries the dialog's own message");
+		},
+	});
+	const selectCalls: Array<{ title: string; options: string[] }> = [];
 	const ui: Record<string, unknown> = {
 		notify: () => {},
 		select: async (title: string, options: string[]) => {
 			selectCalls.push({ title, options });
 			return undefined;
 		},
-		custom: (factory: (...args: unknown[]) => unknown, options: unknown) => {
-			assert.deepEqual(options, { overlay: false }, "inline mounts use the non-overlay custom options");
-			return new Promise((resolve) => {
-				const component = factory(tui, THEME, {}, (result: unknown) => resolve(result));
-				inline = {
-					component: component as InlineMount["component"],
-					resolve: (result: unknown) => resolve(result),
-				};
-			});
-		},
-		setWidget: (key: string, content: unknown) => {
-			if (content === undefined) {
-				const existing = widgetEntries.get(key) as { dispose?(): void } | undefined;
-				existing?.dispose?.();
-				widgetEntries.delete(key);
-				return;
-			}
-			if (typeof content === "function") {
-				widgetEntries.set(key, (content as (t: unknown, th: unknown) => unknown)(tui, THEME));
-			} else {
-				widgetEntries.set(key, content);
-			}
-		},
+		custom,
 		onTerminalInput: () => () => {},
 	};
 	return {
 		ui,
 		tui,
-		overlays,
-		widgetEntries,
 		selectCalls,
-		inlineComponent: () => inline?.component,
-		settleInline: (result: unknown) => inline?.resolve(result),
+		customOptions: calls,
+		overlays: () => mounts.filter((mount) => mount.options.overlay === true),
+		inlineComponent: () => mounts.find((mount) => mount.options.overlay === false)?.component as InlineComponent | undefined,
 	};
 }
 
@@ -137,8 +111,7 @@ test("a TUI host with ui.custom mounts the selector inline, not as an overlay", 
 	const { promise } = openStage(host.ui, (ui, signal) => (askSelect as (ui: unknown, title: string, options: string[], signal: AbortSignal) => Promise<string | undefined>)(ui, "guard: bash", ["Allow once", "Deny once"], signal));
 	await tick();
 	assert.ok(host.inlineComponent(), "the selector mounted inline");
-	assert.equal(host.overlays.length, 0, "no overlay was mounted");
-	assert.equal(host.widgetEntries.size, 0, "no setWidget bridge was acquired");
+	assert.equal(host.overlays().length, 0, "no overlay was mounted");
 	const lines = host.inlineComponent()!.render(80);
 	assert.ok(lines.length > 0, "the selector renders");
 	host.inlineComponent()!.handleInput(ENTER);
@@ -152,6 +125,31 @@ test("inline renders respect the row budget", async () => {
 	assert.ok(host.inlineComponent()!.render(80).length <= inlineRowBudget(24));
 	host.inlineComponent()!.handleInput(ESC);
 	assert.equal(await promise, undefined);
+});
+
+test("every stage mount carries the blocked status of its own dialog title", async () => {
+	const editorHost = makeInlineHost();
+	const editor = openStage(editorHost.ui, (ui, signal) => editorStage(ui as never, signal, { title: "guard: save allow rule\nHostBash(/^echo hi$/)", prefill: "x" }));
+	await tick();
+	assert.deepEqual(editorHost.customOptions.at(-1), {
+		overlay: false,
+		blocked: { kind: "permission", message: "guard: save allow rule" },
+	}, "the editor reports the dialog title's first line, not its details");
+	editorHost.inlineComponent()!.render(80);
+	editorHost.inlineComponent()!.handleInput(ESC);
+	assert.equal(await editor.promise, undefined);
+
+	const steps: GuardPickerStep[] = [{ occurrenceId: 0, label: "echo a", detail: "prompting step" }];
+	const pickerHost = makeInlineHost();
+	const picker = openStage(pickerHost.ui, (ui, signal) => pickerStage(ui as never, signal, { title: "guard: save deny rules", steps }));
+	await tick();
+	assert.deepEqual(pickerHost.customOptions.at(-1), {
+		overlay: false,
+		blocked: { kind: "permission", message: "guard: save deny rules" },
+	}, "the picker reports the dialog title's first line");
+	pickerHost.inlineComponent()!.render(80);
+	pickerHost.inlineComponent()!.handleInput(ESC);
+	assert.equal(await picker.promise, undefined);
 });
 
 // ── Page keys (the fullscreen viewport shadows PgUp/PgDn for inline stages) ─
@@ -261,12 +259,14 @@ test("esc cancels while collapsed", async () => {
 
 // ── Yield to an open overlay ─────────────────────────────────────────────
 
-test("an overlay on screen at mount stacks the owned overlay instead of mounting inline", async () => {
+test("an overlay on screen at mount stacks through Pi's overlay mode instead of mounting inline", async () => {
 	const host = makeInlineHost(24, { hasOverlay: true });
 	const { promise } = openStage(host.ui, (ui, signal) => (askSelect as (ui: unknown, title: string, options: string[], signal: AbortSignal) => Promise<string | undefined>)(ui, "t", ["a", "b"], signal));
 	await tick();
-	assert.equal(host.overlays.length, 1, "the stage remounted through the owned overlay");
-	const overlayComponent = host.overlays[0]!.component as { handleInput(data: string): void };
+	assert.equal(host.customOptions.length, 2, "the inline slot yielded, then the overlay mounted");
+	assert.equal(host.customOptions[1].overlay, true, "the stage remounted through Pi's overlay mode");
+	assert.equal(host.overlays().length, 1, "the stage mounted as an overlay");
+	const overlayComponent = host.overlays()[0]!.component as { handleInput(data: string): void };
 	overlayComponent.handleInput(ENTER);
 	assert.equal(await promise, "a");
 });
@@ -323,9 +323,8 @@ test("the picker stage mounts inline and cancels through esc", async () => {
 
 // ── Capability boundaries ────────────────────────────────────────────────
 
-test("a host with custom but no owned-overlay capabilities still mounts inline", async () => {
+test("a host with ui.custom but no raw toggle capability still mounts inline", async () => {
 	const host = makeInlineHost();
-	delete host.ui.setWidget;
 	delete host.ui.onTerminalInput;
 	const { promise } = openStage(host.ui, (ui, signal) => (askSelect as (ui: unknown, title: string, options: string[], signal: AbortSignal) => Promise<string | undefined>)(ui, "t", ["a", "b"], signal));
 	await tick();

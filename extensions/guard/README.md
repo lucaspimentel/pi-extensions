@@ -150,16 +150,14 @@ Registration details:
   requests do not affect spinner visibility.
 - In TUI mode each dialog renders as a **hideable overlay**
   (`extensions/guard/ask-overlay.ts`): full-width, anchored to the bottom,
-  with a ctrl+] hide/show toggle registered on raw terminal input
-  (press-only, active while the overlay is focused or hidden, consumed so
-  pi's editor binding never fires, one "prompt hidden" notice). The dialog
-  deliberately does not use `ctx.ui.custom`: the SDK's custom-overlay
-  completion callback pops the last overlay, which under a foreign overlay
-  removes the wrong one. The adapter borrows the renderer through a
-  zero-height widget bridge it removes immediately, mounts through the
-  public `TUI.showOverlay`, and owns the returned handle (`setHidden` for
-  the toggle, `handle.hide()` for removal), so cancelling under a foreign
-  overlay leaves the foreign overlay focused and mounted. Long details are
+  mounted through Pi's own overlay mode (`ui.custom({ overlay: true,
+  overlayOptions, onHandle, blocked })`), so Pi owns the mount, the stacking
+  above foreign overlays, and the removal, and hands guard the
+  `OverlayHandle`. The adapter keeps a ctrl+] hide/show toggle registered on
+  raw terminal input (press-only, active while the overlay is focused or
+  hidden, consumed so pi's editor binding never fires, one "prompt hidden"
+  notice), so cancelling under a foreign overlay leaves the foreign overlay
+  focused and mounted. Long details are
   bounded to the terminal height with page-key access to the overflow at
   any title budget (including a one-line window): PgUp/PgDn on the overlay
   path and on regular-mode hosts, `ctrl+u`/`ctrl+d` for the inline
@@ -172,17 +170,21 @@ Registration details:
   selector measures the real rendered controls at each width (wrapped
   option labels and key hints included) and verifies the recomposition of
   the selector's public render
-  output; SDK-private fields are never touched. Every setup failure runs
-  one owned-resource cleanup and propagates the genuine error. The host's
-  bridge-removal path is verified with a canary removal before the bridge
-  is borrowed, which filters hosts that refuse every deletion; the bridge
-  key stays in the cleanup boundary so a post-canary deletion failure is
-  retried best-effort there; an entry can only remain if both deletion
-  attempts fail. Hosts without the required capabilities fall back to the
-  plain signal-aware selector
-  before anything is mounted; failed or cancelled displays are never
-  retried. Ownership is guard-local: foreign
-  extensions using the unsafe `ui.custom` path are not fixed by this.
+  output; SDK-private fields are never touched. Every setup failure
+  propagates the genuine error and leaves no raw listener behind. Hosts
+  without `ui.custom`, or with it but without `onTerminalInput` (the raw
+  toggle), fall back to the plain signal-aware selector before anything is
+  mounted; the editor and picker stages, which have no native equivalent,
+  fail closed. Failed or cancelled displays are never retried.
+- Every stage mount reports the **blocked program status** (OSC 7501) for as
+  long as the dialog waits for input: kind `permission`, message = the dialog
+  title's first line (`dialogBlockedStatus` in
+  `extensions/guard/ask-overlay.ts`, mirroring Pi's own convention). That
+  report is what a terminal or app tracking pane attention reads, Herdr's app
+  included. Pi emits it only for a dialog that asks: `blocked` on `ui.custom`,
+  honored for both mounts by every Pi release this package supports
+  (`^1.7.0`); the native fallbacks get it automatically, and a multi-stage
+  dialog can briefly report `working` between two blocked mounts.
 - An explicit HostBash/Pwsh **ask-rule match** offers allow once, deny once
   (with optional steering), and supported deny saves; saving cannot override
   the ask, and neither an allow save nor a session grant is offered.
@@ -403,7 +405,7 @@ filter stays observe-only:
 - **Host-shell prompts** also offer the computed switch above: today that is
   `Switch to trusted (this session only)` for a call that would otherwise
   prompt, applied after the lease and re-decided before execution. It is not
-  tied to the `allow-edits` rung and needs no owned editor/picker stages.
+  tied to the `allow-edits` rung and needs no guard editor/picker stages.
 - **Child read-only workspace (`*`):** a subagent child runs with no UI, so a
   `default` child's write/edit gate collapses to deny; its bash workspace is
   mounted read-only for the child's lifetime so that denial is a real barrier
@@ -671,7 +673,11 @@ removed.
   herdr pane shows blocked instead of "working"; ignored outside herdr.
   Emitted once per admitted interaction from the shared `admittedDialog`
   wrapper, unconditionally (no `HERDR_ENV` check), matching
-  pi-tool-permissions and the herdr ask-user bridge.
+  pi-tool-permissions and the herdr ask-user bridge. This is the signal for
+  the herdr **TUI** product (0.9.5), which has no OSC 7501 support and reads
+  agent state from its installed pi integration; Herdr's newer **app**
+  consumes neither the event bus nor the integration and reads the blocked
+  program status instead (previous bullet).
 
 ### Model-visible state line (`before_agent_start`)
 
