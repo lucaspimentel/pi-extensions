@@ -10,7 +10,8 @@ opt-in 10-minute per-child timeout, the retry/fallback matrix, the separate
 judge attempt records, the notices, and the content/usage assembly. Step 1 (the
 `/panel` command spike) is resolved: a command handler cannot land a tool
 result, so `/panel` ships as a prompt template. Step 5 (the collapsed and
-expanded display) is implemented; the live run in Step 6 is what remains.
+expanded display) is implemented, and Step 6 (one live run) is done: it found
+the two follow-up fixes recorded in `TODO.md` (`4104181`, `8952f69`).
 Everything else in this document is decided.
 
 Addition (2026-11-02, second interview round; see "Agent roles", "Config",
@@ -68,7 +69,8 @@ usage-reporting machinery.
 Facts gathered from pi 1.4.0 (`@earendil-works/pi-coding-agent`) and this repo
 before the design was settled, and re-verified against 1.5.0, which is the
 installed release (`pi --version` on 2026-10-29; `~/.pi/agent/install/releases/`
-holds 1.4.0 and 1.5.0):
+holds 1.4.0 and 1.5.0). The line anchors below date from that check and have
+moved as the panel work landed; the named symbols are the stable reference:
 
 - Child dispatch is a real `pi` process: `["--mode","json","-p","--no-session"]`
   plus `--model`, `--tools`, `--thinking`, `--append-system-prompt`
@@ -785,12 +787,13 @@ wiring, and the judge orchestration described below.
    zero-panelist fallback, and the judge retry, plus the mid-run notice gate.
 5. One live run on a cheap pair (`baseten/glm-5-3-flash` +
    `baseten/deepseek-v4-1-flash`) to confirm a real merge produces the section
-   structure and usage lines. Not done; deferred to Step 6.
+   structure and usage lines. Done in Step 6: it found two defects, fixed in
+   `4104181` and `8952f69`.
 6. Full suite via `env -u PI_GUARD_INHERIT npm run test:ci` through `host_bash`
    (node is not on guard's sandboxed PATH), plus `extensions/subagent/README.md`
    (the panel surface, the `role` concept, the `panels` config, and the
    `subagent_list` fields) and the repo `README.md`, both updated with Step 4.
-   The live run remains.
+   Done; the live run is item 5.
 7. The nested `panelists`/`judge` config, the mirrored tool parameters, the
    resolved `subagent_list` values, the names-only catalog, and the
    `judge-review` merge format (2026-11-18; see "Config", "Tool contract",

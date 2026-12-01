@@ -76,7 +76,8 @@ where this fork diverges.
   `pr comments` (inline review comments and replies), `pr reviews`
   (review bodies and verdicts), `issue comments` (conversation comments
   on an issue or PR, from the issues endpoint, unlike inline review
-  comments), `pr threads` (GraphQL review threads, resolved and outdated
+  comments), `issue timeline` (conversation-adjacent events for an issue or PR
+  number), `pr threads` (GraphQL review threads, resolved and outdated
   included, paged by cursor), `org team` (one organization team by bare
   org login and team slug, a single unpaged object), and `pr batch` (one
   call reads up to 15 pull requests across repositories, each target exactly
@@ -85,8 +86,8 @@ where this fork diverges.
   operations. Every one of them is a network read (guard class
   `remote-read`), and the API operations work outside a git worktree. The PR
   API operations require explicit `repo` + a positive safe-integer `pr`
-  number and `issue comments` requires explicit `repo` + a positive
-  safe-integer `issue` number; all accept optional jq and independent
+  number and `issue comments`/`issue timeline` require explicit `repo` + a
+  positive safe-integer `issue` number; all accept optional jq and independent
   continuation tokens bound to the same operation/repo/target, except
   `org team`, which is one request with no continuation.
   The REST comment and review reads return verbatim arrays, `pr threads`
@@ -262,8 +263,9 @@ What a call does:
   unbounded. One shared, idempotent kill controller sends SIGTERM and then
   SIGKILL five seconds later only if the child has not actually exited (it
   tracks `exit`/`close`, not `proc.killed`, which SIGTERM already sets). A
-  timed-out child is a failure (`timed out after 10 minutes`, nonzero exit,
-  `terminationReason: "timeout"`) with its partial output and usage intact.
+  timed-out child is a failure (`timed out after 10 minutes`, a signalled exit
+  with `exitCode: null` and `terminationSignal` set, `terminationReason:
+  "timeout"`) with its partial output and usage intact.
 - The judge runs `runSingleAgent` with the resolved judge agent, the fixed
   code-reading tool list (read, ffgrep, fffind, ls, git_read, gh_read; never
   `subagent`), the resolved judge model and thinking level, and the panelist
@@ -317,9 +319,10 @@ Two internal judge agents exist, and a preset picks one with `judge.agent`:
   sorted by severity then path then line, each line
   `- 🔴 CRITICAL \`path/to/file.ts:42\` - what is wrong and why it matters
   [claude-opus-5-5, gpt-6.1-sol]` with the severity labels CRITICAL, HIGH,
-  MEDIUM, and LOW. Two panelists whose labels would collide (one model under two
-  agents, or two ids sharing a final segment) are each qualified with their full
-  model ID. Then `## Conflicts` only when panelists disagree about whether
+  MEDIUM, and LOW. A label that would collide is qualified: the same model run
+  under two agents gets its agent name (`gpt-6.1-sol (reviewer)`), and two model
+  IDs sharing a final segment get their full ID instead
+  (`gpt-6.1-sol (openai/openai/gpt-6.1-sol)`). Then `## Conflicts` only when panelists disagree about whether
   something is a defect; `## Summary` in two to three sentences; and a closing
   `_2 of 2 panelists answered._` coverage line, always, so a merge of fewer
   answers cannot read as a clean review. When nothing was reported the body is
