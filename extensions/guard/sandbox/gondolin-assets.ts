@@ -112,7 +112,7 @@ export function probePython3(options: Pick<GondolinProbeOptions, "pythonPath" | 
 	if (!existsSync(pythonPath)) {
 		return { ok: false, diagnostic: `Python 3 interpreter not found at ${pythonPath}.` };
 	}
-	const r = spawnSync(pythonPath, ["-c", "import os, sys; assert sys.version_info >= (3, 8)"], {
+	const r = spawnSync(pythonPath, ["-I", "-c", "import os, sys; assert sys.version_info >= (3, 8)"], {
 		stdio: ["ignore", "ignore", "pipe"],
 		timeout: 5_000,
 		encoding: "utf8",

@@ -133,7 +133,7 @@ export async function stageWorkspaceSnapshot(options: StageOptions): Promise<Sta
 
 	try {
 		const stats = await new Promise<StageStats>((resolve, reject) => {
-			const child = spawn(pythonPath, [stageHelperPath()], {
+			const child = spawn(pythonPath, ["-I", stageHelperPath()], {
 				stdio: ["pipe", "pipe", "pipe"],
 				detached: process.platform !== "win32",
 			});

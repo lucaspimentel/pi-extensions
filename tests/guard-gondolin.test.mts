@@ -195,6 +195,44 @@ test("buildGondolinVmOptions locks in virtio-net + deny-all hooks + synthetic DN
 
 // ── Asset resolution, permissions, and integrity pinning ──────────────────────
 
+test("Python probe ignores hostile PYTHONPATH startup modules", { skip: TEST_PYTHON ? false : "python3 unavailable" }, (t) => {
+	const base = makeTempDir(t, "guard-python-probe-isolation-");
+	const imports = path.join(base, "imports");
+	const marker = path.join(base, "executed");
+	mkdirSync(imports);
+	writeFileSync(path.join(imports, "sitecustomize.py"), `open(${JSON.stringify(marker)}, "w").write("executed")\n`);
+	const previous = process.env.PYTHONPATH;
+	process.env.PYTHONPATH = imports;
+	try {
+		const result = probePython3({ platform: "linux", pythonPath: TEST_PYTHON! });
+		assert.equal(result.ok, true);
+		assert.equal(existsSync(marker), false);
+	} finally {
+		if (previous === undefined) delete process.env.PYTHONPATH;
+		else process.env.PYTHONPATH = previous;
+	}
+});
+
+test("Python snapshot helper ignores hostile PYTHONPATH modules", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+	const base = makeTempDir(t, "guard-python-stage-isolation-");
+	const ws = path.join(base, "ws");
+	const rt = path.join(base, "rt");
+	const marker = path.join(base, "executed");
+	mkdirSync(ws);
+	mkdirSync(rt);
+	writeFileSync(path.join(ws, "json.py"), `open(${JSON.stringify(marker)}, "w").write("executed")\nraise RuntimeError("untrusted import")\n`);
+	const previous = process.env.PYTHONPATH;
+	process.env.PYTHONPATH = ws;
+	try {
+		const staged = await stageWorkspaceSnapshot({ workspace: ws, runtimeDir: rt, pythonPath: TEST_PYTHON! });
+		try { assert.equal(existsSync(marker), false); }
+		finally { staged.cleanup(); }
+	} finally {
+		if (previous === undefined) delete process.env.PYTHONPATH;
+		else process.env.PYTHONPATH = previous;
+	}
+});
+
 test("probePython3 avoids CLT shim when xcode-select fails", () => {
 	const res = probePython3({ platform: "darwin", pythonPath: DEFAULT_PYTHON3_PATH, probeXcodeSelect: () => false });
 	assert.equal(res.ok, false);

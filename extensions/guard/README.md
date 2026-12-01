@@ -724,8 +724,9 @@ process (reset with `resetSandboxDetection()` for tests).
 | `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): `PI_GUARD_GONDOLIN=1` with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered read-only workspace snapshot at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch); `python`/`node` remain unavailable |
 | `degraded` | not Linux (without opt-in Gondolin or when Gondolin asset checks fail), no bwrap, or the bwrap namespace probe fails | `spawnSandboxed` refuses (throws). `bash` is denied by name (it is sandbox-only), python/node are unavailable, and `host_bash` is the host shell; in the research profile `host_bash` is limited to the read-only tier |
 
-Gondolin snapshots omit sensitive host paths inside the workspace, including their
-resolved aliases. A workspace inside a sensitive host path is rejected. These
+The Gondolin Python probe and snapshot helper run in isolated mode (`-I`),
+ignoring `PYTHON*` environment variables and user site packages. Snapshots omit
+sensitive host paths inside the workspace, including their resolved aliases. A workspace inside a sensitive host path is rejected. These
 exclusions do not replace the separate bwrap credential sanitizers. If VM close
 exceeds its deadline, guard attempts termination through Gondolin 0.14.0's
 captured runner child handle and retains a sticky teardown failure; termination
