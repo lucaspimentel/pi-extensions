@@ -10,7 +10,7 @@ import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime
 import { DialogGate } from "./dialogs.ts";
 import { FAILURE_STATUSES as PYTHON_FAILURES } from "./tools/python/session.ts";
 import { FAILURE_STATUSES as NODE_FAILURES } from "./tools/node/session.ts";
-import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, SHELL_SANDBOX_FAILURE_HINT, SHELL_WORKSPACE_READ_ONLY_HINT, bashToolDescription, createGuardShellOperations, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
+import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, SHELL_GONDOLIN_FAILURE_HINT, SHELL_SANDBOX_FAILURE_HINT, SHELL_WORKSPACE_READ_ONLY_HINT, bashToolDescription, createGuardShellOperations, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
 import type { MountEntry } from "./sandbox/bwrap.ts";
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
@@ -511,6 +511,7 @@ export default function guard(pi: ExtensionAPI) {
 				teardownFailure: runtime?.teardownFailure ?? null,
 				profile: state?.profile ?? "default",
 				sandboxMode: state?.sandbox?.mode ?? null,
+				sandboxBackend: state?.sandbox?.backend,
 				workspaceLocked: state?.workspaceLocked ?? false,
 				inheritedProfile: inherited !== null && "profile" in inherited ? inherited.profile : null,
 				interactive: ctx.hasUI,
@@ -1114,11 +1115,16 @@ export default function guard(pi: ExtensionAPI) {
 					// its own analysis of the command: without this both specific
 					// hints (host-bound command, unmounted path) are unreachable.
 					const hintAnalysis = await analyzeHostCommand(input.command);
-					return appendWarnings(result, [sandboxFailureHint(hintAnalysis, mountedPaths, childWriteDenied)]);
+					return appendWarnings(result, [sandboxFailureHint(hintAnalysis, mountedPaths, childWriteDenied, execution.policy.sandboxBackend)]);
 				}
 				return result;
 			} catch (err) {
-				if (!host) throw new Error(`${err instanceof Error ? err.message : String(err)}\n${childWriteDenied ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT}`);
+				if (!host) {
+					const hint = execution.policy.sandboxBackend === "gondolin"
+						? SHELL_GONDOLIN_FAILURE_HINT
+						: childWriteDenied ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
+					throw new Error(`${err instanceof Error ? err.message : String(err)}\n${hint}`);
+				}
 				throw err;
 			}
 		}, signal);
@@ -1133,7 +1139,7 @@ export default function guard(pi: ExtensionAPI) {
 	 */
 	const sandboxPaths = (): SandboxPaths | undefined => {
 		const rt = runtime;
-		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashWorkspaceReadOnly: childWriteDeniesWorkspace(rt.policy) };
+		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashWorkspaceReadOnly: childWriteDeniesWorkspace(rt.policy), sandboxBackend: rt.policy.sandboxBackend };
 	};
 	/**
 	 * The loadout hook shared by all four executors: pi re-runs it on every

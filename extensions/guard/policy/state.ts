@@ -138,6 +138,7 @@ export function toPolicyState(
 		profile: state.profile,
 		config,
 		sandboxMode: state.sandbox?.mode ?? "degraded",
+		sandboxBackend: state.sandbox?.backend,
 		cwd,
 		workspaceLocked: state.workspaceLocked,
 		interactive,
@@ -180,6 +181,7 @@ export function footerLabel(state: GuardSessionState): string {
 	const label = profileFooterLabel(state.profile, state.classifierLabel ?? undefined);
 	if (label) parts.push(label);
 	if (state.sandbox?.mode === "degraded") parts.push("no sandbox");
+	else if (state.sandbox?.backend === "gondolin") parts.push("gondolin sandbox (bash only)");
 	else if (state.sandbox?.mode === "reduced") parts.push("reduced sandbox");
 	if (state.workspaceLocked) parts.push("workspace locked (/guard ack)");
 	return parts.join(" | ");

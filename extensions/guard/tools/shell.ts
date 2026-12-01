@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { join, normalize } from "node:path";
 import { spawnSandboxed } from "../sandbox/run.ts";
+import { GUEST_WORKSPACE_MOUNT, executeGondolinBash } from "../sandbox/gondolin-run.ts";
 import { isPathVisible, type MountEntry } from "../sandbox/bwrap.ts";
 import { bashWorkspaceMode } from "../policy/decision.ts";
 import { normalizeRootList } from "../policy/paths.ts";
@@ -42,6 +43,10 @@ export function createGuardShellOperations(
 				child.once("error", reject);
 				child.once("close", (code, signal) => resolve({ code, signal }));
 			});
+		} else if (ctx.detection.backend === "gondolin") {
+			if (!ctx.detection.gondolin) throw new Error("guard: Gondolin assets are not verified; sandboxed bash cannot run");
+			onLaunch?.([{ dest: "/tmp", kind: "special" }, { dest: GUEST_WORKSPACE_MOUNT, kind: "bind" }]);
+			return await executeGondolinBash({ command, cwd, timeout, onData, ctx, assets: ctx.detection.gondolin });
 		} else {
 			const mode = bashWorkspaceMode(ctx.policy);
 			if (mode === "none") throw new Error("guard: raw shell must use HostBash authorization");
@@ -196,6 +201,8 @@ export const SHELL_SANDBOX_FAILURE_HINT = `Guard sandbox: network is disabled; o
  */
 export const SHELL_WORKSPACE_READ_ONLY_HINT = `Guard sandbox: this session's workspace is mounted read-only because its write/edit gate denies without a UI, so a write here cannot succeed. Ask the parent session to switch to allow-edits or auto and re-dispatch; do not retry with bash. ${NO_HOST_FALLBACK_TAIL}`;
 
+export const SHELL_GONDOLIN_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered read-only snapshot of the workspace is mounted at /tmp/workspace (no .git, no host readRoots, no host /tmp, and commands cannot write back to the checkout). Use git_read for git state or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
+
 /** Live session locations substituted into the boundary prose. */
 export interface SandboxPaths {
 	/** The workspace root (the sandbox's writable project mount). */
@@ -210,6 +217,8 @@ export interface SandboxPaths {
 	 * bashToolDescription; the workers keep their overlay semantics.
 	 */
 	bashWorkspaceReadOnly?: boolean;
+	/** Active sandbox backend; undefined defaults to bwrap prose. */
+	sandboxBackend?: "bwrap" | "gondolin";
 }
 
 /**
@@ -224,6 +233,9 @@ export function sandboxBoundaryText(paths?: SandboxPaths): string {
 	const workspace = paths === undefined ? "the current workspace" : paths.workspace;
 	const scratch = paths === undefined ? "the per-session scratch directory" : paths.scratch;
 	const homePi = paths === undefined ? "~/.pi" : `${paths.home}/.pi`;
+	if (paths?.sandboxBackend === "gondolin") {
+		return `Visible: a bounded, filtered read-only snapshot of ${workspace} mounted at /tmp/workspace inside a Linux VM (ephemeral guest /tmp scratch; no .git, no host readRoots, no host /tmp, and writes do not reach the checkout; host file edits appear on the next bash call). Everything else on the host is absent, including ${homePi} and other repositories.`;
+	}
 	return `Visible: the workspace ${workspace}, the session scratch directory ${scratch}, read roots you were granted, and standard toolchain directories (protected paths are read-only; the sandbox /tmp is a private tmpfs, not the host /tmp). Everything else on the host is absent, including ${homePi} and other repositories.`;
 }
 
@@ -311,11 +323,15 @@ function renderReadToolClause(readToolClause?: string): string {
  * the routing rule and the sandbox note; absent, the text is unchanged.
  */
 export function bashToolDescription(native: string, paths?: SandboxPaths, readToolClause?: string): string {
-	const readOnly = paths?.bashWorkspaceReadOnly === true
+	const gondolin = paths?.sandboxBackend === "gondolin";
+	const readOnly = !gondolin && paths?.bashWorkspaceReadOnly === true
 		? " The workspace is mounted read-only in this session (the write/edit gate denies without a UI), so commands that write it fail: ask the parent session to switch to allow-edits or auto to delegate in-root writes."
 		: "";
 	const clause = renderReadToolClause(readToolClause);
-	return `Sandboxed shell: no network, no host credentials. ${sandboxBoundaryText(paths)}${readOnly} ${SANDBOX_TOOL_ROUTING}${clause} ${BASH_SANDBOX_NOTE} ${TRUNCATED_OUTPUT_NOTE} ${native} ${READ_GRANT_NOTE}`;
+	const trailingNote = gondolin
+		? "Read roots are not mounted in the Gondolin snapshot and .git is omitted: use git_read for git state, or read/host_bash for files outside the snapshot."
+		: READ_GRANT_NOTE;
+	return `Sandboxed shell: no network, no host credentials. ${sandboxBoundaryText(paths)}${readOnly} ${SANDBOX_TOOL_ROUTING}${clause} ${BASH_SANDBOX_NOTE} ${TRUNCATED_OUTPUT_NOTE} ${native} ${trailingNote}`;
 }
 
 /**
@@ -332,6 +348,9 @@ export function hostBashToolDescription(native: string, paths?: SandboxPaths, re
 
 /** The model-facing description of the persistent interpreter workers. */
 export function workerToolDescription(name: "python" | "node", paths?: SandboxPaths): string {
+	if (paths?.sandboxBackend === "gondolin") {
+		return `Persistent ${name} interpreter managed by guard: unavailable with the opt-in Gondolin macOS backend (bash only). Use bash or host_bash instead; raw profiles expose the host.`;
+	}
 	return `Persistent ${name} interpreter managed by guard: sandboxed workers use throwaway workspace overlays (workspace writes never reach the host), no network, and no host credentials. ${sandboxBoundaryText(paths)} Host files outside those mounts (including the host /tmp) are not visible to workers: use host_bash or the read tool for them. ${READ_GRANT_NOTE} action=reset discards state, not scratch; action=status never starts a worker. Raw profiles expose the host. Unavailable in degraded mode.`;
 }
 
@@ -419,14 +438,22 @@ export function unmountedPathCandidates(
  * action at host_bash or the read tool, and still hedges causation; everything
  * else keeps the generic shell hint.
  */
-export function sandboxFailureHint(analysis: ShellCommandAnalysis | null, mountedPaths?: readonly MountEntry[], workspaceReadOnly = false): string {
+export function sandboxFailureHint(
+	analysis: ShellCommandAnalysis | null,
+	mountedPaths?: readonly MountEntry[],
+	workspaceReadOnly = false,
+	sandboxBackend?: "bwrap" | "gondolin",
+): string {
 	const reason = hostBoundCommandReason(analysis);
 	if (reason !== null) {
 		return `Guard sandbox: '${reason}' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.`;
 	}
+	const genericHint = sandboxBackend === "gondolin"
+		? SHELL_GONDOLIN_FAILURE_HINT
+		: workspaceReadOnly ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
 	const paths = mountedPaths === undefined ? [] : unmountedPathCandidates(analysis, mountedPaths);
 	if (paths.length > 0) {
-		return `Guard sandbox: this command mentions path(s) that are not visible in this sandbox: ${paths.join(", ")}. If the command needs them, use host_bash (or the read tool to read them); do not retry with bash. Other causes are possible. ${SHELL_SANDBOX_FAILURE_HINT}`;
+		return `Guard sandbox: this command mentions path(s) that are not visible in this sandbox: ${paths.join(", ")}. If the command needs them, use host_bash (or the read tool to read them); do not retry with bash. Other causes are possible. ${genericHint}`;
 	}
-	return workspaceReadOnly ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
+	return genericHint;
 }

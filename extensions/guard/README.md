@@ -709,6 +709,9 @@ Full contract and the per-profile expected text: `docs/guard-design.md`
 | `host-paths.ts` | Sensitive host paths that are never mountable, alias resolution, containment helper |
 | `nuget.ts` | NuGet.Config sanitizer |
 | `run.ts` | `spawnSandboxed()`: runtime dirs, spawn, cleanup |
+| `gondolin-assets.ts` | Opt-in Darwin arm64 Gondolin runner/image pinning, permission checks, and Python 3 probe |
+| `gondolin-stage.py` / `gondolin-stage.ts` | Descriptor-relative (`dir_fd` / `O_NOFOLLOW`) bounded read-only workspace snapshot stager |
+| `gondolin-run.ts` | Fresh-VM-per-call Gondolin `bash` runner with zero-egress network policy and PID-verified teardown |
 
 ### Runtime modes
 
@@ -718,8 +721,18 @@ process (reset with `resetSandboxDetection()` for tests).
 | Mode | When | Behavior |
 |---|---|---|
 | `full` | Linux, bwrap present, the compiled launcher works | Overlays, seccomp, rlimits through the launcher |
-| `reduced` | bwrap works but the launcher is unavailable (no compiler, no libseccomp, compile or probe failure, unusable cache dir) | bwrap namespaces only: no seccomp, no overlays. Overlay requests degrade to read-only. Rlimits via `prlimit` when present. The diagnostic is reported. |
-| `degraded` | not Linux, no bwrap, or the bwrap namespace probe fails | `spawnSandboxed` refuses (throws). `bash` is denied by name (it is sandbox-only), python/node are unavailable, and `host_bash` is the host shell; in the research profile `host_bash` is limited to the read-only tier |
+| `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): `PI_GUARD_GONDOLIN=1` with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered read-only workspace snapshot at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch); `python`/`node` remain unavailable |
+| `degraded` | not Linux (without opt-in Gondolin or when Gondolin asset checks fail), no bwrap, or the bwrap namespace probe fails | `spawnSandboxed` refuses (throws). `bash` is denied by name (it is sandbox-only), python/node are unavailable, and `host_bash` is the host shell; in the research profile `host_bash` is limited to the read-only tier |
+
+The Gondolin Python probe and snapshot helper run in isolated mode (`-I`),
+ignoring `PYTHON*` environment variables and user site packages. Snapshots omit
+sensitive host paths inside the workspace, including their resolved aliases. A workspace inside a sensitive host path is rejected. These
+exclusions do not replace the separate bwrap credential sanitizers. If VM close
+exceeds its deadline, guard attempts termination through Gondolin 0.14.0's
+captured runner child handle and retains a sticky teardown failure; termination
+verification may take an additional PID wait. A missing handle fails closed. On
+an unresolved teardown, runtime cleanup is blocked and the staged snapshot may
+remain on disk.
 
 Fail closed: every missing requirement reports the lower mode with an
 actionable diagnostic. Nothing here ever widens what the sandbox can see.

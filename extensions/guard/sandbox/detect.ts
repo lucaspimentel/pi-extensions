@@ -21,6 +21,7 @@ import * as path from "node:path";
 import { realpathSync } from "node:fs";
 import { GUARD_LAUNCH_MOUNT } from "./spec.ts";
 import { compileLauncher } from "./launcher.ts";
+import { GONDOLIN_OPT_IN_ENV, resolveAndVerifyGondolinAssets, type GondolinAssets } from "./gondolin-assets.ts";
 
 const BWRAP_CANDIDATES = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap", "/snap/bin/bwrap"];
 const PRLIMIT_CANDIDATES = ["/usr/bin/prlimit", "/usr/local/bin/prlimit", "/bin/prlimit"];
@@ -34,10 +35,13 @@ const FD_KNOWN_PATHS = [
 ];
 
 export type SandboxMode = "full" | "reduced" | "degraded";
+export type SandboxBackend = "bwrap" | "gondolin";
 export type ScannerKind = "fd" | "find";
 
 export interface SandboxDetection {
 	mode: SandboxMode;
+	backend?: SandboxBackend;
+	gondolin?: GondolinAssets;
 	diagnostics: string[];
 	bwrapPath: string | null;
 	launcherPath: string | null;
@@ -55,6 +59,14 @@ export interface DetectOptions {
 	forceLauncherFailure?: string;
 	/** Cache-root override for the launcher compile (tests). */
 	cacheRoot?: string;
+	/** Platform override (tests). */
+	platform?: NodeJS.Platform;
+	/** Architecture override (tests). */
+	arch?: NodeJS.Architecture;
+	/** Environment override (tests). */
+	env?: NodeJS.ProcessEnv;
+	/** Gondolin asset resolver override (tests). */
+	gondolinProbe?: () => ReturnType<typeof resolveAndVerifyGondolinAssets>;
 }
 
 export interface BinaryLookup {
@@ -208,15 +220,51 @@ export function resetSandboxDetection(): void {
  */
 export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection {
 	// Options-calling probes (tests) bypass the per-process cache.
-	const uncached = options.forceLauncherFailure !== undefined || options.cacheRoot !== undefined;
+	const uncached =
+		options.forceLauncherFailure !== undefined ||
+		options.cacheRoot !== undefined ||
+		options.platform !== undefined ||
+		options.arch !== undefined ||
+		options.env !== undefined ||
+		options.gondolinProbe !== undefined;
 	if (!uncached && cached !== null) return cached;
 	const diagnostics: string[] = [];
+	const platform = options.platform ?? process.platform;
+	const arch = options.arch ?? process.arch;
+	const env = options.env ?? process.env;
 
-	if (process.platform !== "linux") {
+	if (platform !== "linux") {
+		if (platform === "darwin" && arch === "arm64" && env[GONDOLIN_OPT_IN_ENV] === "1") {
+			const probed = options.gondolinProbe
+				? options.gondolinProbe()
+				: resolveAndVerifyGondolinAssets({ cacheRoot: options.cacheRoot, env, platform, arch });
+			if (probed.ok) {
+				return finish({
+					mode: "reduced",
+					backend: "gondolin",
+					gondolin: probed.assets,
+					diagnostics: ["Gondolin macOS VM active (bash only; read-only workspace snapshot; python/node unavailable)."],
+					bwrapPath: null,
+					launcherPath: null,
+					prlimitPath: null,
+					fdPath: null,
+					scanner: null,
+				}, !uncached);
+			}
+			return finish({
+				mode: "degraded",
+				diagnostics: [probed.diagnostic],
+				bwrapPath: null,
+				launcherPath: null,
+				prlimitPath: null,
+				fdPath: null,
+				scanner: null,
+			}, !uncached);
+		}
 		return finish({
 			mode: "degraded",
 			diagnostics: [
-				`The guard sandbox requires Linux; this platform is ${process.platform}. ` +
+				`The guard sandbox requires Linux; this platform is ${platform}. ` +
 					"Host execution applies (degraded mode).",
 			],
 			bwrapPath: null,
