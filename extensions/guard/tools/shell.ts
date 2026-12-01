@@ -137,7 +137,7 @@ export function createGuardShellOperations(
  * (credentials, daemon sockets) and can never succeed inside the sandbox.
  */
 const HOST_BOUND_ROOTS = new Set([
-	"gh", "curl", "wget", "ssh", "scp", "sftp", "rsync",
+	"curl", "wget", "ssh", "scp", "sftp", "rsync",
 	"aws", "gcloud", "az", "gsutil", "kubectl", "helm", "terraform",
 	"docker", "podman",
 ]);
@@ -156,13 +156,14 @@ const WRAPPER_PREFIXES = new Set(["sudo", "nohup", "env", "exec", "command", "ni
 
 /**
  * Advisory detection of network- or credential-dependent commands: returns the
- * first matching command's display name, or null when none is detected. Used
- * only to make the sandboxed-failure hint specific; it never blocks or
+ * first matching command's display name, unless a `gh` step takes precedence.
+ * Used only to make the sandboxed-failure hint specific; it never blocks or
  * reroutes execution, and misses (aliases, functions, unlisted tools) fail
  * open to the generic hint.
  */
 export function hostBoundCommandReason(analysis: ShellCommandAnalysis | null): string | null {
 	if (!analysis?.complete) return null;
+	let reason: string | null = null;
 	for (const call of analysis.calls) {
 		let argv = [...call.argv];
 		// Skip leading VAR=value assignments and wrapper commands (the adapter
@@ -172,13 +173,19 @@ export function hostBoundCommandReason(analysis: ShellCommandAnalysis | null): s
 		while (argv.length > 0 && WRAPPER_PREFIXES.has(argv[0].toLowerCase())) argv = argv.slice(1);
 		if (argv.length === 0) continue;
 		const root = argv[0].toLowerCase();
-		if (HOST_BOUND_ROOTS.has(root)) return root;
+		// Even in a compound call, don't recommend replaying a GitHub read on the host.
+		if (root === "gh") return root;
+		if (reason !== null) continue;
+		if (HOST_BOUND_ROOTS.has(root)) {
+			reason = root;
+			continue;
+		}
 		if (root !== "git" && !PKG_NETWORK_ROOTS.has(root)) continue;
 		const subs = root === "git" ? GIT_NETWORK_SUBCOMMANDS : PKG_NETWORK_SUBCOMMANDS;
 		const sub = argv.slice(1).map((t) => t.toLowerCase()).find((t) => subs.has(t));
-		if (sub !== undefined) return `${root} ${sub}`;
+		if (sub !== undefined) reason = `${root} ${sub}`;
 	}
-	return null;
+	return reason;
 }
 
 /** The invariant tail every sandbox failure hint ends with. */
@@ -431,9 +438,9 @@ export function unmountedPathCandidates(
 }
 
 /**
- * The failure hint for one sandboxed shell result. Host-bound commands get a
- * targeted directive naming the detected command so the model re-runs it with
- * host_bash instead of retrying in the sandbox; commands that mention
+ * The failure hint for one sandboxed shell result. GitHub commands get
+ * conditional routing advice, not a whole-command retry. Other host-bound
+ * commands get a targeted directive to use host_bash; commands that mention
  * unmounted paths get a path hint that states the invisibility, directs the
  * action at host_bash or the read tool, and still hedges causation; everything
  * else keeps the generic shell hint.
@@ -445,6 +452,9 @@ export function sandboxFailureHint(
 	sandboxBackend?: "bwrap" | "gondolin",
 ): string {
 	const reason = hostBoundCommandReason(analysis);
+	if (reason === "gh") {
+		return "Guard sandbox: network and host credentials are unavailable here. For GitHub reads, use gh_read when available and supported, via codemode if needed. For GitHub writes or authentication, use host_bash for that step only.";
+	}
 	if (reason !== null) {
 		return `Guard sandbox: '${reason}' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.`;
 	}

@@ -184,12 +184,27 @@ test("unmountedPathCandidates never flags paths under visible standard dirs", ()
 
 // ── sandboxFailureHint composition ───────────────────────────────────────────
 
-test("sandboxFailureHint: host-bound commands keep the existing targeted directive", () => {
+test("sandboxFailureHint: GitHub commands get conditional, step-specific routing", () => {
+	for (const command of [
+		"gh pr list",
+		"gh api repos/owner/repo/issues | jq .",
+		"curl https://example.com && gh api repos/owner/repo/issues",
+		"gh api --method POST repos/owner/repo/issues",
+		"gh auth login",
+	]) {
+		const hint = sandboxFailureHint(command, fakeMounts(), HOME);
+		assert.match(hint, /For GitHub reads, use gh_read when available and supported, via codemode if needed\./, command);
+		assert.match(hint, /For GitHub writes or authentication, use host_bash for that step only\./, command);
+		assert.doesNotMatch(hint, /Re-run this command with host_bash/, command);
+	}
+});
+
+test("sandboxFailureHint: other host-bound commands keep the existing targeted directive", () => {
 	assert.equal(
-		sandboxFailureHint("gh pr list", fakeMounts(), HOME),
-		"Guard sandbox: 'gh' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.",
+		sandboxFailureHint("git push origin main", fakeMounts(), HOME),
+		"Guard sandbox: 'git push' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.",
 	);
-	assert.match(sandboxFailureHint("git push origin main", fakeMounts(), HOME), /'git push'/);
+	assert.match(sandboxFailureHint("curl https://example.com", fakeMounts(), HOME), /'curl'.*Re-run this command with host_bash/);
 });
 
 test("sandboxFailureHint: unmounted paths name the invisibility, direct the action, and keep the causation hedge", () => {

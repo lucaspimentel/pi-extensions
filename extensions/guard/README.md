@@ -47,10 +47,12 @@ Registration details:
   the step-2 classification and observe-only behavior.
 - Tool results add failure hints (network unreachable, EROFS on a protected
   or read-only path, missing mount) pointing at `host_bash`. When the failed
-  command is detected as network- or credential-dependent (`gh`, `curl`,
-  `git push/fetch`, package installs; advisory first-token match, fail open),
-  the hint names the command and directs the model to re-run it with
-  `host_bash` instead of retrying in the sandbox. When the failed command
+  command has a parsed `gh` step, the hint directs supported reads to
+  `gh_read` when available (via `codemode` if needed), and writes or auth
+  to `host_bash` for that step only. For other detected network- or
+  credential-dependent commands (`curl`, `git push/fetch`, package installs),
+  the hint directs the model to `host_bash` rather than retrying in the sandbox.
+  When the failed command
   mentions path arguments that are not visible in the effective bwrap mounts
   (advisory token scan over the parsed mount table, fail open), the hint
   names them as not visible in this sandbox and directs the model to
