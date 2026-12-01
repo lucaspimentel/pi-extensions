@@ -726,7 +726,12 @@ process (reset with `resetSandboxDetection()` for tests).
 
 Gondolin snapshots omit sensitive host paths inside the workspace, including their
 resolved aliases. A workspace inside a sensitive host path is rejected. These
-exclusions do not replace the separate bwrap credential sanitizers.
+exclusions do not replace the separate bwrap credential sanitizers. If VM close
+exceeds its deadline, guard attempts termination through Gondolin 0.14.0's
+captured runner child handle and retains a sticky teardown failure; termination
+verification may take an additional PID wait. A missing handle fails closed. On
+an unresolved teardown, runtime cleanup is blocked and the staged snapshot may
+remain on disk.
 
 Fail closed: every missing requirement reports the lower mode with an
 actionable diagnostic. Nothing here ever widens what the sandbox can see.

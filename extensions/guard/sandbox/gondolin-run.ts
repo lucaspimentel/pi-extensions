@@ -6,12 +6,13 @@
  *   - Boots `krun` with virtio-net (`netEnabled: true`, disabling `libkrun` TSI)
  *     plus deny-all HTTP hooks, WebSockets disabled, synthetic DNS, `rootfs: { mode: "readonly" }`,
  *     minimal sanitized env, and native guest `/tmp` scratch
- *   - Registers teardown BEFORE staging starts; awaits `vm.close()` and
- *     verifies the runner host PID exited before returning on success,
- *     failure, cancellation, timeout, or policy preemption
+ *   - Registers teardown BEFORE staging starts; bounds `vm.close()` and
+ *     verifies runner exit before returning on success, failure, cancellation,
+ *     timeout, or policy preemption; timeout cleanup can add a PID wait
  *   - Fails closed on any launch or teardown failure; never falls back to host
  */
 
+import { ChildProcess } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { Writable } from "node:stream";
@@ -58,23 +59,10 @@ export interface GondolinExecRequest {
 	deps?: GondolinExecDeps;
 }
 
-function defaultIsPidAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (err) {
-		return (err as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-function defaultKillPid(pid: number, signal: NodeJS.Signals): void {
-	if (!Number.isInteger(pid) || pid <= 0) return;
-	try {
-		process.kill(pid, signal);
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-	}
+function getRunnerChild(vm: GondolinVmLike): ChildProcess | null {
+	// Gondolin 0.14.0 does not expose its runner handle publicly.
+	const child = (vm as unknown as { server?: { controller?: { child?: unknown } } }).server?.controller?.child;
+	return child instanceof ChildProcess ? child : null;
 }
 
 async function waitForPidExit(
@@ -82,11 +70,16 @@ async function waitForPidExit(
 	isAlive: (pid: number) => boolean,
 	killPid: (pid: number, sig: NodeJS.Signals) => void,
 	waitMs: number,
+	killImmediately = false,
 ): Promise<void> {
 	if (pid === null || !Number.isInteger(pid) || pid <= 0) return;
 	if (!isAlive(pid)) return;
 	const deadline = Date.now() + waitMs;
 	let sentKill = false;
+	if (killImmediately) {
+		sentKill = true;
+		try { killPid(pid, "SIGKILL"); } catch { /* rechecked below */ }
+	}
 	while (Date.now() < deadline) {
 		await new Promise((r) => setTimeout(r, PID_POLL_INTERVAL_MS));
 		if (!isAlive(pid)) return;
@@ -178,8 +171,6 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 	const { command, cwd, timeout, onData, ctx, assets, deps } = req;
 	const stageFn = deps?.stage ?? stageWorkspaceSnapshot;
 	const createVmFn = deps?.createVm ?? defaultCreateVm;
-	const isPidAlive = deps?.isPidAlive ?? defaultIsPidAlive;
-	const killPid = deps?.killPid ?? defaultKillPid;
 	const teardownTimeoutMs = deps?.teardownTimeoutMs ?? TEARDOWN_TIMEOUT_MS;
 	const pidWaitMs = deps?.pidWaitMs ?? PID_EXIT_WAIT_MS;
 
@@ -191,9 +182,23 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 	const stageAbort = new AbortController();
 	let staged: StagedSnapshot | null = null;
 	let vm: GondolinVmLike | null = null;
+	let vmStarted = false;
 	let capturedHostPid: number | null = null;
+	let child: ChildProcess | null = null;
+	let childExited = false;
+	let childError: Error | undefined;
+	const captureChild = (): ChildProcess | null => {
+		if (child || !vm) return child;
+		child = getRunnerChild(vm);
+		if (child) {
+			child.once("exit", () => { childExited = true; });
+			child.on("error", (err) => { childError = err; });
+		}
+		return child;
+	};
 	let stopRequested = false;
 	let stagingPromise: Promise<StagedSnapshot> | null = null;
+	let vmCreationPromise: Promise<GondolinVmLike> | null = null;
 
 	let rejectTeardown!: (error: unknown) => void;
 	const teardownFailure = new Promise<never>((_resolve, reject) => { rejectTeardown = reject; });
@@ -206,6 +211,26 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 		stageAbort.abort();
 		stopping = (async () => {
 			let deadline: ReturnType<typeof setTimeout> | undefined;
+			let deadlineExpired = false;
+			let pidCleanup: Promise<void> | undefined;
+			const cleanPid = (pid: number | null, immediate = false) => {
+				if (pidCleanup) return pidCleanup;
+				if (pid === null) return vmStarted
+					? Promise.reject(new Error("Gondolin started without a verifiable runner PID"))
+					: Promise.resolve();
+				if (deps?.isPidAlive && deps.killPid) {
+					return pidCleanup = waitForPidExit(pid, deps.isPidAlive, deps.killPid, pidWaitMs, immediate);
+				}
+				if (!child || child.pid !== pid) return Promise.reject(new Error(`Gondolin runner PID ${pid} has no verifiable child handle`));
+				const runner = child;
+				return pidCleanup = waitForPidExit(pid,
+					() => !childExited && runner.exitCode === null && runner.signalCode === null,
+					(_pid, signal) => {
+						try { runner.kill(signal); }
+						catch (err) { childError = err instanceof Error ? err : new Error(String(err)); throw err; }
+					}, pidWaitMs, immediate)
+					.catch((err) => { throw childError ? new Error(`${String(err)}; child error: ${childError.message}`) : err; });
+			};
 			try {
 				await Promise.race([
 					(async () => {
@@ -215,22 +240,44 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 								if (!staged) staged = s;
 							} catch { /* staging aborted or failed */ }
 						}
+						if (vmCreationPromise) {
+							try { vm ??= await vmCreationPromise; } catch { /* creation failed */ }
+						}
 						if (vm) {
-							const pid = vm.getHostPid() ?? capturedHostPid;
-							try {
-								await vm.close();
-							} finally {
-								await waitForPidExit(pid, isPidAlive, killPid, pidWaitMs);
+							const runner = captureChild();
+							const pid = vm.getHostPid() ?? capturedHostPid ?? runner?.pid ?? null;
+							if (deadlineExpired) {
+								void vm.close().catch(() => {});
+								await cleanPid(pid, true);
+							} else {
+								try {
+									await vm.close();
+								} finally {
+									if (!deadlineExpired) await cleanPid(pid);
+								}
 							}
 						}
-						staged?.cleanup();
-						staged = null;
+						if (!deadlineExpired || !vm) {
+							staged?.cleanup();
+							staged = null;
+						}
 					})(),
 					new Promise<never>((_resolve, reject) => {
-						deadline = setTimeout(() => reject(new Error("Gondolin VM teardown did not finish")), teardownTimeoutMs);
+						deadline = setTimeout(() => {
+							deadlineExpired = true;
+							reject(new Error("Gondolin VM teardown did not finish"));
+						}, teardownTimeoutMs);
 					}),
 				]);
 			} catch (err) {
+				if (deadlineExpired && vm) {
+					try {
+						const runner = captureChild();
+						await cleanPid(vm.getHostPid() ?? capturedHostPid ?? runner?.pid ?? null, true);
+					} catch (pidErr) {
+						err = new Error(`${String(err)}; runner cleanup: ${String(pidErr)}`);
+					}
+				}
 				ctx.teardownFailed(err);
 			} finally {
 				if (deadline) clearTimeout(deadline);
@@ -274,12 +321,18 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 		if (notice) ctx.warnings.push(notice);
 
 		const guestEnv = buildGuestEnv();
-		vm = await createVmFn({ stagedDir: staged.stagedDir, assets, env: guestEnv });
+		vmCreationPromise = createVmFn({ stagedDir: staged.stagedDir, assets, env: guestEnv });
+		vm = await Promise.race([vmCreationPromise, teardownFailure]);
 		if (stopRequested || ctx.signal.aborted) throw new Error("aborted");
 
 		ctx.assertCurrent();
 		await Promise.race([vm.start(), teardownFailure]);
+		vmStarted = true;
 		capturedHostPid = vm.getHostPid();
+		const runner = captureChild();
+		if (!(deps?.isPidAlive && deps.killPid) && (!runner || !capturedHostPid || runner.pid !== capturedHostPid)) {
+			throw new Error(`Gondolin runner PID ${capturedHostPid} has no verifiable child handle`);
+		}
 		if (stopRequested || ctx.signal.aborted) throw new Error("aborted");
 
 		ctx.assertCurrent();

@@ -1491,6 +1491,9 @@ Deliverable: one custom session entry per interactive prompt and per refusal.
 Gondolin snapshot staging excludes sensitive host paths and their resolved aliases
 when they are descendants of the workspace; it rejects workspace roots inside
 those paths. These exclusions are distinct from bwrap's credential sanitizers.
+On a VM teardown deadline, guard attempts termination through the captured
+Gondolin 0.14.0 runner child handle, waits for exit, and keeps teardown failure
+sticky. A missing handle fails closed rather than signaling a numeric PID.
 
 ## Implementation outline (build alongside, switch over)
 

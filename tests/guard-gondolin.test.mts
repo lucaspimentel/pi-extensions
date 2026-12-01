@@ -4,7 +4,7 @@
 //
 // Run: env -u PI_GUARD_INHERIT node --test tests/guard-gondolin.test.mts
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmodSync,
@@ -652,6 +652,7 @@ test("GuardRuntime: successful Gondolin command closes VM and verifies PID exit 
 				pidCheckedAfterClose = closed;
 				return pidAlive;
 			},
+			killPid: () => { throw new Error("unexpected kill"); },
 		},
 	}), ctx.warnings));
 
@@ -747,6 +748,7 @@ test("GuardRuntime: cancellation while vm.start() is pending closes VM and verif
 			}),
 			createVm: async () => vm,
 			isPidAlive: () => pidAlive,
+			killPid: () => { throw new Error("unexpected kill"); },
 		},
 	}), ctx.warnings), ac.signal);
 
@@ -795,6 +797,247 @@ test("GuardRuntime: unresolved runner PID after vm.close() locks runtime via tea
 	);
 	assert.match(runtime.teardownFailure ?? "", /99991/);
 	assert.throws(() => runtime.assertAvailable(), /unresolved teardown/);
+});
+
+test("GuardRuntime: a hanging VM close kills the runner and keeps teardown failure sticky", async (t) => {
+	for (const runnerExits of [true, false]) {
+		const det = gondolinDetection("/fake/py");
+		const { cwd, runtime } = makeRuntime(t, det);
+		const stagedDir = makeTempDir(t, "fake-staged-close-timeout-");
+		const close = deferred();
+		let closing = false;
+		let pidAlive = true;
+		let kills = 0;
+		let cleaned = false;
+		const vm: GondolinVmLike = {
+			async start() {},
+			close() { closing = true; return close.promise; },
+			getHostPid() { return closing ? null : 81818; },
+			exec() { return Promise.resolve({ exitCode: 0 }); },
+		};
+
+		await assert.rejects(runtime.run(async () => true, (ctx) => executeGondolinBash({
+			command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+			deps: {
+				stage: async () => ({
+					stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+					stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+					cleanup: () => { cleaned = true; },
+				}),
+				createVm: async () => vm,
+				isPidAlive: () => pidAlive,
+				killPid: (pid, signal) => {
+					assert.equal(pid, 81818);
+					assert.equal(signal, "SIGKILL");
+					kills++;
+					if (runnerExits) pidAlive = false;
+				},
+				teardownTimeoutMs: 30,
+				pidWaitMs: 60,
+			},
+		})), /unresolved teardown/);
+		assert.match(runtime.teardownFailure ?? "", /teardown did not finish/);
+		assert.equal(kills, 1);
+		assert.equal(cleaned, false);
+		if (!runnerExits) assert.match(runtime.teardownFailure ?? "", /did not exit/);
+		close.reject(new Error("late close failure"));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(kills, 1, "late close must not retry termination");
+		assert.equal(cleaned, false);
+	}
+});
+
+test("GuardRuntime: hanging close kills only the captured runner child", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-child-");
+	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+	const vm = {
+		server: { controller: { child } },
+		async start() {},
+		close() { return new Promise<void>(() => {}); },
+		getHostPid() { return child.pid ?? null; },
+		exec() { return Promise.resolve({ exitCode: 0 }); },
+	};
+	await assert.rejects(runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: async () => vm,
+			teardownTimeoutMs: 100,
+			pidWaitMs: 500,
+		},
+	})), /unresolved teardown/);
+	assert.equal(child.signalCode, "SIGKILL");
+});
+
+test("GuardRuntime: missing runner handle fails closed without signaling a PID", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-no-child-");
+	let execCalls = 0;
+	const vm: GondolinVmLike = {
+		async start() {},
+		close() { return new Promise<void>(() => {}); },
+		getHostPid() { return 81818; },
+		exec() { execCalls++; return Promise.resolve({ exitCode: 0 }); },
+	};
+	await assert.rejects(runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: async () => vm,
+			teardownTimeoutMs: 30,
+		},
+	})), /no verifiable child handle/);
+	assert.match(runtime.teardownFailure ?? "", /no verifiable child handle/);
+	assert.equal(execCalls, 0);
+});
+
+test("GuardRuntime: mismatched runner handle is never signaled", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-mismatch-");
+	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	const kill = child.kill.bind(child);
+	let signals = 0;
+	let execCalls = 0;
+	child.kill = (...args) => { signals++; return kill(...args); };
+	t.after(() => { if (child.exitCode === null && child.signalCode === null) kill("SIGKILL"); });
+	const vm = {
+		server: { controller: { child } },
+		async start() {},
+		close() { return new Promise<void>(() => {}); },
+		getHostPid() { return child.pid! + 1; },
+		exec() { execCalls++; return Promise.resolve({ exitCode: 0 }); },
+	};
+	await assert.rejects(runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: async () => vm,
+			teardownTimeoutMs: 50,
+		},
+	})), /no verifiable child handle/);
+	assert.equal(signals, 0);
+	assert.equal(execCalls, 0);
+});
+
+test("GuardRuntime: runner child kill errors remain sticky without crashing", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-kill-error-");
+	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+	const kill = child.kill.bind(child);
+	child.kill = () => { child.emit("error", new Error("kill denied")); return false; };
+	t.after(() => { if (child.exitCode === null && child.signalCode === null) kill("SIGKILL"); });
+	const vm = {
+		server: { controller: { child } },
+		async start() {},
+		close() { return new Promise<void>(() => {}); },
+		getHostPid() { return child.pid ?? null; },
+		exec() { return Promise.resolve({ exitCode: 0 }); },
+	};
+	await assert.rejects(runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: async () => vm,
+			teardownTimeoutMs: 50,
+			pidWaitMs: 60,
+		},
+	})), /kill denied/);
+	assert.match(runtime.teardownFailure ?? "", /kill denied/);
+});
+
+test("GuardRuntime: VM created after teardown deadline is closed", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-late-vm-");
+	const creating = deferred();
+	const created = deferred<GondolinVmLike>();
+	const closed = deferred();
+	let startCalls = 0;
+	let execCalls = 0;
+	const ac = new AbortController();
+	const execution = runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: () => { creating.resolve(); return created.promise; },
+			teardownTimeoutMs: 50,
+		},
+	}), ac.signal);
+	await creating.promise;
+	ac.abort();
+	await assert.rejects(execution, /unresolved teardown|aborted/);
+	assert.match(runtime.teardownFailure ?? "", /teardown did not finish/);
+	created.resolve({
+		async start() { startCalls++; },
+		async close() { closed.resolve(); },
+		getHostPid() { return 81818; },
+		exec() { execCalls++; return Promise.resolve({ exitCode: 0 }); },
+	});
+	await closed.promise;
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(startCalls, 0);
+	assert.equal(execCalls, 0);
+});
+
+test("GuardRuntime: VM creation completing during cancellation closes before start", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-cancel-creation-");
+	const creating = deferred();
+	const created = deferred<GondolinVmLike>();
+	const ac = new AbortController();
+	let starts = 0;
+	let closes = 0;
+	const execution = runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "echo hi", cwd, onData: () => {}, ctx, assets: det.gondolin!,
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir, stagedDir, workspaceReal: cwd,
+				stats: { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 0 },
+				cleanup: () => {},
+			}),
+			createVm: () => { creating.resolve(); return created.promise; },
+			teardownTimeoutMs: 1000,
+		},
+	}), ac.signal);
+	await creating.promise;
+	ac.abort();
+	created.resolve({
+		async start() { starts++; },
+		async close() { closes++; },
+		getHostPid() { return null; },
+		exec() { throw new Error("unexpected exec"); },
+	});
+	await assert.rejects(execution, /aborted/);
+	assert.equal(starts, 0);
+	assert.equal(closes, 1);
+	assert.equal(runtime.teardownFailure, null);
 });
 
 test("executeGondolinBash rejects cwd outside workspace or inside pruned dir", async (t) => {
