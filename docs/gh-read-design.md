@@ -47,7 +47,7 @@ the main session. Deliberately not tied to any one agent; agents opt in via
   pup_* tools, and the slack reads, so no new class is needed. Settled:
   no guard core changes are required, because the remote-read cell is
   `allow` in every profile (`otherRemoteReadCell`,
-  `extensions/guard/policy/profiles.ts:160`).
+  `extensions/guard/policy/profiles.ts:175`).
 
 ### Call row
 
@@ -264,7 +264,7 @@ tags, `search`) and the by-id pair.
   contains user text, so gh aliases (`pr ls`) and gh extensions
   (`gh <custom-name>`, which execute external binaries) are unreachable by
   construction.
-- `auth status` is the one deviation: validate.ts appends the tool-authored
+- `auth status` and `pr checks` are the two deviations: validate.ts appends the tool-authored
   tokens `--json hosts` after the validated args (constructed directly,
   bypassing the validation loop). gh's JSON output gives a stable, greppable
   payload instead of styled text. A user-supplied `--json hosts` (separate or
@@ -1068,7 +1068,8 @@ retained prefix would parse. Malformed UTF-8 bodies reject the response
 instead of silently substituting replacement characters. Spawn function
 and clock are injectable seams; tests run network-free.
 
-One per-operation retention mode was added for `job logs`: the default
+One per-operation retention mode is specified for `job logs` (designed but
+not implemented; see "job logs"): the default
 "full" mode above is unchanged for the other operations, while
 "window" mode keeps the first 50 KiB and last 50 KiB of the response BODY,
 still counts every byte for the omission metadata, never poisons on growth
@@ -1403,6 +1404,10 @@ Settled in the grill-me review:
 
 ## Tests
 
+Coverage below is described per shipped change. The `job logs` entries in it
+are the coverage to add with that operation, which is designed but not
+implemented (see "job logs").
+
 - `tests/gh-read-validate.test.mts`: argv construction for all nine
   subcommands, value-flag bounds (`--limit`, `--state`, `--color`,
   `--attempt`), the
@@ -1697,7 +1702,7 @@ Settled in the grill-me review:
   un-neutralized terminal escape sequences.
 - The guard classifies `gh_read` as `remote-read` in every profile; the
   remote-read cell already allows it everywhere, verified against
-  `extensions/guard/policy/profiles.ts:160`.
+  `extensions/guard/policy/profiles.ts:175`.
 - The main session has `gh_read` and `git_read` via `defaultTools`, and the
   reviewer/scout/planner agents reach `gh_read` through their `tools:`
   lines.

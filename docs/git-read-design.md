@@ -25,9 +25,9 @@ commands. It is deliberately not tied to any one agent; agents opt in via their
 - Registered via `pi.registerTool` in every session that loads the extension;
   sessions opt in via `--tools git_read` / `defaultTools`. Children receive it
   only if the dispatching session registered it (existing `resolveAgentTools`
-  filter, `extensions/subagent/index.ts:37-50`; no subagent mechanism change).
+  filter, `extensions/subagent/index.ts:96-100`; no subagent mechanism change).
 - Guard: `git_read: "local-read"` in `BUILTIN_CLASSES`
-  (`extensions/guard/policy/classes.ts:72`). Classification keys on the tool
+  (`extensions/guard/policy/classes.ts:85`). Classification keys on the tool
   name like every other entry; the git child process is spawned by the
   extension host itself, so no sandboxed-exec classification is involved.
 
@@ -262,7 +262,7 @@ injected by the tool and never user-suppliable:
 
 - `OUTPUT_CAP = 50 KiB`, shared across stdout and stderr combined, counted in
   bytes, matching `PER_TASK_OUTPUT_CAP`
-  (`extensions/subagent/index.ts:42`). `TIMEOUT_MS = 15s`,
+  (`extensions/subagent/panel.ts:13`). `TIMEOUT_MS = 15s`,
   `KILL_ESCALATION_MS = 5s`. Named constants.
 - Both streams are drained continuously; retained output is bounded as it
   arrives (bytes past the cap are discarded, not buffered). Each stream's

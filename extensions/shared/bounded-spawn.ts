@@ -18,7 +18,7 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
-/** Shared stdout+stderr cap in bytes; matches PER_TASK_OUTPUT_CAP (extensions/subagent/index.ts:42). */
+/** Shared stdout+stderr cap in bytes; matches PER_TASK_OUTPUT_CAP (extensions/subagent/panel.ts:13). */
 export const OUTPUT_CAP = 50 * 1024;
 
 export const TIMEOUT_MS = 15_000;
