@@ -38,6 +38,7 @@ export interface StageStats {
 	files_copied: number;
 	bytes_copied: number;
 	omitted_masks: number;
+	omitted_sensitive: number;
 	omitted_links: number;
 	omitted_specials: number;
 	omitted_cross_dev: number;
@@ -78,6 +79,7 @@ export function formatStagingNotice(stats: StageStats): string | null {
 	const parts: string[] = [];
 	if (stats.pruned_dirs > 0) parts.push(`${stats.pruned_dirs} pruned/.git`);
 	if (stats.omitted_masks > 0) parts.push(`${stats.omitted_masks} secret-masked`);
+	if (stats.omitted_sensitive > 0) parts.push(`${stats.omitted_sensitive} sensitive host path`);
 	if (stats.omitted_links > 0) parts.push(`${stats.omitted_links} symlink/multi-link`);
 	if (stats.omitted_specials > 0) parts.push(`${stats.omitted_specials} special`);
 	if (stats.omitted_cross_dev > 0) parts.push(`${stats.omitted_cross_dev} cross-filesystem`);
@@ -90,7 +92,8 @@ export async function stageWorkspaceSnapshot(options: StageOptions): Promise<Sta
 
 	const workspaceReal = realpathSync(options.workspace);
 	const homePath = realpathSync(options.homePath ?? os.homedir());
-	if (sensitiveHostPaths(homePath).some((p) => isWithin(workspaceReal, p))) {
+	const sensitivePaths = sensitiveHostPaths(homePath);
+	if (sensitivePaths.some((p) => isWithin(workspaceReal, p))) {
 		throw new Error("The workspace resolves to a sensitive host location that must never be mounted");
 	}
 	const rootStat = statSync(workspaceReal);
@@ -119,6 +122,7 @@ export async function stageWorkspaceSnapshot(options: StageOptions): Promise<Sta
 		expected_dev: rootStat.dev,
 		expected_ino: rootStat.ino,
 		case_insensitive: caseInsensitive,
+		sensitive_paths: sensitivePaths,
 		prune_names: [...new Set([...effectivePruneNames(options.pruneNames), ".git"])],
 		mask_regexes: compileMaskRegexes([...DEFAULT_MASK_PATTERNS, ...(options.maskPatterns ?? [])]),
 		exception_regexes: compileExceptionRegexes([...DEFAULT_MASK_EXCEPTIONS, ...(options.maskExceptions ?? [])]),

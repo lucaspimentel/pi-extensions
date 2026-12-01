@@ -54,6 +54,7 @@ def stage_dir(
     depth: int,
     state: dict,
     cfg: dict,
+    relative_path: tuple = (),
 ) -> None:
     if depth > cfg["max_depth"]:
         raise StageError(
@@ -73,6 +74,11 @@ def stage_dir(
         try:
             lst = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
         except FileNotFoundError:
+            continue
+
+        entry_path = (*relative_path, norm)
+        if entry_path in cfg["sensitive_paths"] or (lst.st_dev, lst.st_ino) in cfg["sensitive_ids"]:
+            state["omitted_sensitive"] += 1
             continue
 
         mode = lst.st_mode
@@ -109,7 +115,7 @@ def stage_dir(
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     dir_fd=dst_fd,
                 )
-                stage_dir(sub_src_fd, sub_dst_fd, depth + 1, state, cfg)
+                stage_dir(sub_src_fd, sub_dst_fd, depth + 1, state, cfg, entry_path)
             finally:
                 if sub_dst_fd is not None:
                     os.close(sub_dst_fd)
@@ -221,8 +227,27 @@ def main() -> int:
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
         )
 
+        normalized_workspace = normalize_name(os.path.normpath(workspace), case_insensitive)
+        sensitive_paths = set()
+        sensitive_ids = set()
+        for sensitive in req["sensitive_paths"]:
+            normalized = normalize_name(os.path.normpath(sensitive), case_insensitive)
+            if os.path.commonpath((normalized_workspace, normalized)) == normalized:
+                raise StageError("workspace resolves to a sensitive host location")
+            if os.path.commonpath((normalized_workspace, normalized)) == normalized_workspace:
+                sensitive_paths.add(tuple(os.path.relpath(normalized, normalized_workspace).split(os.sep)))
+            try:
+                st = os.stat(sensitive, follow_symlinks=False)
+                sensitive_ids.add((st.st_dev, st.st_ino))
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+        if (root_st.st_dev, root_st.st_ino) in sensitive_ids:
+            raise StageError("workspace resolves to a sensitive host location")
+
         cfg = {
             "root_dev": root_st.st_dev,
+            "sensitive_paths": sensitive_paths,
+            "sensitive_ids": sensitive_ids,
             "case_insensitive": case_insensitive,
             "prune_names": {
                 normalize_name(n, case_insensitive) for n in req.get("prune_names", [])
@@ -241,6 +266,7 @@ def main() -> int:
             "files_copied": 0,
             "bytes_copied": 0,
             "omitted_masks": 0,
+            "omitted_sensitive": 0,
             "omitted_links": 0,
             "omitted_specials": 0,
             "omitted_cross_dev": 0,

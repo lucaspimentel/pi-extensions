@@ -338,6 +338,68 @@ test("stageWorkspaceSnapshot omits secrets (case + NFC), links, specials, and .g
 	assert.equal(existsSync(staged.stageRoot), false);
 });
 
+test("staging excludes sensitive host descendants and rejects sensitive roots", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+	const base = makeTempDir(t, "guard-stage-sensitive-");
+	const home = path.join(base, "home");
+	const rt = path.join(base, "rt");
+	mkdirSync(path.join(home, ".AWS"), { recursive: true });
+	mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+	mkdirSync(path.join(home, ".aws-backup"));
+	mkdirSync(path.join(home, "vault"));
+	mkdirSync(rt);
+	writeFileSync(path.join(home, ".AWS", "credentials"), "secret");
+	writeFileSync(path.join(home, ".config", "gh", "hosts.yml"), "secret");
+	writeFileSync(path.join(home, ".zshrc"), "secret");
+	writeFileSync(path.join(home, ".aws-backup", "credentials"), "allowed");
+	writeFileSync(path.join(home, "vault", "token"), "secret");
+	symlinkSync(path.join(home, "vault"), path.join(home, ".azure"));
+
+	const staged = await stageWorkspaceSnapshot({ workspace: home, homePath: home, runtimeDir: rt, pythonPath: TEST_PYTHON!, caseInsensitive: true });
+	for (const name of [".AWS", ".config/gh", ".zshrc", ".azure", "vault"]) {
+		assert.equal(existsSync(path.join(staged.stagedDir, name)), false, `${name} must be omitted`);
+	}
+	assert.equal(readFileSync(path.join(staged.stagedDir, ".aws-backup", "credentials"), "utf8"), "allowed");
+	assert.ok(staged.stats.omitted_sensitive >= 4);
+	staged.cleanup();
+
+	const ancestorRuntime = makeTempDir(t, "guard-stage-sensitive-runtime-");
+	const ancestor = await stageWorkspaceSnapshot({ workspace: base, homePath: home, runtimeDir: ancestorRuntime, pythonPath: TEST_PYTHON!, caseInsensitive: true });
+	assert.equal(existsSync(path.join(ancestor.stagedDir, "home", ".AWS")), false);
+	assert.equal(readFileSync(path.join(ancestor.stagedDir, "home", ".aws-backup", "credentials"), "utf8"), "allowed");
+	ancestor.cleanup();
+
+	await assert.rejects(stageWorkspaceSnapshot({ workspace: path.join(home, ".AWS"), homePath: home, runtimeDir: rt, pythonPath: TEST_PYTHON!, caseInsensitive: true }), /sensitive host location/);
+});
+
+test("staging omits a sensitive directory renamed after identity capture", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+	const base = makeTempDir(t, "guard-stage-sensitive-rename-");
+	const home = path.join(base, "home");
+	const rt = path.join(base, "rt");
+	mkdirSync(path.join(home, ".aws"), { recursive: true });
+	mkdirSync(rt);
+	writeFileSync(path.join(home, ".aws", "credentials"), "secret");
+	const wrapper = path.join(base, "wrapper.py");
+	writeFileSync(wrapper, `
+import os, runpy
+original = os.scandir
+moved = False
+def scan(fd):
+    global moved
+    if not moved:
+        moved = True
+        os.rename(${JSON.stringify(path.join(home, ".aws"))}, ${JSON.stringify(path.join(home, "renamed"))})
+    return original(fd)
+os.scandir = scan
+runpy.run_path(${JSON.stringify(path.resolve("extensions/guard/sandbox/gondolin-stage.py"))}, run_name="__main__")
+`);
+	const shim = path.join(base, "python-shim.sh");
+	writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(TEST_PYTHON!)} ${JSON.stringify(wrapper)}\n`, { mode: 0o755 });
+	const staged = await stageWorkspaceSnapshot({ workspace: home, homePath: home, runtimeDir: rt, pythonPath: shim });
+	assert.equal(existsSync(path.join(staged.stagedDir, "renamed")), false);
+	assert.equal(staged.stats.omitted_sensitive, 1);
+	staged.cleanup();
+});
+
 test("TS spec mask semantics match staged snapshot omissions", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
 	const base = makeTempDir(t, "guard-mask-parity-");
 	const ws = path.join(base, "ws");
