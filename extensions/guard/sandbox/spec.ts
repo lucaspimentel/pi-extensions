@@ -261,10 +261,17 @@ export function protectedTopLevelNames(extra: readonly string[] = []): string[] 
 	return [...new Set([...PROTECTED_TOP_LEVEL, ...extra])];
 }
 
+/** Compile a basename pattern into an anchored regex source string (`*` wildcard optional). */
+export function patternToRegexSource(pattern: string, allowWildcard = true): string {
+	const escape = (part: string) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+	return allowWildcard
+		? `^${pattern.split("*").map(escape).join("[^/]*")}$`
+		: `^${escape(pattern)}$`;
+}
+
 /** Match a filename against a mask pattern: `*` is a wildcard, everything else literal. */
 export function nameMatchesPattern(pattern: string, name: string): boolean {
-	const re = `^${pattern.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")}$`;
-	return new RegExp(re).test(name);
+	return new RegExp(patternToRegexSource(pattern, true)).test(name);
 }
 
 /** True when the filename must be masked (/dev/null over the file). */

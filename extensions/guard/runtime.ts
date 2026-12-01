@@ -205,7 +205,7 @@ export class GuardRuntime {
 		return JSON.stringify([config.hostBash, config.bashValidators, config.writeRoots, config.model, config.classifierEnvironment, config.classifierAllow, config.classifierSoftDeny, config.classifierHardDeny]);
 	}
 	private launchPolicyKey(policy: PolicyState, detection: SandboxDetection): string {
-		return JSON.stringify([realpathSync(policy.cwd), this.workerMode(policy, detection), this.workerMode(policy, detection) === "none" ? null : resolveWorktreeCommonDir(policy.cwd), policy.profile === "research", detection.mode, detection.bwrapPath, detection.launcherPath, this.roots(policy), policy.config.maskPatterns, policy.config.maskExceptions, policy.config.protectedPaths, policy.config.discoveryPruneNames, policy.config.discoveryMatchCap, policy.config.discoveryTimeoutMs, policy.workspaceLocked]);
+		return JSON.stringify([realpathSync(policy.cwd), this.workerMode(policy, detection), this.workerMode(policy, detection) === "none" ? null : resolveWorktreeCommonDir(policy.cwd), policy.profile === "research", detection.mode, detection.backend ?? "bwrap", detection.bwrapPath, detection.launcherPath, this.roots(policy), policy.config.maskPatterns, policy.config.maskExceptions, policy.config.protectedPaths, policy.config.discoveryPruneNames, policy.config.discoveryMatchCap, policy.config.discoveryTimeoutMs, policy.workspaceLocked]);
 	}
 	private workerMode(policy: PolicyState, detection = this.detection): "overlay" | "ro" | "none" {
 		const mode = effectiveWorkspaceMode(policy);
@@ -254,6 +254,8 @@ export class GuardRuntime {
 	/** Host-view audit only; overlay writes are not escaped workspace writes. */
 	async sandboxBoundary<T>(execute: () => Promise<T>, warnings: string[]): Promise<T> {
 		if (this.active) this.active.sandboxed = true;
+		// Gondolin mounts a filtered read-only snapshot, never the live checkout.
+		if (this.detection.backend === "gondolin") return await execute();
 		let before: ProtectedSnapshot;
 		try { before = this.snapshot(); }
 		catch (err) {
@@ -276,6 +278,7 @@ export class GuardRuntime {
 
 	async worker(kind: "python" | "node", input: { action?: string; code?: string; timeoutSeconds?: number }, ctx: ExecutionContext): Promise<unknown> {
 		if (ctx.detection.mode === "degraded") throw new Error(`${kind} unavailable: guard sandbox is degraded`);
+		if (ctx.detection.backend === "gondolin") throw new Error(`${kind} unavailable: Gondolin macOS backend supports bash only`);
 		if (input.action === "status") {
 			const record = this.workers.get(kind);
 			if (record) return record.controller.status();

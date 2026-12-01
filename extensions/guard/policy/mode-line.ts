@@ -43,6 +43,7 @@ export interface GuardStateSectionInput {
 	teardownFailure: string | null;
 	profile: Profile;
 	sandboxMode: SandboxMode | null;
+	sandboxBackend?: "bwrap" | "gondolin";
 	workspaceLocked: boolean;
 	/** The inherited profile while the constraint is valid, else null. */
 	inheritedProfile: Profile | null;
@@ -108,6 +109,10 @@ function sandboxClause(input: GuardStateSectionInput): string | null {
 	if (mode !== "full" && mode !== "reduced") return null;
 	const raw = !input.workspaceLocked && (input.profile === "yolo" || input.profile === "unrestricted");
 	if (raw) return "sandbox none (tools run raw)";
+	if (input.sandboxBackend === "gondolin") {
+		if (input.workspaceLocked) return "sandbox reduced (workspace locked: gondolin read-only snapshot)";
+		return "sandbox reduced (gondolin read-only workspace snapshot; workers unavailable)";
+	}
 	if (input.workspaceLocked) return `sandbox ${mode} (workspace locked: read-only)`;
 	if (input.bashWorkspaceReadOnly) return `sandbox ${mode} (workspace read-only: writes denied without a UI)`;
 	return mode === "full" ? "sandbox full" : "sandbox reduced (workspace overlay degrades to read-only)";
@@ -150,8 +155,12 @@ function writesClause(input: GuardStateSectionInput): string | null {
 		case "prompt":
 			// The prompt cell is a barrier only for the file tools: sandboxed bash
 			// writes the workspace directly unless the session is a child whose
-			// workspace is read-only. Say which, so the line never implies a
-			// containment it does not have.
+			// workspace is read-only or Gondolin mounts a read-only snapshot.
+			if (input.sandboxBackend === "gondolin") {
+				return input.interactive
+					? "writes prompted (in-root or not); sandboxed bash mounts a read-only snapshot and cannot write to the checkout"
+					: "writes denied (no UI, so prompts collapse, and sandboxed bash cannot write the read-only snapshot)";
+			}
 			if (!input.interactive) {
 				return input.bashWorkspaceReadOnly
 					? "writes denied (no UI, so prompts collapse, and sandboxed bash cannot write the read-only workspace)"

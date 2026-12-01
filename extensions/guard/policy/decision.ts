@@ -107,6 +107,8 @@ export interface PolicyState {
 	profile: Profile;
 	config: ResolvedGuardConfig;
 	sandboxMode: "full" | "reduced" | "degraded";
+	/** Active sandbox backend; undefined defaults to bwrap semantics. */
+	sandboxBackend?: "bwrap" | "gondolin";
 	cwd: string;
 	/** Set when the audit found lockWrites; step 3 forces workspace ro until /guard ack. */
 	workspaceLocked: boolean;
@@ -759,6 +761,10 @@ export function decide(policy: PolicyState, call: GuardCall, analysis: ShellComm
 			}
 			// Degraded mode has no sandbox at all, so the workers are unavailable.
 			if (policy.sandboxMode === "degraded") return { action: "deny", reason: "persistent workers unavailable in degraded mode" };
+			// Gondolin v1 supports bash only; persistent workers stay unavailable.
+			if (policy.sandboxBackend === "gondolin" && call.tool !== "bash") {
+				return { action: "deny", reason: "persistent workers are unavailable with the Gondolin macOS backend (bash only)" };
+			}
 			// The unlocked raw profiles run python/node without a sandbox.
 			if ((profile === "yolo" || profile === "unrestricted") && !policy.workspaceLocked) {
 				return { action: "allow", reason: `${call.tool}: raw execution in ${profile}, no sandbox or resource limits` };
@@ -869,6 +875,7 @@ export function childWriteDeniesWorkspace(policy: PolicyState): boolean {
  */
 export function bashWorkspaceMode(policy: PolicyState): WorkspaceMode | "none" {
 	const mode = effectiveWorkspaceMode(policy);
+	if (mode !== "none" && policy.sandboxBackend === "gondolin") return "ro";
 	return mode === "rw" && childWriteDeniesWorkspace(policy) ? "ro" : mode;
 }
 
