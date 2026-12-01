@@ -78,6 +78,11 @@ function ioWithoutStages(script: { select?: (string | undefined)[]; input?: (str
 	return { io, calls: full.calls };
 }
 
+/** The title part of a recorded stage call (`<title>\n@@<details>`). */
+function stageTitle(call: string | undefined): string {
+	return call?.split("\n@@")[0] ?? "";
+}
+
 const shellCall = (command: string, shell: "host-bash" | "pwsh" = "host-bash"): Extract<GuardCall, { kind: "host-shell" }> => ({ kind: "host-shell", shell, command });
 
 // Synchronous test façade over the async shell-ast analysis (see shellast-sync.mts).
@@ -172,7 +177,7 @@ test("initial selector cancellation denies without saving or steering", async ()
 test("the approval prompt renders the command, decision, and each reliable step", async () => {
 	const { io, calls } = makeIO({ select: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io }));
-	const title = calls.select[0].split("\n@@")[0];
+	const title = stageTitle(calls.select[0]);
 	assert.ok(title.includes("Allow Bash subcommand?"), title);
 	assert.ok(title.includes("Full command:\n  echo a && curl https://example.com"), title);
 	assert.ok(title.includes("   [✓] echo a"), title);
@@ -185,7 +190,7 @@ test("the breakdown cursor marks every prompting step, not one attributed step",
 	const real = realDeps(command);
 	const { io, calls } = makeIO({ select: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io, command, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
-	const title = calls.select[0].split("\n@@")[0];
+	const title = stageTitle(calls.select[0]);
 	assert.ok(title.includes(" » [?] curl https://example.com"), title);
 	assert.ok(title.includes(" » [?] curl https://example.org"), title);
 	assert.ok(title.includes("   [✓] echo ok"), title);
@@ -203,7 +208,7 @@ test("a multi-line failing subcommand with an unavailable breakdown keeps the la
 		explanation: real.explanation,
 		allowPlan: null,
 	}));
-	const title = calls.select[0].split("\n@@")[0];
+	const title = stageTitle(calls.select[0]);
 	assert.ok(title.includes("Breakdown unavailable: the command uses a heredoc or here-string"), title);
 	assert.ok(!title.includes("Breakdown:\n"), title);
 });
@@ -218,7 +223,7 @@ test("an unavailable breakdown is explicitly marked in the prompt", async () => 
 		explanation: real.explanation,
 		allowPlan: null,
 	}));
-	const title = calls.select[0].split("\n@@")[0];
+	const title = stageTitle(calls.select[0]);
 	assert.ok(title.includes("Breakdown unavailable:"), title);
 	assert.ok(title.includes("Breakdown unavailable: the command uses a grouping construct (loop, conditional, or block)"), title);
 	assert.ok(!title.includes("Breakdown:\n"), title);
@@ -235,7 +240,7 @@ test("an unavailable breakdown renders the offending fragment for a hidden condi
 		explanation: real.explanation,
 		allowPlan: null,
 	}));
-	const title = calls.select[0].split("\n@@")[0];
+	const title = stageTitle(calls.select[0]);
 	assert.ok(title.includes("Breakdown unavailable: the command uses a grouping construct (loop, conditional, or block)"), title);
 	assert.ok(!title.includes("Breakdown:\n"), title);
 });
@@ -247,6 +252,11 @@ function titleFor(command: string, configOverrides: Partial<GuardConfig> = {}, s
 	const policy = makePolicy({ config: makeConfig(configOverrides) });
 	const explanation = explainHostShellCommand(shellCall(command, shell), policy);
 	return executionPromptTitle({ toolName: shell === "pwsh" ? "pwsh" : "host_bash", command, decision: explanation.decision, explanation, shell });
+}
+
+/** The approval title for a non-shell executor's code (no breakdown block). */
+function codeTitleFor(command: string): string {
+	return executionPromptTitle({ toolName: "python", command, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" });
 }
 
 /** A compound command long enough to exceed the display budget. */
@@ -332,19 +342,16 @@ test("an over-budget command gets the truncated label, its tail, and never an em
 	// Non-shell executors use the same window under their own label, and the
 	// "Why:" line stays whatever the reason is (there is no breakdown line to
 	// duplicate when the explanation is absent).
-	const code = "print('x')\n".repeat(40);
-	const codeTitle = executionPromptTitle({ toolName: "python", command: code, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" });
-	assert.ok(codeTitle.includes("Code (truncated):"), codeTitle);
-	assert.ok(codeTitle.includes("Why: unreliable parsing"), codeTitle);
-	const shortCode = "print(1)";
-	assert.ok(executionPromptTitle({ toolName: "python", command: shortCode, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" }).includes(`Code:\n  ${shortCode}`));
+	const longCode = codeTitleFor("print('x')\n".repeat(40));
+	assert.ok(longCode.includes("Code (truncated):"), longCode);
+	assert.ok(longCode.includes("Why: unreliable parsing"), longCode);
+	assert.ok(codeTitleFor("print(1)").includes("Code:\n  print(1)"));
 });
 
 test("the window is built from one truncation, so label and text cannot disagree", () => {
 	const long = formatCommandBlock(longCompound);
-	assert.deepEqual(long, { label: "Full command (truncated):", text: truncateCommand(longCompound), truncated: true });
-	const short = formatCommandBlock("echo ok");
-	assert.deepEqual(short, { label: "Full command:", text: "echo ok", truncated: false });
+	assert.deepEqual(long, { label: "Full command (truncated):", text: truncateCommand(longCompound) });
+	assert.deepEqual(formatCommandBlock("echo ok"), { label: "Full command:", text: "echo ok" });
 	const code = formatCommandBlock(longCompound, "code");
 	assert.equal(code.label, "Code (truncated):");
 	assert.equal(code.text, long.text);
@@ -409,8 +416,7 @@ test("a failing step over the budget shows both notes on one line", () => {
 test("the picker and editor stages name the command with the same window and label", async () => {
 	const allow = makeIO({ select: ["Save allow for project", "Deny once"], picker: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: allow.io, command: longCompound }));
-	const allowPicker = allow.calls.picker[0]?.split("\n@@")[0] ?? "";
-	assert.ok(allowPicker.includes("Full command (truncated):"), allowPicker);
+	const allowPicker = stageTitle(allow.calls.picker[0]);
 	assert.ok(windowParts(allowPicker).tail.includes("example.org"), allowPicker);
 
 	// An unreliable breakdown keeps the whole-call path, so the allow action
@@ -423,19 +429,21 @@ test("the picker and editor stages name the command with the same window and lab
 		command: longLoop,
 		allowPlan: { kind: "whole-call", rules: ["HostBash(for *)"], patch: { hostBash: { allow: ["HostBash(for *)"] } } },
 	}));
-	const allowTitle = allowEditor.calls.editor[0]?.split("\n@@")[0] ?? "";
-	assert.ok(allowTitle.includes("Full command (truncated):"), allowTitle);
+	const allowTitle = stageTitle(allowEditor.calls.editor[0]);
 	assert.ok(allowTitle.includes("done"), allowTitle);
 
 	const deny = makeIO({ select: ["Save deny for project"], picker: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: deny.io, command: longCompound }));
-	const denyPicker = deny.calls.picker[0]?.split("\n@@")[0] ?? "";
-	assert.ok(denyPicker.includes("Full command (truncated):"), denyPicker);
+	const denyPicker = stageTitle(deny.calls.picker[0]);
 
 	const denyEditor = makeIO({ select: ["Save deny for project"], editor: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: denyEditor.io, command: longLoop, allowPlan: null }));
-	const denyTitle = denyEditor.calls.editor[0]?.split("\n@@")[0] ?? "";
-	assert.ok(denyTitle.includes("Full command (truncated):"), denyTitle);
+	const denyTitle = stageTitle(denyEditor.calls.editor[0]);
+
+	// All four stages name the command with the same label.
+	for (const [stage, title] of [["allow picker", allowPicker], ["allow editor", allowTitle], ["deny picker", denyPicker], ["deny editor", denyTitle]]) {
+		assert.ok(title.includes("Full command (truncated):"), `${stage}: ${title}`);
+	}
 });
 
 // ── Once outcomes and steering ──────────────────────────────────────────────
@@ -567,7 +575,7 @@ test("the preview always renders the final entries, destination, and effect", as
 	const rules = planRules(real.allowPlan!);
 	const { io, calls } = makeIO({ select: ["Save allow for project", "Confirm"], editor: [rules.join("\n")] });
 	await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
-	const preview = calls.select[1].split("\n@@")[0];
+	const preview = stageTitle(calls.select[1]);
 	assert.ok(preview.includes("Rules to save:"), preview);
 	assert.ok(preview.includes(rules[0]));
 	assert.ok(preview.includes("Destination: /home/user/proj/.pi/guard.local.json"));
@@ -646,7 +654,7 @@ test("the per-step preview discloses partial saves and full coverage distinctly"
 	{
 		const { io, calls } = makeIO({ select: ["Save allow for project", "Confirm"], picker: [[0]], editor: [rules[0]] });
 		await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
-		const preview = calls.select[1].split("\n@@")[0];
+		const preview = stageTitle(calls.select[1]);
 		assert.match(preview, /still prompts for the unselected steps/);
 		assert.match(preview, /fresh approval dialog follows the commit/);
 	}
@@ -654,7 +662,7 @@ test("the per-step preview discloses partial saves and full coverage distinctly"
 	{
 		const { io, calls } = makeIO({ select: ["Save allow for project", "Confirm"], picker: [[0, 2]], editor: [rules.join("\n")] });
 		await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
-		const preview = calls.select[1].split("\n@@")[0];
+		const preview = stageTitle(calls.select[1]);
 		assert.match(preview, /executes without a further prompt/);
 		assert.doesNotMatch(preview, /still prompts/);
 	}
@@ -708,7 +716,7 @@ test("save allow: a deliberately broadened glob shows the advisory in the previe
 	assert.equal(outcome.kind, "save-allow");
 	assert.match(calls.editor[0], /@@noteFor:present/);
 	assert.match(calls.editor[0], /@@note:none/, "the prefill is exact");
-	const preview = calls.select[1].split("\n@@")[0];
+	const preview = stageTitle(calls.select[1]);
 	assert.match(preview, /Note: this rule is not limited to the exact command shown/);
 	assert.ok(preview.includes("Rules to save:"), preview);
 	assert.equal(calls.notify.length, 0, "the advisory never notifies and never blocks");
@@ -721,7 +729,7 @@ test("save allow: the preview advisory follows the final edited rules, not the p
 	assert.equal(outcome.kind, "save-allow");
 	assert.deepEqual(outcome.rules, ["HostBash(curl *)"]);
 	assert.match(calls.editor[0], /@@note:none/, "the exact prefill itself is not flagged");
-	const preview = calls.select[1].split("\n@@")[0];
+	const preview = stageTitle(calls.select[1]);
 	assert.match(preview, /Note: this rule is not limited to the exact command shown/);
 	assert.ok(!preview.includes("HostBash(curl https"), "the preview shows the edited rule, not the prefill");
 });
@@ -731,7 +739,7 @@ test("the preview advisory is order-independent and counts every non-exact rule"
 		const { io, calls } = makeIO({ select: ["Save allow for project", "Confirm"], picker: [[0, 1, 2]], editor: [order.join("\n")] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand }));
 		assert.equal(outcome.kind, "save-allow");
-		const preview = calls.select[1].split("\n@@")[0];
+		const preview = stageTitle(calls.select[1]);
 		assert.match(preview, /Note: 2 of these rules are not limited to the exact command shown/);
 	}
 });
@@ -830,7 +838,7 @@ test("session allow reuses the per-step picker/editor/preview and returns review
 	assert.match(calls.picker[0], /Select the steps to allow \(this session\)/);
 	assert.match(calls.editor[0], /Edit the allow rules to grant \(this session\)/);
 	assert.match(calls.editor[0], /approves the current call once without granting/);
-	const preview = calls.select[1].split("\n@@")[0];
+	const preview = stageTitle(calls.select[1]);
 	assert.match(preview, /Confirm allow for this session\?/);
 	assert.match(preview, /Destination: this session only/);
 	assert.match(preview, /Lifetime: this session only/);
@@ -887,7 +895,7 @@ test("a whole-call session allow keeps the whole-call rule and preview", async (
 	assert.equal(outcome.planKind, "whole-call");
 	assert.deepEqual(outcome.selectedOccurrenceIds, []);
 	assert.equal(calls.picker.length, 0);
-	const preview = calls.select[1].split("\n@@")[0];
+	const preview = stageTitle(calls.select[1]);
 	assert.match(preview, /Effect: the rule permits the exact current command/);
 	assert.match(preview, /Destination: this session only/);
 });
@@ -922,7 +930,7 @@ test("save deny: a faithful deny prefill is silent; a hand-edited broad deny get
 		const { io, calls } = makeIO({ select: ["Save deny for project", "Confirm"], picker: [[1]], editor: ["HostBash(curl*)"] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
 		assert.equal(outcome.kind, "save-deny");
-		const preview = calls.select[1].split("\n@@")[0];
+		const preview = stageTitle(calls.select[1]);
 		assert.match(preview, /Note: this rule is not limited to the exact command shown/);
 	}
 });
@@ -1031,7 +1039,7 @@ test("read grant: root save confirm, unrelated-root loop, empty submission, and 
 		const outcome: ReadFlowOutcome = await runReadGrantPrompt(readDeps({ io }));
 		assert.equal(outcome.kind, "save-root");
 		assert.equal(outcome.root, "/home/user/shared");
-		const preview = calls.select[1].split("\n@@")[0];
+		const preview = stageTitle(calls.select[1]);
 		assert.ok(preview.includes("Root: /home/user/shared"));
 		assert.ok(preview.includes("Destination: /home/user/proj/.pi/guard.local.json"));
 		assert.ok(preview.includes("discards worker state"));

@@ -105,11 +105,13 @@ export interface TruncatedText {
 	truncated: boolean;
 }
 
-/** A command block's label and text, derived from one truncation. */
+/**
+ * A command block's label and text, derived from one truncation. The label
+ * already reports truncation, so no flag is repeated here to disagree with it.
+ */
 export interface LabeledCommand {
 	label: string;
 	text: string;
-	truncated: boolean;
 }
 
 /** The marker standing in for hidden text; its own length is budgeted. */
@@ -131,8 +133,8 @@ function snapHeadEnd(text: string, nominalEnd: number): number {
 	if (nominalEnd <= 0 || nominalEnd >= text.length) return nominalEnd;
 	// A whitespace on either side of the cut already means no token straddles it.
 	if (WHITESPACE.test(text[nominalEnd - 1]) || WHITESPACE.test(text[nominalEnd])) return nominalEnd;
-	const keepAtLeast = Math.floor(nominalEnd / 2);
-	for (let i = nominalEnd - 2; i >= keepAtLeast; i--) {
+	const lowestIndex = Math.floor(nominalEnd / 2);
+	for (let i = nominalEnd - 2; i >= lowestIndex; i--) {
 		if (!WHITESPACE.test(text[i])) continue;
 		const candidate = i + 1;
 		return text.slice(0, candidate).trim().length > 0 ? candidate : nominalEnd;
@@ -150,8 +152,8 @@ function snapHeadEnd(text: string, nominalEnd: number): number {
 function snapTailStart(text: string, nominalStart: number): number {
 	if (nominalStart <= 0 || nominalStart >= text.length) return nominalStart;
 	if (WHITESPACE.test(text[nominalStart]) || WHITESPACE.test(text[nominalStart - 1])) return nominalStart;
-	const keepAtLeast = nominalStart + Math.floor((text.length - nominalStart) / 2);
-	for (let i = nominalStart + 1; i <= keepAtLeast; i++) {
+	const highestIndex = nominalStart + Math.floor((text.length - nominalStart) / 2);
+	for (let i = nominalStart + 1; i <= highestIndex; i++) {
 		if (!WHITESPACE.test(text[i])) continue;
 		return text.slice(i).trim().length > 0 ? i : nominalStart;
 	}
@@ -209,7 +211,7 @@ export function truncateCommand(text: string, budget: number = COMMAND_TRUNCATE_
 export function formatCommandBlock(text: string, kind: "command" | "code" = "command"): LabeledCommand {
 	const window = truncateWindow(text);
 	const base = kind === "code" ? "Code" : "Full command";
-	return { label: window.truncated ? `${base} (truncated):` : `${base}:`, text: window.text, truncated: window.truncated };
+	return { label: window.truncated ? `${base} (truncated):` : `${base}:`, text: window.text };
 }
 
 /** Step action icon: allow ✓, deny ✗, ask/classify ? (matches the old breakdown icons). */
