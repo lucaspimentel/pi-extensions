@@ -72,6 +72,11 @@ export interface GuardConfig {
 	/** Writable roots for write/edit (default profile) and redirect exemptions. */
 	writeRoots?: string[];
 	/**
+	 * Enable the opt-in Gondolin macOS VM backend for sandboxed `bash`. Read
+	 * from the user config only; `PI_GUARD_GONDOLIN=1` enables it as well.
+	 */
+	gondolin?: boolean;
+	/**
 	 * Classifier model pin, "provider/modelId". Read from the user config
 	 * only; when absent or unusable the classifier uses the session model.
 	 */
@@ -101,6 +106,8 @@ export interface ResolvedGuardConfig {
 	hostBash: Required<HostBashRules>;
 	readRoots: string[];
 	writeRoots: string[];
+	/** The opt-in Gondolin macOS VM backend switch (user config only). */
+	gondolin: boolean;
 	/** User-config classifier pin ("provider/modelId"); the session model when absent. */
 	model?: string;
 	classifierEnvironment: string[];
@@ -182,13 +189,15 @@ export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
 }
 
 /**
- * Classifier pin keys present in the raw project config ("model" and/or the
- * retired "classifier"). Both are ignored: the pin is user-config only.
- * Drives the once-per-session warning in index.ts.
+ * User-config-only keys present in the raw project config: the classifier pin
+ * ("model" and the retired "classifier") and the "gondolin" backend switch.
+ * All are ignored in project scope, so a checkout cannot pick the sandbox
+ * backend or the classifier model. Drives the once-per-session warning in
+ * index.ts.
  */
-export function leftoverProjectPinKeys(cwd: string): string[] {
+export function leftoverUserOnlyProjectKeys(cwd: string): string[] {
 	const raw = loadProjectConfigRaw(cwd) as Record<string, unknown>;
-	return ["model", "classifier"].filter((key) => Object.prototype.hasOwnProperty.call(raw, key));
+	return ["model", "classifier", "gondolin"].filter((key) => Object.prototype.hasOwnProperty.call(raw, key));
 }
 
 /** Load both scopes (raw, unmerged); warnings go to console.warn. */
@@ -237,6 +246,16 @@ function coerceDiscoveryPruneNames(value: unknown, warnings: string[], scope: st
 		out.push(item);
 	}
 	return out;
+}
+
+/** Coerce a boolean; any other type is warned about and ignored. */
+function coerceBoolean(value: unknown, warnings: string[], label: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") {
+		warnings.push(`guard config: ${label} must be a boolean; ignoring it`);
+		return undefined;
+	}
+	return value;
 }
 
 /** Coerce a bounded integer; any non-integer, non-number, or out-of-range value is warned about and ignored. */
@@ -356,10 +375,12 @@ export function mergeConfig(
 		coerceIntInRange(project.discoveryTimeoutMs, 1, DISCOVERY_TIMEOUT_MS_MAX, warnings, "discoveryTimeoutMs") ??
 		coerceIntInRange(user.discoveryTimeoutMs, 1, DISCOVERY_TIMEOUT_MS_MAX, warnings, "discoveryTimeoutMs") ??
 		SCAN_TIMEOUT_MS_DEFAULT;
-	// Classifier pin: user config only (a project pin is ignored and reported
-	// separately by index.ts via leftoverProjectPinKeys).
+	// Classifier pin and the Gondolin backend switch: user config only (project
+	// keys are ignored and reported separately by index.ts via
+	// leftoverUserOnlyProjectKeys).
 	const pin = coerceModelPin((user as Record<string, unknown>).model, "guard config");
 	if (pin.warning) warnings.push(pin.warning);
+	const gondolin = coerceBoolean(user.gondolin, warnings, "gondolin") ?? false;
 	if (Object.prototype.hasOwnProperty.call(user, "classifier")) {
 		warnings.push('guard config: the user "classifier" key is no longer read; use "model": "provider/modelId"');
 	}
@@ -379,6 +400,7 @@ export function mergeConfig(
 		},
 		readRoots: dedupe([...stringList(user.readRoots, warnings, "readRoots"), ...stringList(project.readRoots, warnings, "readRoots")]),
 		writeRoots: dedupe([...stringList(user.writeRoots, warnings, "writeRoots"), ...stringList(project.writeRoots, warnings, "writeRoots")]),
+		gondolin,
 		...(pin.ref ? { model: pin.ref } : {}),
 		classifierEnvironment: dedupe([...stringList(user.classifierEnvironment, warnings, "classifierEnvironment"), ...stringList(project.classifierEnvironment, warnings, "classifierEnvironment")]),
 		classifierAllow: dedupe([...stringList(user.classifierAllow, warnings, "classifierAllow"), ...stringList(project.classifierAllow, warnings, "classifierAllow")]),

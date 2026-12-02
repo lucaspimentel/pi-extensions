@@ -17,7 +17,7 @@ import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { detectSandboxMode } from "./sandbox/detect.ts";
 import { PROTECTED_TOP_LEVEL, SCAN_MATCH_CAP_DEFAULT, SCAN_TIMEOUT_MS_DEFAULT } from "./sandbox/spec.ts";
 import { effectivePruneNames } from "./sandbox/scan.ts";
-import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverProjectPinKeys, loadConfig, loadUserConfigRaw, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
 import { bashRunsOnHost, bashWorkspaceMode, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
@@ -409,7 +409,7 @@ export default function guard(pi: ExtensionAPI) {
 		const baseState = state;
 		let committedConfig = cfg;
 		const policy = toPolicyState(next, overlaySessionPolicy(cfg, ctx.cwd), ctx.cwd, ctx.hasUI);
-		await rt.transition(policy, next.sandbox ?? detectSandboxMode(), () => {
+		await rt.transition(policy, next.sandbox ?? detectSandboxMode({ gondolinEnabled: cfg.gondolin }), () => {
 			state = { ...next, workspaceLocked: rt.policy.workspaceLocked, workspaceLockReason: rt.policy.workspaceLocked ? state?.workspaceLockReason ?? next.workspaceLockReason : null };
 			config = committedConfig;
 			annotationSnapshot = null;
@@ -427,14 +427,14 @@ export default function guard(pi: ExtensionAPI) {
 		} } : commandGuard ? { expectedEpoch: commandGuard.epoch, beforeCommit: commandGuard.check } : undefined);
 	}
 
-	/** Once-per-session notices about the classifier pin: ignored project pin keys, and a user pin that cannot be used. Best effort. */
+	/** Once-per-session notices about the user-only keys: ignored project-scope keys, and a classifier pin that cannot be used. Best effort. */
 	function notifyPinIssues(ctx: ExtensionContext): void {
 		if (!projectPinKeysNotified) {
 			let keys: string[] = [];
-			try { keys = leftoverProjectPinKeys(ctx.cwd); } catch { /* unreadable project config: loadConfig already warned */ }
+			try { keys = leftoverUserOnlyProjectKeys(ctx.cwd); } catch { /* unreadable project config: loadConfig already warned */ }
 			if (keys.length) {
 				projectPinKeysNotified = true;
-				notify(ctx, `guard: ${keys.map((k) => `"${k}"`).join(" and ")} in ${join(ctx.cwd, PROJECT_CONFIG_REL)} ${keys.length > 1 ? "are" : "is"} ignored: project classifier pins are not read. Use /guard model to pin the classifier in the user config.`, "warning");
+				notify(ctx, `guard: ${keys.map((k) => `"${k}"`).join(" and ")} in ${join(ctx.cwd, PROJECT_CONFIG_REL)} ${keys.length > 1 ? "are" : "is"} ignored: classifier pins and the Gondolin backend switch are user-config only. Set them in the user guard config.`, "warning");
 			}
 		}
 		let resolved: ResolvedModel;
@@ -461,7 +461,7 @@ export default function guard(pi: ExtensionAPI) {
 			config = loadConfig(ctx.cwd);
 			sessionReadRoots = [];
 			sessionShellRules.reset();
-			state = createSessionState({ config, sandbox: detectSandboxMode(), cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
+			state = createSessionState({ config, sandbox: detectSandboxMode({ gondolinEnabled: config.gondolin }), cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
 		} else if (config.cwd !== ctx.cwd) {
 			config = loadConfig(ctx.cwd);
 		}
@@ -478,7 +478,7 @@ export default function guard(pi: ExtensionAPI) {
 		}
 		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		runtime = new GuardRuntime({
-			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI), detection: state.sandbox ?? detectSandboxMode(),
+			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI), detection: state.sandbox ?? detectSandboxMode({ gondolinEnabled: config.gondolin }),
 			// Audit locking advances the epoch without the central transition
 			// wrapper, so invalidation happens here, synchronously in the callback.
 			onLock: (reason) => { dialogs.invalidate("approval expired; the workspace locked"); if (state) { lockWorkspace(state, reason); updateFooter(ctx); } },
@@ -1525,7 +1525,10 @@ export default function guard(pi: ExtensionAPI) {
 	async function applyClassifierConfigChange(ctx: ExtensionContext): Promise<boolean> {
 		if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); the user config was written but not reloaded.", "warning"); return false; }
 		try {
-			await transition({ ...state, sandbox: detectSandboxMode() }, loadConfig(ctx.cwd), ctx);
+			// Load first: the switch is an input to detection, so a reload can change
+			// the active backend without restarting pi.
+			const nextConfig = loadConfig(ctx.cwd);
+			await transition({ ...state, sandbox: detectSandboxMode({ gondolinEnabled: nextConfig.gondolin }) }, nextConfig, ctx);
 		} catch (err) {
 			notify(ctx, `guard: classifier config reload failed: ${String(err)}`, "warning");
 			return false;
@@ -1756,7 +1759,8 @@ export default function guard(pi: ExtensionAPI) {
 			}
 			if (command === "reload") {
 				if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
-				await transition({ ...state, sandbox: detectSandboxMode() }, loadConfig(ctx.cwd), ctx);
+				const nextConfig = loadConfig(ctx.cwd);
+				await transition({ ...state, sandbox: detectSandboxMode({ gondolinEnabled: nextConfig.gondolin }) }, nextConfig, ctx);
 				refreshClassifierLabel(ctx);
 				notify(ctx, "guard: config reloaded."); return;
 			}

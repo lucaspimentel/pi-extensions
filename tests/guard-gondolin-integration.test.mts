@@ -1,5 +1,7 @@
 // Opt-in live macOS arm64 Gondolin integration smoke test.
-// Self-skips unless running on darwin/arm64 with PI_GUARD_GONDOLIN=1.
+// Self-skips unless running on darwin/arm64 with PI_GUARD_GONDOLIN=1 (an
+// interactive session can also enable the backend with "gondolin": true in the
+// user guard config; this suite keeps the env var as its own gate).
 //
 // Run: env -u PI_GUARD_INHERIT PI_GUARD_GONDOLIN=1 node --test tests/guard-gondolin-integration.test.mts
 import assert from "node:assert/strict";

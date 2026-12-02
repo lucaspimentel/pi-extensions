@@ -36,10 +36,12 @@ VM is the execution mechanism only; it is never the authorization layer.
 
 ### Contract
 
-- Opt-in, `darwin` + `arm64` + `PI_GUARD_GONDOLIN=1` only
-  (`extensions/guard/sandbox/gondolin-assets.ts:32`,
-  `extensions/guard/sandbox/detect.ts:237`). Unopted macOS stays `degraded`,
-  and `@earendil-works/gondolin` is never imported on Linux or unopted macOS.
+- Opt-in, `darwin` + `arm64` only: `"gondolin": true` in the user guard
+  config, or `PI_GUARD_GONDOLIN=1` as an override for one-off runs
+  (`extensions/guard/sandbox/detect.ts:244`,
+  `extensions/guard/sandbox/gondolin-assets.ts:32`). Unopted macOS stays
+  `degraded`, and `@earendil-works/gondolin` is never imported on Linux or
+  unopted macOS. `/guard reload` applies a switch change to a running session.
 - Reported as `mode: "reduced"` with `backend: "gondolin"`, not as a new mode
   (`detect.ts:38-44`). `bash` only; `python`/`node` are denied
   (`extensions/guard/policy/decision.ts:765`, `extensions/guard/runtime.ts:283`).
@@ -145,9 +147,9 @@ VM is the execution mechanism only; it is never the authorization layer.
   The provider-level containment probes need no VM and run wherever the
   optional dependency installs (plain `npm ci` on Linux included), but they have
   only been exercised on Darwin arm64 so far.
-- The `TODO.md` entry for this work is now split: a checked entry records
-  workstream 1, and an open entry ("Gondolin VM backend, remaining phase-2
-  scope") points here for the rest. The comparisons it originally asked for are
+- The `TODO.md` entry for this work is now split: checked entries record
+  workstream 1 and the config switch, and an open entry ("Gondolin VM backend,
+  remaining phase-2 scope") points here for the rest. The comparisons it originally asked for are
   spread across the phase-1 sections and the phase-2 workstreams; the credential
   and filesystem-exposure comparison stays its own `TODO.md` entry ("Review
   sandbox credential and filesystem exposure independently of a VM backend").
@@ -324,14 +326,22 @@ rather than a follow-up.
 
 ### 9. Enablement, packaging, and CI
 
-`PI_GUARD_GONDOLIN=1` is a user-visible env var, not a profile or config key,
-and the backend requires macOS Command Line Tools plus a pre-populated guest
-image. Options: keep the env var; move the switch into `guard.json`; enable by
-default once the asset probe is cheap and the prerequisites are detected
-rather than documented. Trade-off: an env var is easy to set and easy to
-forget, while a config key would pull a second backend into profile semantics.
-Separately, the integration suite needs a way to run somewhere other than a
-developer's arm64 Mac, or its skips will keep hiding regressions.
+**Switch implemented 2026-12-02**; what remains open is listed at the end of
+this section.
+
+The switch is the user-config boolean `"gondolin"`, user scope only so a
+checkout cannot pick the sandbox backend, with `PI_GUARD_GONDOLIN=1` kept as an
+override for one-off runs and CI. The resolved value is part of the detection
+cache key, and `/guard reload` re-reads the config before detecting, so a
+session changes backends without a restart. Deciding this also settled where the
+value belongs: a profile would have pulled a second backend into profile
+semantics, and a project key would have let a repository choose it.
+
+Still open here: enable by default once the asset probe is cheap and the
+prerequisites are detected rather than documented (the probe resolves a package
+and verifies image digests, and the guest image has to be cached), packaging,
+and a way for the integration suite to run somewhere other than a developer's
+arm64 Mac, or its skips will keep hiding regressions.
 
 ### 10. Guest image contents and toolchain provenance
 

@@ -63,6 +63,8 @@ export interface DetectOptions {
 	platform?: NodeJS.Platform;
 	/** Architecture override (tests). */
 	arch?: NodeJS.Architecture;
+	/** Configuration override (tests): the user guard config's backend switch. */
+	gondolinEnabled?: boolean;
 	/** Environment override (tests). */
 	env?: NodeJS.ProcessEnv;
 	/** Gondolin asset resolver override (tests). */
@@ -208,10 +210,15 @@ function runBwrapProbe(bwrapPath: string, extraArgs: string[]): string | null {
 }
 
 let cached: SandboxDetection | null = null;
+/** The resolved Gondolin opt-in the cached detection was computed under. */
+let cachedOptIn: boolean | null = null;
+/** The opt-in of the detection being computed; recorded by finish(). */
+let pendingOptIn: boolean | null = null;
 
 /** Forget the cached detection (tests). */
 export function resetSandboxDetection(): void {
 	cached = null;
+	cachedOptIn = null;
 }
 
 /**
@@ -227,14 +234,19 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 		options.arch !== undefined ||
 		options.env !== undefined ||
 		options.gondolinProbe !== undefined;
-	if (!uncached && cached !== null) return cached;
 	const diagnostics: string[] = [];
 	const platform = options.platform ?? process.platform;
 	const arch = options.arch ?? process.arch;
 	const env = options.env ?? process.env;
+	// The backend switch comes from the user guard config; the environment
+	// variable stays an override for one-off runs and CI. Both are inputs to the
+	// cache, so a config change followed by an explicit call is not served stale.
+	const gondolinEnabled = env[GONDOLIN_OPT_IN_ENV] === "1" || options.gondolinEnabled === true;
+	if (!uncached && cachedDetectionValid(cached, cachedOptIn, gondolinEnabled)) return cached as SandboxDetection;
+	pendingOptIn = gondolinEnabled;
 
 	if (platform !== "linux") {
-		if (platform === "darwin" && arch === "arm64" && env[GONDOLIN_OPT_IN_ENV] === "1") {
+		if (platform === "darwin" && arch === "arm64" && gondolinEnabled) {
 			const probed = options.gondolinProbe
 				? options.gondolinProbe()
 				: resolveAndVerifyGondolinAssets({ cacheRoot: options.cacheRoot, env, platform, arch });
@@ -265,7 +277,10 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 			mode: "degraded",
 			diagnostics: [
 				`The guard sandbox requires Linux; this platform is ${platform}. ` +
-					"Host execution applies (degraded mode).",
+					"Host execution applies (degraded mode)." +
+					(platform === "darwin" && arch === "arm64"
+						? ` An opt-in macOS VM backend is available: set "gondolin": true in the user guard config, or ${GONDOLIN_OPT_IN_ENV}=1, once its guest image is cached.`
+						: ""),
 			],
 			bwrapPath: null,
 			launcherPath: null,
@@ -348,8 +363,19 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 	}, !uncached);
 }
 
+/**
+ * Whether a cached detection still applies: it is only valid under the switch
+ * it was computed with, so a config change is never served a stale backend.
+ */
+export function cachedDetectionValid(cachedDetection: SandboxDetection | null, cachedSwitch: boolean | null, optIn: boolean): boolean {
+	return cachedDetection !== null && cachedSwitch === optIn;
+}
+
 function finish(result: SandboxDetection, cacheable: boolean): SandboxDetection {
-	if (cacheable) cached = result;
+	if (cacheable) {
+		cached = result;
+		cachedOptIn = pendingOptIn;
+	}
 	return result;
 }
 

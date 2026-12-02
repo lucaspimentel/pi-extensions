@@ -29,7 +29,7 @@ import { bashWorkspaceMode, decide, type PolicyState } from "../extensions/guard
 import { renderGuardStateSection, type GuardStateSectionInput } from "../extensions/guard/policy/mode-line.ts";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
 import { GuardRuntime } from "../extensions/guard/runtime.ts";
-import { detectSandboxMode, resetSandboxDetection, type SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
+import { cachedDetectionValid, detectSandboxMode, resetSandboxDetection, type SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
 import {
 	DEFAULT_PYTHON3_PATH,
 	probePython3,
@@ -135,6 +135,8 @@ test("default detectSandboxMode stays degraded on macOS and never imports @earen
 	const res = detectSandboxMode({ platform: "darwin", arch: "arm64", env: {} });
 	assert.equal(res.mode, "degraded");
 	assert.equal(res.backend, undefined);
+	// macOS arm64 has a backend available, so the diagnostic has to name the switch.
+	assert.match(res.diagnostics.join(" "), /"gondolin": true in the user guard config, or PI_GUARD_GONDOLIN=1/);
 
 	// Subprocess check with a module resolve hook that throws if gondolin is loaded.
 	const script = `
@@ -335,6 +337,29 @@ test("detectSandboxMode fails closed to degraded when opted-in Gondolin probe fa
 	assert.equal(res.mode, "degraded");
 	assert.equal(res.backend, undefined);
 	assert.match(res.diagnostics[0], /pinned asset missing/);
+});
+
+test("detectSandboxMode honours the config switch and still honours the env var", () => {
+	const assets: GondolinAssets = { runnerPath: "/fake/runner", imageDir: "/fake/image", buildId: "test", pythonPath: "/usr/bin/python3" };
+	const okProbe = () => ({ ok: true as const, assets });
+	resetSandboxDetection();
+	const viaConfig = detectSandboxMode({ platform: "darwin", arch: "arm64", env: {}, gondolinEnabled: true, gondolinProbe: okProbe });
+	assert.equal(viaConfig.mode, "reduced");
+	assert.equal(viaConfig.backend, "gondolin", "the user config switch enables the backend");
+	const viaEnv = detectSandboxMode({ platform: "darwin", arch: "arm64", env: { PI_GUARD_GONDOLIN: "1" }, gondolinProbe: okProbe });
+	assert.equal(viaEnv.backend, "gondolin", "the environment variable still enables it on its own");
+	const neither = detectSandboxMode({ platform: "darwin", arch: "arm64", env: {}, gondolinProbe: okProbe });
+	assert.equal(neither.mode, "degraded");
+	assert.equal(neither.backend, undefined, "neither switch means degraded");
+	resetSandboxDetection();
+});
+
+test("the detection cache is keyed on the Gondolin switch", () => {
+	const detection: SandboxDetection = { mode: "degraded", diagnostics: [], bwrapPath: null, launcherPath: null, prlimitPath: null, fdPath: null, scanner: null };
+	assert.equal(cachedDetectionValid(null, null, true), false, "nothing is cached yet");
+	assert.equal(cachedDetectionValid(detection, true, true), true, "the same switch reuses the cache");
+	assert.equal(cachedDetectionValid(detection, true, false), false, "a changed switch is not served the cached detection");
+	assert.equal(cachedDetectionValid(detection, false, false), true);
 });
 
 // ── Descriptor-relative snapshot staging ──────────────────────────────────────

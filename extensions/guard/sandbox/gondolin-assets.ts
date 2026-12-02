@@ -227,7 +227,7 @@ export function resolveAndVerifyGondolinAssets(options: GondolinProbeOptions = {
 	if (!existsSync(sourceDir)) {
 		return {
 			ok: false,
-			diagnostic: `Pinned Gondolin guest image ${buildId} was not found at ${sourceDir}. Populate the Gondolin image cache (for example via \`npx --yes @earendil-works/gondolin@0.14.0 exec -- echo ok\`) before enabling ${GONDOLIN_OPT_IN_ENV}=1.`,
+			diagnostic: `Pinned Gondolin guest image ${buildId} was not found at ${sourceDir}. Populate the Gondolin image cache (for example via \`npx --yes @earendil-works/gondolin@0.14.0 exec -- echo ok\`) before enabling the backend with "gondolin": true in the user guard config or ${GONDOLIN_OPT_IN_ENV}=1.`,
 		};
 	}
 	const sourceDiag = verifyCachePathPermissions(sourceDir, verifyOpts);

@@ -21,7 +21,7 @@ import {
 	setUserModelPin,
 	clearUserModelPin,
 	loadProjectConfigRaw,
-	leftoverProjectPinKeys,
+	leftoverUserOnlyProjectKeys,
 	saveProjectConfig,
 	projectConfigPath,
 	userConfigPath,
@@ -1084,6 +1084,7 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 		hostBash: { allow: ["HostBash(x *)"], deny: ["HostBash(danger)"], ask: [] },
 		writeRoots: ["/tmp"],
 		cycleShortcut: "ctrl+alt+g",
+		gondolin: true,
 		toolClasses: { "mcp__slack__*": "remote-read", read: "local-read" },
 	};
 	const project: GuardConfig = {
@@ -1093,6 +1094,7 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 		hostBash: { allow: ["HostBash(y *)"] },
 		writeRoots: ["/var/tmp"],
 		cycleShortcut: "ctrl+alt+z",
+		gondolin: false,
 		toolClasses: { read: "remote-read" },
 	};
 	const merged = mergeConfig(user, project, "/w");
@@ -1103,6 +1105,13 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 	assert.deepEqual(merged.hostBash.deny, ["HostBash(danger)"]);
 	assert.deepEqual(merged.writeRoots, ["/tmp", "/var/tmp"]);
 	assert.equal(merged.cycleShortcut, "ctrl+alt+z", "scalar keys are project-wins");
+	// The backend switch is user-config only, so a project value never overrides it.
+	assert.equal(merged.gondolin, true, "the backend switch comes from the user config");
+	assert.equal(mergeConfig({}, {}, "/w").gondolin, false, "the backend switch defaults to off");
+	assert.equal(mergeConfig({}, { gondolin: true }, "/w").gondolin, false, "a project switch is ignored");
+	const badSwitch = mergeConfig({ gondolin: "yes" as unknown as boolean }, {}, "/w");
+	assert.equal(badSwitch.gondolin, false, "an invalid switch reads as off");
+	assert.ok(badSwitch.warnings.some((w) => w.includes("gondolin must be a boolean")), "an invalid switch warns");
 	assert.equal(merged.toolClasses["mcp__slack__*"], "remote-read", "user entries survive");
 	assert.equal(merged.toolClasses.read, "remote-read", "project wins per key");
 	// Built-in validators are on by default and "none" disables.
@@ -1185,17 +1194,19 @@ test("mergeConfig: the model pin is read from the user config only; invalid and 
 	assert.equal("classifier" in (retired as unknown as Record<string, unknown>), false, "no classifier field in the resolved config");
 });
 
-test("leftoverProjectPinKeys: names the ignored project model/classifier keys", () => {
+test("leftoverUserOnlyProjectKeys: names the ignored project model/classifier/gondolin keys", () => {
 	const cwd = makeTempDir("guard-policy-proj-pin-");
-	assert.deepEqual(leftoverProjectPinKeys(cwd), [], "no project config means no leftover keys");
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), [], "no project config means no leftover keys");
 	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 	const projPath = path.join(cwd, ".pi", "guard.local.json");
 	fs.writeFileSync(projPath, JSON.stringify({ classifier: { provider: "prov-p", model: "pinned" } }), "utf8");
-	assert.deepEqual(leftoverProjectPinKeys(cwd), ["classifier"]);
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), ["classifier"]);
 	fs.writeFileSync(projPath, JSON.stringify({ model: "prov-p/pinned", classifier: "garbage", readRoots: [] }), "utf8");
-	assert.deepEqual(leftoverProjectPinKeys(cwd), ["model", "classifier"]);
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), ["model", "classifier"]);
+	fs.writeFileSync(projPath, JSON.stringify({ gondolin: true }), "utf8");
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), ["gondolin"], "the backend switch is user-config only too");
 	fs.writeFileSync(projPath, JSON.stringify({ readRoots: [] }), "utf8");
-	assert.deepEqual(leftoverProjectPinKeys(cwd), []);
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), []);
 });
 
 test("classifier pin helpers surface the parse warning before overwriting a corrupt user config", () => {

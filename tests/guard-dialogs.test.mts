@@ -1316,7 +1316,7 @@ function writeUserPin(ref: string): void {
 	fs.writeFileSync(userGuardJson(), JSON.stringify({ model: ref }, null, 2) + "\n", "utf8");
 }
 
-const LEFTOVER_KEYS = /project classifier pins are not read\. Use \/guard model/;
+const LEFTOVER_KEYS = /classifier pins and the Gondolin backend switch are user-config only/;
 
 test("project model/classifier keys are ignored with one warning per session", (t) => {
 	return withCleanTempHome(t, async () => {

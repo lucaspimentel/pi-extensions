@@ -602,7 +602,8 @@ User scope `~/.pi/agent/guard.json`, project scope `<cwd>/.pi/guard.local.json`
 `discoveryTimeoutMs`, `webFetchAllow` (URL globs or `/regex/`), `hostBash`
 (`allow`/`ask`/`deny` lists of `HostBash(...)` / `Pwsh(...)` rules),
 `readRoots`, `writeRoots`, `toolClasses` (name/glob -> class),
-`bashValidators`, the `model` classifier pin, and the `classifierEnvironment` /
+`bashValidators`, the `gondolin` backend switch, the `model` classifier pin, and
+the `classifierEnvironment` /
 `classifierAllow` / `classifierSoftDeny` / `classifierHardDeny` lists.
 
 The classifier pin is the top-level string `"model": "provider/modelId"`
@@ -612,10 +613,17 @@ and reads as unset.
 The auto profile classifies with the pinned model when it is found and has
 configured auth, otherwise with the session's active model (whatever its
 price); there is no ranking or auto-selection. A pin that cannot be used is
-reported once per session and the session model is used. A `model` or the
-retired `classifier` key in `.pi/guard.local.json` is ignored with a
+reported once per session and the session model is used. A `model`,
+`classifier`, or `gondolin` key in `.pi/guard.local.json` is ignored with a
 once-per-session warning, and a leftover `classifier` object in the user file
 is warned about on every load (it is no longer read).
+
+The backend switch is the top-level boolean `"gondolin": true`, also read from
+the **user file only**: it enables the opt-in Gondolin macOS VM backend for
+sandboxed `bash` (Darwin arm64, with the optional package installed and its
+guest image cached). `PI_GUARD_GONDOLIN=1` still enables it as well, for one-off
+runs and CI. Flipping the key and running `/guard reload` changes the backend
+in a running session, without a restart.
 
 Other scalars are project-wins with a fallback to the built-in default;
 `discoveryMatchCap` (integer 1..200000) and `discoveryTimeoutMs` ms (integer
@@ -632,7 +640,7 @@ corrupt file is ignored with a warning and never discards the other scope.
 | `/guard` | profile picker (all seven profiles) |
 | `/guard help` | usage |
 | `/guard list` | profile, sandbox mode and diagnostics, workspace lock, protected paths, mask exceptions, discovery scan settings (cap, timeout, pruned basenames, collisions), webFetchAllow count, persistent host-shell rule counts, session host-shell grants (workspace, active/dormant) and the session rules in force for the current workspace, read/write roots, toolClasses count, classifier (the user pin or "no pin (session model)", whether the pin is ignored and why, and the effective model), debug state |
-| `/guard reload` | reload guard.json, refresh sandbox detection, clear the annotation cache |
+| `/guard reload` | reload guard.json, refresh sandbox detection (so a `gondolin` switch change takes effect), clear the annotation cache |
 | `/guard profile [name]` | set a profile directly (`unrestricted` included) |
 | `/guard model` / `/guard model clear` | pin the auto-mode classifier model as `"model"` in `~/.pi/agent/guard.json` (picker over models with configured auth, the effective model pre-highlighted; headless prints the pin and, when it is ignored, the reason and the model used instead); `clear` removes the pin so the classifier uses the session model. There is no project-scope pin |
 | `/guard migrate [dry]` | convert pi-tool-permissions configs (below) |
@@ -738,7 +746,7 @@ process (reset with `resetSandboxDetection()` for tests).
 | Mode | When | Behavior |
 |---|---|---|
 | `full` | Linux, bwrap present, the compiled launcher works | Overlays, seccomp, rlimits through the launcher |
-| `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): `PI_GUARD_GONDOLIN=1` with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered per-call copy of the workspace at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch), mounted writable unless the session is locked or a write-denied child, in which case it is a read-only snapshot; `python`/`node` remain unavailable |
+| `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): user-config `"gondolin": true` or `PI_GUARD_GONDOLIN=1`, with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered per-call copy of the workspace at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch), mounted writable unless the session is locked or a write-denied child, in which case it is a read-only snapshot; `python`/`node` remain unavailable |
 | `degraded` | not Linux (without opt-in Gondolin or when Gondolin asset checks fail), no bwrap, or the bwrap namespace probe fails | `spawnSandboxed` refuses (throws). `bash` is denied by name (it is sandbox-only), python/node are unavailable, and `host_bash` is the host shell; in the research profile `host_bash` is limited to the read-only tier |
 
 The Gondolin Python probe and snapshot helper run in isolated mode (`-I`),
