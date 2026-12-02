@@ -26,7 +26,7 @@ import { test, type TestContext } from "node:test";
 
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
 import { bashWorkspaceMode, decide, type PolicyState } from "../extensions/guard/policy/decision.ts";
-import { renderGuardStateSection } from "../extensions/guard/policy/mode-line.ts";
+import { renderGuardStateSection, type GuardStateSectionInput } from "../extensions/guard/policy/mode-line.ts";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
 import { GuardRuntime } from "../extensions/guard/runtime.ts";
 import { detectSandboxMode, resetSandboxDetection, type SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
@@ -620,7 +620,7 @@ test("policy, mode-line, and descriptions follow the Gondolin per-call workspace
 		inherited: false,
 		...over,
 	});
-	const lineFor = (over: Record<string, unknown>): string => renderGuardStateSection({
+	const lineFor = (over: Partial<GuardStateSectionInput>): string => renderGuardStateSection({
 		initialized: true,
 		inheritanceError: null,
 		teardownFailure: null,
@@ -724,7 +724,7 @@ test("executeGondolinBash mounts the copy writable only when asked and read-only
 		onData: () => {},
 		ctx,
 		assets: det.gondolin!,
-		...(workspaceMode === undefined ? {} : { workspaceMode }),
+		workspaceMode,
 		deps: {
 			stage: async () => ({
 				stageRoot: stagedDir,

@@ -98,34 +98,35 @@ test("a writable RealFSProvider keeps every escape path inside its root", { skip
 
 	// Every traversal shape, refused with ENOENT (the SDK's deliberate choice:
 	// a path outside the root must not be distinguishable from an absent one).
+	const refused = (what: string, fn: () => unknown): void => assertRefused(what, fn, "ENOENT");
 	for (const target of ["/../pwn-1.txt", "../pwn-2.txt", "/../../pwn-3.txt", "/sub/../../pwn-4.txt", "/..//../pwn-5.txt", "/./../pwn-6.txt", "//..//pwn-7.txt"]) {
-		assertRefused(`writeFileSync(${target})`, () => provider.writeFileSync(target, "x\n"), "ENOENT");
+		refused(`writeFileSync(${target})`, () => provider.writeFileSync(target, "x\n"));
 	}
-	assertRefused("openSync('/../pwn-open.txt','w')", () => provider.openSync("/../pwn-open.txt", "w"), "ENOENT");
-	assertRefused("mkdirSync('/../pwn-dir')", () => provider.mkdirSync("/../pwn-dir"), "ENOENT");
-	assertRefused("renameSync('/out/renamed.txt','/../pwn-ren.txt')", () => provider.renameSync("/out/renamed.txt", "/../pwn-ren.txt"), "ENOENT");
-	assertRefused("unlinkSync('/../pwn-unlink.txt')", () => provider.unlinkSync("/../pwn-unlink.txt"), "ENOENT");
-	assertRefused("rmdirSync('/../pwn-dir')", () => provider.rmdirSync("/../pwn-dir"), "ENOENT");
-	assertRefused("chmodSync('/../pwn-chmod.txt')", () => provider.chmodSync("/../pwn-chmod.txt", 0o777), "ENOENT");
-	assertRefused("copyFileSync('/file.txt','/../pwn-copy.txt')", () => provider.copyFileSync("/file.txt", "/../pwn-copy.txt"), "ENOENT");
-	assertRefused("readFileSync('/../outside/secret.txt')", () => provider.readFileSync("/../outside/secret.txt", "utf8"), "ENOENT");
-	assertRefused("realpathSync('/../outside')", () => provider.realpathSync("/../outside"), "ENOENT");
-	assertRefused("linkSync('/../outside/secret.txt','/stolen.txt')", () => provider.linkSync("/../outside/secret.txt", "/stolen.txt"), "ENOENT");
+	refused("openSync('/../pwn-open.txt','w')", () => provider.openSync("/../pwn-open.txt", "w"));
+	refused("mkdirSync('/../pwn-dir')", () => provider.mkdirSync("/../pwn-dir"));
+	refused("renameSync('/out/renamed.txt','/../pwn-ren.txt')", () => provider.renameSync("/out/renamed.txt", "/../pwn-ren.txt"));
+	refused("unlinkSync('/../pwn-unlink.txt')", () => provider.unlinkSync("/../pwn-unlink.txt"));
+	refused("rmdirSync('/../pwn-dir')", () => provider.rmdirSync("/../pwn-dir"));
+	refused("chmodSync('/../pwn-chmod.txt')", () => provider.chmodSync("/../pwn-chmod.txt", 0o777));
+	refused("copyFileSync('/file.txt','/../pwn-copy.txt')", () => provider.copyFileSync("/file.txt", "/../pwn-copy.txt"));
+	refused("readFileSync('/../outside/secret.txt')", () => provider.readFileSync("/../outside/secret.txt", "utf8"));
+	refused("realpathSync('/../outside')", () => provider.realpathSync("/../outside"));
+	refused("linkSync('/../outside/secret.txt','/stolen.txt')", () => provider.linkSync("/../outside/secret.txt", "/stolen.txt"));
 
 	// An escaping symlink target can be created; every use of it must be refused
 	// by realpath containment, including the sites that resolve only the parent.
 	provider.symlinkSync(outside, "/abs-esc");
 	provider.symlinkSync("../outside", "/rel-esc");
 	provider.symlinkSync("..", "/uplink");
-	assertRefused("write through /abs-esc", () => provider.writeFileSync("/abs-esc/pwn-link.txt", "x\n"), "ENOENT");
-	assertRefused("read through /abs-esc", () => provider.readFileSync("/abs-esc/secret.txt", "utf8"), "ENOENT");
-	assertRefused("mkdir under /abs-esc", () => provider.mkdirSync("/abs-esc/newdir"), "ENOENT");
-	assertRefused("unlink under /abs-esc", () => provider.unlinkSync("/abs-esc/secret.txt"), "ENOENT");
-	assertRefused("rename into /abs-esc", () => provider.renameSync("/out/renamed.txt", "/abs-esc/pwn-ren.txt"), "ENOENT");
-	assertRefused("write through /rel-esc", () => provider.writeFileSync("/rel-esc/pwn-rel.txt", "x\n"), "ENOENT");
-	assertRefused("write through /uplink", () => provider.writeFileSync("/uplink/pwn-up.txt", "x\n"), "ENOENT");
-	assertRefused("mkdir under /uplink", () => provider.mkdirSync("/uplink/newdir"), "ENOENT");
-	assertRefused("an escaping link name", () => provider.symlinkSync("/etc", "/../esc2"), "ENOENT");
+	refused("write through /abs-esc", () => provider.writeFileSync("/abs-esc/pwn-link.txt", "x\n"));
+	refused("read through /abs-esc", () => provider.readFileSync("/abs-esc/secret.txt", "utf8"));
+	refused("mkdir under /abs-esc", () => provider.mkdirSync("/abs-esc/newdir"));
+	refused("unlink under /abs-esc", () => provider.unlinkSync("/abs-esc/secret.txt"));
+	refused("rename into /abs-esc", () => provider.renameSync("/out/renamed.txt", "/abs-esc/pwn-ren.txt"));
+	refused("write through /rel-esc", () => provider.writeFileSync("/rel-esc/pwn-rel.txt", "x\n"));
+	refused("write through /uplink", () => provider.writeFileSync("/uplink/pwn-up.txt", "x\n"));
+	refused("mkdir under /uplink", () => provider.mkdirSync("/uplink/newdir"));
+	refused("an escaping link name", () => provider.symlinkSync("/etc", "/../esc2"));
 
 	// The containment is not a blanket refusal: an in-root symlink still works.
 	provider.symlinkSync("sub", "/in-esc");

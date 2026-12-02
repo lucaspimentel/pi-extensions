@@ -43,20 +43,16 @@ export function createGuardShellOperations(
 				child.once("error", reject);
 				child.once("close", (code, signal) => resolve({ code, signal }));
 			});
-		} else if (ctx.detection.backend === "gondolin") {
-			if (!ctx.detection.gondolin) throw new Error("guard: Gondolin assets are not verified; sandboxed bash cannot run");
-			const gondolinMode = bashWorkspaceMode(ctx.policy);
-			if (gondolinMode === "none") throw new Error("guard: raw shell must use HostBash authorization");
-			onLaunch?.([{ dest: "/tmp", kind: "special" }, { dest: GUEST_WORKSPACE_MOUNT, kind: "bind" }]);
-			return await executeGondolinBash({
-				command, cwd, timeout, onData, ctx, assets: ctx.detection.gondolin,
-				// bashWorkspaceMode resolves to overlay or ro for this backend; anything
-				// else mounts read-only rather than guessing writable.
-				workspaceMode: gondolinMode === "overlay" ? "overlay" : "ro",
-			});
 		} else {
 			const mode = bashWorkspaceMode(ctx.policy);
 			if (mode === "none") throw new Error("guard: raw shell must use HostBash authorization");
+			if (ctx.detection.backend === "gondolin") {
+				if (!ctx.detection.gondolin) throw new Error("guard: Gondolin assets are not verified; sandboxed bash cannot run");
+				onLaunch?.([{ dest: "/tmp", kind: "special" }, { dest: GUEST_WORKSPACE_MOUNT, kind: "bind" }]);
+				// bashWorkspaceMode resolves to overlay or ro for this backend; anything
+				// else mounts read-only rather than guessing writable.
+				return await executeGondolinBash({ command, cwd, timeout, onData, ctx, assets: ctx.detection.gondolin, workspaceMode: mode === "overlay" ? "overlay" : "ro" });
+			}
 			const spec: LaunchSpec = {
 				workspace: ctx.policy.cwd, cwd: realpathSync(cwd), workspaceMode: mode,
 				target: ["/bin/bash", "-c", command], runtimeDir: ctx.runtimeDir,

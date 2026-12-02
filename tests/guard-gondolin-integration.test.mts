@@ -204,9 +204,10 @@ test("Gondolin live macOS VM mounts a writable per-call copy, omits secrets, has
 		const ops = createGuardShellOperations(ctx, false);
 		return await ops.exec("cat hello.txt; touch locked.txt 2>/dev/null && echo WROTE || echo RO_MOUNT", ws, { onData: (d) => lockedChunks.push(d), timeout: 30 });
 	}, ctx.warnings));
-	assert.equal(locked.result.exitCode, 0, lockedChunks.length ? Buffer.concat(lockedChunks).toString("utf8") : "no output");
-	assert.match(Buffer.concat(lockedChunks).toString("utf8"), /hello-from-ws/);
-	assert.match(Buffer.concat(lockedChunks).toString("utf8"), /RO_MOUNT/);
+	const lockedOutput = Buffer.concat(lockedChunks).toString("utf8");
+	assert.equal(locked.result.exitCode, 0, lockedOutput || "no output");
+	assert.match(lockedOutput, /hello-from-ws/);
+	assert.match(lockedOutput, /RO_MOUNT/);
 
 	const nz = await runCmd("echo err-line >&2; exit 7");
 	assert.equal(nz.exitCode, 7);
