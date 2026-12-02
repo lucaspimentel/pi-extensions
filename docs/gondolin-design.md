@@ -233,7 +233,7 @@ Read roots are filtered and ro-bound 1:1 under bwrap
 `extensions/guard/sandbox/bwrap.ts:345`) and are named in `request_read_access`
 grants.
 Gondolin v1 mounts the workspace snapshot only, and the tool descriptions and
-failure hints say so (`extensions/guard/tools/shell.ts:216,250,353`). Options:
+failure hints say so (`extensions/guard/tools/shell.ts:216,250,358`). Options:
 extend the snapshot to cover granted roots (bounded and filtered the same way),
 mount them as a second read-only provider, or keep them host-only. Trade-off:
 root coverage is what makes `request_read_access` meaningful inside the
