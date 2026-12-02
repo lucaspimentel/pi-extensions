@@ -189,15 +189,21 @@ export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
 }
 
 /**
- * User-config-only keys present in the raw project config: the classifier pin
- * ("model" and the retired "classifier") and the "gondolin" backend switch.
- * All are ignored in project scope, so a checkout cannot pick the sandbox
- * backend or the classifier model. Drives the once-per-session warning in
- * index.ts.
+ * Keys read from the user config only: the classifier pin ("model" and the
+ * retired "classifier") and the "gondolin" backend switch. A project file must
+ * not pick the sandbox backend or the classifier model, so these are ignored in
+ * project scope; `leftoverUserOnlyProjectKeys` reports them once per session.
+ */
+export const USER_ONLY_CONFIG_KEYS: readonly string[] = ["model", "classifier", "gondolin"];
+
+/**
+ * User-only keys present in the raw project config, for the once-per-session
+ * warning in index.ts. Derived from `USER_ONLY_CONFIG_KEYS` so the list and the
+ * warning cannot disagree.
  */
 export function leftoverUserOnlyProjectKeys(cwd: string): string[] {
 	const raw = loadProjectConfigRaw(cwd) as Record<string, unknown>;
-	return ["model", "classifier", "gondolin"].filter((key) => Object.prototype.hasOwnProperty.call(raw, key));
+	return USER_ONLY_CONFIG_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(raw, key));
 }
 
 /** Load both scopes (raw, unmerged); warnings go to console.warn. */

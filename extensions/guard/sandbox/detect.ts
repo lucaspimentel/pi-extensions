@@ -21,7 +21,7 @@ import * as path from "node:path";
 import { realpathSync } from "node:fs";
 import { GUARD_LAUNCH_MOUNT } from "./spec.ts";
 import { compileLauncher } from "./launcher.ts";
-import { GONDOLIN_OPT_IN_ENV, resolveAndVerifyGondolinAssets, type GondolinAssets } from "./gondolin-assets.ts";
+import { GONDOLIN_ENABLE_SWITCHES, GONDOLIN_OPT_IN_ENV, resolveAndVerifyGondolinAssets, type GondolinAssets } from "./gondolin-assets.ts";
 
 const BWRAP_CANDIDATES = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap", "/snap/bin/bwrap"];
 const PRLIMIT_CANDIDATES = ["/usr/bin/prlimit", "/usr/local/bin/prlimit", "/bin/prlimit"];
@@ -209,16 +209,11 @@ function runBwrapProbe(bwrapPath: string, extraArgs: string[]): string | null {
 	return null;
 }
 
-let cached: SandboxDetection | null = null;
-/** The resolved Gondolin opt-in the cached detection was computed under. */
-let cachedOptIn: boolean | null = null;
-/** The opt-in of the detection being computed; recorded by finish(). */
-let pendingOptIn: boolean | null = null;
+let cached: { detection: SandboxDetection; switchKey: boolean } | null = null;
 
 /** Forget the cached detection (tests). */
 export function resetSandboxDetection(): void {
 	cached = null;
-	cachedOptIn = null;
 }
 
 /**
@@ -239,11 +234,20 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 	const arch = options.arch ?? process.arch;
 	const env = options.env ?? process.env;
 	// The backend switch comes from the user guard config; the environment
-	// variable stays an override for one-off runs and CI. Both are inputs to the
-	// cache, so a config change followed by an explicit call is not served stale.
+	// variable stays an override for one-off runs and CI.
 	const gondolinEnabled = env[GONDOLIN_OPT_IN_ENV] === "1" || options.gondolinEnabled === true;
-	if (!uncached && cachedDetectionValid(cached, cachedOptIn, gondolinEnabled)) return cached as SandboxDetection;
-	pendingOptIn = gondolinEnabled;
+	// It only changes the outcome on Darwin arm64, so it keys the cache only
+	// there: elsewhere a config change must not repeat the full probe.
+	const switchKey = platform === "darwin" && arch === "arm64" && gondolinEnabled;
+	// A caller that supplies no switch of its own (the dormant fallbacks in
+	// sandbox/run.ts and tools/worker-launch.ts) reuses the session's detection
+	// instead of recomputing the probe under a different key.
+	const switchSupplied = options.gondolinEnabled !== undefined;
+	if (!uncached && cached !== null && (!switchSupplied || cached.switchKey === switchKey)) return cached.detection;
+	const finish = (result: SandboxDetection, cacheable: boolean): SandboxDetection => {
+		if (cacheable) cached = { detection: result, switchKey };
+		return result;
+	};
 
 	if (platform !== "linux") {
 		if (platform === "darwin" && arch === "arm64" && gondolinEnabled) {
@@ -279,7 +283,7 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 				`The guard sandbox requires Linux; this platform is ${platform}. ` +
 					"Host execution applies (degraded mode)." +
 					(platform === "darwin" && arch === "arm64"
-						? ` An opt-in macOS VM backend is available: set "gondolin": true in the user guard config, or ${GONDOLIN_OPT_IN_ENV}=1, once its guest image is cached.`
+						? ` An opt-in macOS VM backend is available: enable it with ${GONDOLIN_ENABLE_SWITCHES}, once its guest image is cached.`
 						: ""),
 			],
 			bwrapPath: null,
@@ -363,21 +367,6 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 	}, !uncached);
 }
 
-/**
- * Whether a cached detection still applies: it is only valid under the switch
- * it was computed with, so a config change is never served a stale backend.
- */
-export function cachedDetectionValid(cachedDetection: SandboxDetection | null, cachedSwitch: boolean | null, optIn: boolean): boolean {
-	return cachedDetection !== null && cachedSwitch === optIn;
-}
-
-function finish(result: SandboxDetection, cacheable: boolean): SandboxDetection {
-	if (cacheable) {
-		cached = result;
-		cachedOptIn = pendingOptIn;
-	}
-	return result;
-}
 
 /**
  * Full probe: outer launcher mounts a tiny overlay, bwrap binds it 1:1, the

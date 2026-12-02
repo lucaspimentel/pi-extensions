@@ -10,9 +10,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PYTHON3_PATH } from "./gondolin-assets.ts";
-import type { GondolinWorkspaceMode } from "./gondolin-run.ts";
 import { effectivePruneNames } from "./scan.ts";
-import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, patternToRegexSource } from "./spec.ts";
+import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, patternToRegexSource, type GondolinWorkspaceMode } from "./spec.ts";
 import { isWithin, sensitiveHostPaths } from "./host-paths.ts";
 
 export const DEFAULT_STAGE_MAX_BYTES = 256 * 1024 * 1024;

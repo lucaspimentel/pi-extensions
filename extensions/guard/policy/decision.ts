@@ -893,6 +893,18 @@ export function bashWorkspaceMode(policy: PolicyState): WorkspaceMode | "none" {
 }
 
 /**
+ * Why the sandboxed bash workspace is read-only, when it is: a locked workspace
+ * (the lock outranks everything), a child whose write/edit gate denies without a
+ * UI, or nothing. Derived here so the hints, the workspace-boundary prose, and
+ * the tool description cannot disagree about the mount. A reduced bwrap overlay
+ * is also read-only but is neither of these, and renders its own clause.
+ */
+export function bashWorkspaceReadOnlyReason(policy: PolicyState): "locked" | "child-write-denied" | null {
+	if (policy.workspaceLocked) return "locked";
+	return childWriteDeniesWorkspace(policy) ? "child-write-denied" : null;
+}
+
+/**
  * Resolve a possibly-relative call path against the policy cwd (absolute
  * paths pass through). Used by suggestRule and readGrantSuggestion.
  */

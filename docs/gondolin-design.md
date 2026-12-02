@@ -38,7 +38,7 @@ VM is the execution mechanism only; it is never the authorization layer.
 
 - Opt-in, `darwin` + `arm64` only: `"gondolin": true` in the user guard
   config, or `PI_GUARD_GONDOLIN=1` as an override for one-off runs
-  (`extensions/guard/sandbox/detect.ts:244`,
+  (`extensions/guard/sandbox/detect.ts:238`,
   `extensions/guard/sandbox/gondolin-assets.ts:32`). Unopted macOS stays
   `degraded`, and `@earendil-works/gondolin` is never imported on Linux or
   unopted macOS. `/guard reload` applies a switch change to a running session.
@@ -46,16 +46,16 @@ VM is the execution mechanism only; it is never the authorization layer.
   (`detect.ts:38-44`). `bash` only; `python`/`node` are denied
   (`extensions/guard/policy/decision.ts:765`, `extensions/guard/runtime.ts:283`).
 - One fresh VM per `bash` call. The workspace is a bounded, filtered *copy*
-  mounted at `/tmp/workspace` (`extensions/guard/sandbox/gondolin-run.ts:25`),
+  mounted at `/tmp/workspace` (`extensions/guard/sandbox/gondolin-run.ts:26`),
   never the live checkout. It is mounted writable and discarded when the call
   ends, except for a locked session or a write-denied child, which get a
-  read-only snapshot (`gondolin-run.ts:160`,
+  read-only snapshot (`gondolin-run.ts:151`,
   `extensions/guard/policy/decision.ts:885`; workstream 1).
 - Guest scratch is native guest tmpfs; host environment is not forwarded
-  (`gondolin-run.ts:175`).
+  (`gondolin-run.ts:166`).
 - Zero egress: `netEnabled: true` plus deny-all `httpHooks`,
   `allowWebSockets: false`, `dns: { mode: "synthetic" }`
-  (`gondolin-run.ts:123`).
+  (`gondolin-run.ts:114`).
 - Fail closed: any probe, staging, launch, or teardown failure reports the
   lower mode or throws; there is no host fallback.
 
@@ -74,20 +74,20 @@ VM is the execution mechanism only; it is never the authorization layer.
 ### Mechanically enforced properties
 
 - Staging caps: 256 MiB, 20,000 files, depth 64, 10 s
-  (`extensions/guard/sandbox/gondolin-stage.ts:18-21`); parent, root, and
+  (`extensions/guard/sandbox/gondolin-stage.ts:17-20`); parent, root, and
   file-to-FIFO swaps and inode/`st_dev` divergence abort before publication.
 - Mask matching is compiled from the same `spec.ts` patterns into anchored
   Python regexes with NFC normalization and case folding on Darwin, so guest
-  and host agree (`extensions/guard/sandbox/gondolin-stage.ts:72`,
-  `extensions/guard/sandbox/spec.ts:265`).
+  and host agree (`extensions/guard/sandbox/gondolin-stage.ts:71`,
+  `extensions/guard/sandbox/spec.ts:273`).
 - Sensitive host paths inside the workspace are omitted, and a workspace that
   resolves *into* a sensitive path is rejected
-  (`extensions/guard/sandbox/gondolin-stage.ts:100`,
+  (`extensions/guard/sandbox/gondolin-stage.ts:99`,
   `extensions/guard/sandbox/host-paths.ts`).
 - Teardown is registered before staging starts, policy is revalidated after
   every async gap, and `vm.close()` plus a verified runner exit is awaited on
   success, failure, cancellation, timeout, and preemption
-  (`extensions/guard/sandbox/gondolin-run.ts:198` and on). A teardown failure is
+  (`extensions/guard/sandbox/gondolin-run.ts:189` and on). A teardown failure is
   latched and every later call rejects with it
   (`extensions/guard/runtime.ts:102`, `extensions/guard/runtime.ts:365`).
 - A writable mount cannot reach the checkout: `bashWorkspaceMode` returns
@@ -95,7 +95,7 @@ VM is the execution mechanism only; it is never the authorization layer.
   locked session or a write-denied child
   (`extensions/guard/policy/decision.ts:885`),
   `createGondolinWorkspaceProvider` skips the read-only wrapper only for an
-  explicit `overlay` (`gondolin-run.ts:160`), and host-side boundary auditing
+  explicit `overlay` (`gondolin-run.ts:151`), and host-side boundary auditing
   stays skipped because the guest can only ever write the per-call copy
   (`extensions/guard/runtime.ts:257`). Provider containment against escaping
   paths is asserted by `tests/guard-gondolin-provider.test.mts`.
@@ -125,7 +125,7 @@ VM is the execution mechanism only; it is never the authorization layer.
 ### Known limits and residual risks
 
 - Runner teardown depends on a private child handle inside Gondolin 0.14.0
-  (`extensions/guard/sandbox/gondolin-run.ts:89`); a version bump is a review
+  (`extensions/guard/sandbox/gondolin-run.ts:80`); a version bump is a review
   event, and the fallback is fail-closed rather than best-effort. See
   workstream 12.
 - Failed image staging cleanup is best-effort if the filesystem refuses removal.
@@ -175,7 +175,7 @@ Spiked 2026-12-02 on the reference host (Gondolin 0.14.0, darwin arm64, using
 guard's real staging path and VM options): the mount is writable by dropping the
 `ReadonlyProvider` wrapper, `new RealFSProvider(stagedDir)` in place of
 `new ReadonlyProvider(new RealFSProvider(stagedDir))`
-(`extensions/guard/sandbox/gondolin-run.ts:160`). `rootfs: { mode: "readonly" }`
+(`extensions/guard/sandbox/gondolin-run.ts:151`). `rootfs: { mode: "readonly" }`
 does not constrain a VFS mount, and there is no server-side read-only gate. In
 one guest call, directories were created, files written, appended and renamed
 into a subdirectory, and a staged file deleted; every write was visible in the
@@ -233,7 +233,7 @@ Read roots are filtered and ro-bound 1:1 under bwrap
 `extensions/guard/sandbox/bwrap.ts:345`) and are named in `request_read_access`
 grants.
 Gondolin v1 mounts the workspace snapshot only, and the tool descriptions and
-failure hints say so (`extensions/guard/tools/shell.ts:213,247,351`). Options:
+failure hints say so (`extensions/guard/tools/shell.ts:216,250,353`). Options:
 extend the snapshot to cover granted roots (bounded and filtered the same way),
 mount them as a second read-only provider, or keep them host-only. Trade-off:
 root coverage is what makes `request_read_access` meaningful inside the
@@ -247,7 +247,7 @@ This is the only route back to `python`/`node` on macOS; until it lands, `bash`
 is the whole of the sandbox there. The workers need an extra pipe FD (fd 3 for
 the protocol) and workspace overlays
 (`extensions/guard/tools/worker-launch.ts:58`,
-`extensions/guard/sandbox/spec.ts:208-232`,
+`extensions/guard/sandbox/spec.ts:216-240`,
 `extensions/guard/policy/decision.ts:765`). A VM can carry the FD, but the
 workspace is a per-call copy (workstream 1) with no persistent process across
 calls, and each `bash` call gets a fresh VM. Options:
@@ -259,7 +259,7 @@ fresh, so it needs its own containment argument, not just a latency one.
 ### 4. `.git` and VCS state
 
 `.git` is force-pruned from every snapshot
-(`extensions/guard/sandbox/gondolin-stage.ts:129`, `prune_names` plus `.git`),
+(`extensions/guard/sandbox/gondolin-stage.ts:128`, `prune_names` plus `.git`),
 and the
 always-appended notice points the model at `git_read`. Options: keep pruning;
 stage a filtered `.git` subset (refs, index, HEAD, packed objects) with its own
@@ -312,12 +312,13 @@ implementation); this section records the options and the measurement caveat.
 
 ### 8. Protected-path audit and quarantine
 
-Host-side boundary auditing is skipped under Gondolin because the mount is
-read-only (`extensions/guard/runtime.ts:260`). That stays correct for a
-guard-owned disposable copy (workstream 1), whose writes never reach the
-checkout, which is the same argument the bwrap overlay case makes at
-`runtime.ts:257`: the audit is host-view only. It becomes false the moment a
-design writes the live workspace or promotes a writable layer back into it.
+Host-side boundary auditing is skipped under Gondolin because the guest can only
+ever write the per-call copy, never the checkout
+(`extensions/guard/runtime.ts:260`). That argument does not rest on the mount
+being read-only: it holds for the writable copy too (workstream 1), whose writes
+are discarded with it, and it is the one the bwrap overlay case makes at
+`runtime.ts:257`, since the audit is host-view only. It becomes false the moment
+a design writes the live workspace or promotes a writable layer back into it.
 Options for that variant: reuse `snapshotProtected` plus the quarantine
 directory over the promoted set; a VM-internal equivalent; or make promotion
 conditional on the audit being available. Decision needed: whether any writable
@@ -351,12 +352,12 @@ write-through on its own does not make an in-sandbox `dotnet build` possible.
 Options: accept upstream contents and require any toolchain to arrive through
 the snapshot; build a guard-owned image with its own digests and provenance; or
 mount host toolchain directories read-only, the way bwrap does with
-`TOOLCHAIN_PATH_DIRS` (`extensions/guard/sandbox/spec.ts:172`). Trade-off:
+`TOOLCHAIN_PATH_DIRS` (`extensions/guard/sandbox/spec.ts:180`). Trade-off:
 mounting host toolchains is the cheapest route to usable builds and the largest
 widening of what the guest can read; a guard-owned image moves supply-chain
 trust onto this repository. Decision needed: who owns image contents, and how a
 rebuilt image updates the pinned digests in
-`extensions/guard/sandbox/gondolin-assets.ts:33-45`.
+`extensions/guard/sandbox/gondolin-assets.ts:40-52`.
 
 ### 11. Subagent inheritance and profile propagation
 
@@ -372,7 +373,7 @@ inheritance tests plus a live child-dispatch run under the backend.
 ### 12. The private child-handle dependency
 
 Teardown reaches `vm.server.controller.child` through a structural cast
-(`extensions/guard/sandbox/gondolin-run.ts:89`), which is what makes verified
+(`extensions/guard/sandbox/gondolin-run.ts:80`), which is what makes verified
 runner exit possible and what makes a Gondolin upgrade a review event. Options:
 upstream a public accessor and pin to the version that has it; keep the cast and
 add a version-bump checklist plus a test that fails loudly when the shape

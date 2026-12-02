@@ -18,6 +18,14 @@ import * as path from "node:path";
 /** How the workspace is presented to the sandboxed process. */
 export type WorkspaceMode = "rw" | "ro" | "overlay";
 
+/**
+ * How the Gondolin backend mounts its per-call workspace copy: `overlay` is a
+ * writable copy whose writes are discarded with it (the bwrap overlay
+ * semantics), `ro` is the read-only snapshot. It lives here rather than beside
+ * the runner so the staging helper needs no import from the runner.
+ */
+export type GondolinWorkspaceMode = Extract<WorkspaceMode, "overlay" | "ro">;
+
 /** Resource limits, applied by the launcher (soft = hard). */
 export interface RlimitSet {
 	as?: number;

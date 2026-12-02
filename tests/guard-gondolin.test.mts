@@ -25,11 +25,11 @@ import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
-import { bashWorkspaceMode, decide, type PolicyState } from "../extensions/guard/policy/decision.ts";
+import { bashWorkspaceMode, bashWorkspaceReadOnlyReason, decide, type PolicyState } from "../extensions/guard/policy/decision.ts";
 import { renderGuardStateSection, type GuardStateSectionInput } from "../extensions/guard/policy/mode-line.ts";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
 import { GuardRuntime } from "../extensions/guard/runtime.ts";
-import { cachedDetectionValid, detectSandboxMode, resetSandboxDetection, type SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
+import { detectSandboxMode, resetSandboxDetection, type SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
 import {
 	DEFAULT_PYTHON3_PATH,
 	probePython3,
@@ -37,9 +37,9 @@ import {
 	sha256File,
 	type GondolinAssets,
 } from "../extensions/guard/sandbox/gondolin-assets.ts";
-import { buildGondolinVmOptions, createGondolinWorkspaceProvider, executeGondolinBash, type GondolinProviderModule, type GondolinVmLike, type GondolinWorkspaceMode } from "../extensions/guard/sandbox/gondolin-run.ts";
+import { buildGondolinVmOptions, createGondolinWorkspaceProvider, executeGondolinBash, type GondolinExecDeps, type GondolinProviderModule, type GondolinVmLike } from "../extensions/guard/sandbox/gondolin-run.ts";
 import { compileExceptionRegexes, formatStagingNotice, stageWorkspaceSnapshot, type StageStats } from "../extensions/guard/sandbox/gondolin-stage.ts";
-import { isMaskedName } from "../extensions/guard/sandbox/spec.ts";
+import { isMaskedName, type GondolinWorkspaceMode } from "../extensions/guard/sandbox/spec.ts";
 import {
 	SHELL_GONDOLIN_FAILURE_HINT,
 	SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT,
@@ -136,7 +136,7 @@ test("default detectSandboxMode stays degraded on macOS and never imports @earen
 	assert.equal(res.mode, "degraded");
 	assert.equal(res.backend, undefined);
 	// macOS arm64 has a backend available, so the diagnostic has to name the switch.
-	assert.match(res.diagnostics.join(" "), /"gondolin": true in the user guard config, or PI_GUARD_GONDOLIN=1/);
+	assert.match(res.diagnostics.join(" "), /enable it with the user guard config \("gondolin": true\) or PI_GUARD_GONDOLIN=1/);
 
 	// Subprocess check with a module resolve hook that throws if gondolin is loaded.
 	const script = `
@@ -352,14 +352,6 @@ test("detectSandboxMode honours the config switch and still honours the env var"
 	assert.equal(neither.mode, "degraded");
 	assert.equal(neither.backend, undefined, "neither switch means degraded");
 	resetSandboxDetection();
-});
-
-test("the detection cache is keyed on the Gondolin switch", () => {
-	const detection: SandboxDetection = { mode: "degraded", diagnostics: [], bwrapPath: null, launcherPath: null, prlimitPath: null, fdPath: null, scanner: null };
-	assert.equal(cachedDetectionValid(null, null, true), false, "nothing is cached yet");
-	assert.equal(cachedDetectionValid(detection, true, true), true, "the same switch reuses the cache");
-	assert.equal(cachedDetectionValid(detection, true, false), false, "a changed switch is not served the cached detection");
-	assert.equal(cachedDetectionValid(detection, false, false), true);
 });
 
 // ── Descriptor-relative snapshot staging ──────────────────────────────────────
@@ -677,6 +669,11 @@ test("policy, mode-line, and descriptions follow the Gondolin per-call workspace
 	// A lock and a write-denied child stay on the read-only snapshot, and the prose
 	// follows the mount rather than the backend.
 	assert.equal(bashWorkspaceMode(policyFor("default", { workspaceLocked: true })), "ro");
+	// The prose layers get the same answer through one predicate.
+	assert.equal(bashWorkspaceReadOnlyReason(policyFor("default", { workspaceLocked: true })), "locked");
+	assert.equal(bashWorkspaceReadOnlyReason(policyFor("default", { inherited: true, interactive: false })), "child-write-denied");
+	assert.equal(bashWorkspaceReadOnlyReason(policyFor("default")), null);
+	assert.equal(bashWorkspaceReadOnlyReason(policyFor("default", { workspaceLocked: true, inherited: true, interactive: false })), "locked", "the lock outranks the child rule");
 	assert.match(lineFor({ workspaceLocked: true }), /workspace locked: gondolin read-only snapshot/);
 	assert.equal(bashWorkspaceMode(policyFor("default", { inherited: true, interactive: false })), "ro");
 	assert.match(lineFor({ bashWorkspaceReadOnly: true }), /gondolin read-only snapshot: writes denied without a UI/);
@@ -689,9 +686,15 @@ test("policy, mode-line, and descriptions follow the Gondolin per-call workspace
 	assert.match(writableDesc, /never reach the checkout/);
 	assert.match(writableDesc, /git_read/);
 
-	const readOnlyDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin", bashWorkspaceReadOnly: true });
+	const readOnlyDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin", bashReadOnlyReason: "child-write-denied" });
 	assert.match(readOnlyDesc, /read-only snapshot/);
 	assert.match(readOnlyDesc, /ask the parent session to switch to allow-edits or auto/);
+
+	// A lock is read-only too, and its text must not claim the child rule.
+	const lockedDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin", bashReadOnlyReason: "locked" });
+	assert.match(lockedDesc, /read-only snapshot/);
+	assert.match(lockedDesc, /run \/guard ack to unlock it/);
+	assert.doesNotMatch(lockedDesc, /ask the parent session to switch/);
 
 	const pyDesc = workerToolDescription("python", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin" });
 	assert.match(pyDesc, /unavailable with the opt-in Gondolin macOS backend/);
@@ -751,13 +754,7 @@ test("executeGondolinBash mounts the copy writable only when asked and read-only
 		assets: det.gondolin!,
 		workspaceMode,
 		deps: {
-			stage: async () => ({
-				stageRoot: stagedDir,
-				stagedDir,
-				workspaceReal: cwd,
-				stats: { files_copied: 1, bytes_copied: 5, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 1 },
-				cleanup: () => {},
-			}),
+			stage: fakeStage(stagedDir, { files_copied: 1, bytes_copied: 5 }),
 			createVm: async (options) => { seen.push(options.workspaceMode); pidAlive = true; return vm; },
 			isPidAlive: () => pidAlive,
 			killPid: () => { throw new Error("unexpected kill"); },
@@ -803,6 +800,13 @@ function gondolinDetection(pythonPath: string): SandboxDetection {
 		fdPath: null,
 		scanner: null,
 	};
+}
+
+const ZERO_STATS: StageStats = { files_copied: 0, bytes_copied: 0, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 1 };
+
+/** A staged-snapshot stub with the stager's shape, but no Python and no copy. */
+function fakeStage(stagedDir: string, over: Partial<StageStats> = {}): GondolinExecDeps["stage"] {
+	return async () => ({ stageRoot: stagedDir, stagedDir, workspaceReal: stagedDir, stats: { ...ZERO_STATS, ...over }, cleanup: () => {} });
 }
 
 function makeRuntime(t: TestContext, detection: SandboxDetection) {

@@ -30,6 +30,12 @@ import * as path from "node:path";
 import { defaultCacheRoot, verifyCachePathPermissions } from "./launcher.ts";
 
 export const GONDOLIN_OPT_IN_ENV = "PI_GUARD_GONDOLIN";
+
+/**
+ * The two ways to enable the backend, named together wherever a diagnostic has
+ * to say how, so the two texts cannot drift apart.
+ */
+export const GONDOLIN_ENABLE_SWITCHES = `the user guard config ("gondolin": true) or ${GONDOLIN_OPT_IN_ENV}=1`;
 export const GONDOLIN_PINNED_BUILD_ID = "54dcf475-f250-58af-9aec-79b62dab0ad1";
 
 export const GONDOLIN_RUNNER_SHA256 = "f78ac1fc1178b8cd999c2f6fe16907111d5540fcfaa5521ff9953f790a872e85";
@@ -227,7 +233,7 @@ export function resolveAndVerifyGondolinAssets(options: GondolinProbeOptions = {
 	if (!existsSync(sourceDir)) {
 		return {
 			ok: false,
-			diagnostic: `Pinned Gondolin guest image ${buildId} was not found at ${sourceDir}. Populate the Gondolin image cache (for example via \`npx --yes @earendil-works/gondolin@0.14.0 exec -- echo ok\`) before enabling the backend with "gondolin": true in the user guard config or ${GONDOLIN_OPT_IN_ENV}=1.`,
+			diagnostic: `Pinned Gondolin guest image ${buildId} was not found at ${sourceDir}. Populate the Gondolin image cache (for example via \`npx --yes @earendil-works/gondolin@0.14.0 exec -- echo ok\`) before enabling the backend with ${GONDOLIN_ENABLE_SWITCHES}.`,
 		};
 	}
 	const sourceDiag = verifyCachePathPermissions(sourceDir, verifyOpts);

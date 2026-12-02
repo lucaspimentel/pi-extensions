@@ -210,13 +210,16 @@ export const SHELL_SANDBOX_FAILURE_HINT = `Guard sandbox: network is disabled; o
  */
 export const SHELL_WORKSPACE_READ_ONLY_HINT = `Guard sandbox: this session's workspace is mounted read-only because its write/edit gate denies without a UI, so a write here cannot succeed. Ask the parent session to switch to allow-edits or auto and re-dispatch; do not retry with bash. ${NO_HOST_FALLBACK_TAIL}`;
 
-export const SHELL_GONDOLIN_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered writable copy of the workspace is mounted at /tmp/workspace (writes inside it succeed for this call and are discarded with the copy, so nothing reaches the checkout; no .git, no host readRoots, no host /tmp). Use git_read for git state, the edit/write tools for a change that must persist, or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
+/** What a Gondolin session never sees inside the copy: one wording for every hint. */
+const GONDOLIN_ABSENT = "no .git, no host readRoots, no host /tmp";
+
+export const SHELL_GONDOLIN_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered writable copy of the workspace is mounted at /tmp/workspace (writes inside it succeed for this call and are discarded with the copy, so nothing reaches the checkout; ${GONDOLIN_ABSENT}). Use git_read for git state, the edit/write tools for a change that must persist, or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
 
 /**
  * The same hint for a session whose Gondolin mount is read-only: a locked
  * workspace or a child whose write/edit gate denies without a UI.
  */
-export const SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered read-only snapshot of the workspace is mounted at /tmp/workspace (no .git, no host readRoots, no host /tmp, and commands cannot write back to the checkout). Use git_read for git state or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
+export const SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered read-only snapshot of the workspace is mounted at /tmp/workspace (${GONDOLIN_ABSENT}, and commands cannot write back to the checkout). Use git_read for git state or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
 
 /** Live session locations substituted into the boundary prose. */
 export interface SandboxPaths {
@@ -227,11 +230,11 @@ export interface SandboxPaths {
 	/** The host home directory (used to name `~/.pi`). */
 	home: string;
 	/**
-	 * True when this session's bash workspace is read-only because the write/edit
-	 * gate collapses to deny (a subagent child). Read only by
-	 * bashToolDescription; the workers keep their overlay semantics.
+	 * Why this session's bash workspace is read-only, when it is: a locked
+	 * workspace or a write-denied child. Read by bashToolDescription and by the
+	 * workspace-boundary prose; the workers keep their overlay semantics.
 	 */
-	bashWorkspaceReadOnly?: boolean;
+	bashReadOnlyReason?: "locked" | "child-write-denied" | null;
 	/** Active sandbox backend; undefined defaults to bwrap prose. */
 	sandboxBackend?: "bwrap" | "gondolin";
 }
@@ -249,11 +252,13 @@ export function sandboxBoundaryText(paths?: SandboxPaths): string {
 	const scratch = paths === undefined ? "the per-session scratch directory" : paths.scratch;
 	const homePi = paths === undefined ? "~/.pi" : `${paths.home}/.pi`;
 	if (paths?.sandboxBackend === "gondolin") {
-		const absent = "no .git, no host readRoots, no host /tmp";
-		if (paths.bashWorkspaceReadOnly === true) {
-			return `Visible: a bounded, filtered read-only snapshot of ${workspace} mounted at /tmp/workspace inside a Linux VM (ephemeral guest /tmp scratch; ${absent}; writes fail because this session's write/edit gate denies without a UI, so ask the parent session to switch to allow-edits or auto and re-dispatch). Everything else on the host is absent, including ${homePi} and other repositories.`;
+		if (paths.bashReadOnlyReason !== undefined && paths.bashReadOnlyReason !== null) {
+			const why = paths.bashReadOnlyReason === "locked"
+				? "writes fail because the workspace is locked; run /guard ack to unlock it"
+				: "writes fail because this session's write/edit gate denies without a UI, so ask the parent session to switch to allow-edits or auto and re-dispatch";
+			return `Visible: a bounded, filtered read-only snapshot of ${workspace} mounted at /tmp/workspace inside a Linux VM (ephemeral guest /tmp scratch; ${GONDOLIN_ABSENT}; ${why}). Everything else on the host is absent, including ${homePi} and other repositories.`;
 		}
-		return `Visible: a bounded, filtered writable copy of ${workspace} mounted at /tmp/workspace inside a Linux VM (writes inside it succeed for this call and are discarded with the copy, so they never reach the checkout; host file edits appear on the next bash call; ephemeral guest /tmp scratch; ${absent}). Everything else on the host is absent, including ${homePi} and other repositories.`;
+		return `Visible: a bounded, filtered writable copy of ${workspace} mounted at /tmp/workspace inside a Linux VM (writes inside it succeed for this call and are discarded with the copy, so they never reach the checkout; host file edits appear on the next bash call; ephemeral guest /tmp scratch; ${GONDOLIN_ABSENT}). Everything else on the host is absent, including ${homePi} and other repositories.`;
 	}
 	return `Visible: the workspace ${workspace}, the session scratch directory ${scratch}, read roots you were granted, and standard toolchain directories (protected paths are read-only; the sandbox /tmp is a private tmpfs, not the host /tmp). Everything else on the host is absent, including ${homePi} and other repositories.`;
 }
@@ -343,7 +348,9 @@ function renderReadToolClause(readToolClause?: string): string {
  */
 export function bashToolDescription(native: string, paths?: SandboxPaths, readToolClause?: string): string {
 	const gondolin = paths?.sandboxBackend === "gondolin";
-	const readOnly = !gondolin && paths?.bashWorkspaceReadOnly === true
+	// The bwrap sentence names the child escape only: a locked bwrap workspace
+	// renders its own clause in guard_state, not here.
+	const readOnly = !gondolin && paths?.bashReadOnlyReason === "child-write-denied"
 		? " The workspace is mounted read-only in this session (the write/edit gate denies without a UI), so commands that write it fail: ask the parent session to switch to allow-edits or auto to delegate in-root writes."
 		: "";
 	const clause = renderReadToolClause(readToolClause);
@@ -450,6 +457,15 @@ export function unmountedPathCandidates(
 }
 
 /**
+ * The generic failure hint for one sandboxed shell result, by backend and mount
+ * mode. Exported so the runtime's early-failure path picks the same hint.
+ */
+export function genericSandboxFailureHint(sandboxBackend?: "bwrap" | "gondolin", workspaceReadOnly = false): string {
+	if (sandboxBackend === "gondolin") return workspaceReadOnly ? SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT : SHELL_GONDOLIN_FAILURE_HINT;
+	return workspaceReadOnly ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
+}
+
+/**
  * The failure hint for one sandboxed shell result. GitHub commands get
  * conditional routing advice, not a whole-command retry. Other host-bound
  * commands get a targeted directive to use host_bash; commands that mention
@@ -470,9 +486,7 @@ export function sandboxFailureHint(
 	if (reason !== null) {
 		return `Guard sandbox: '${reason}' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.`;
 	}
-	const genericHint = sandboxBackend === "gondolin"
-		? workspaceReadOnly ? SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT : SHELL_GONDOLIN_FAILURE_HINT
-		: workspaceReadOnly ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
+	const genericHint = genericSandboxFailureHint(sandboxBackend, workspaceReadOnly);
 	const paths = mountedPaths === undefined ? [] : unmountedPathCandidates(analysis, mountedPaths);
 	if (paths.length > 0) {
 		return `Guard sandbox: this command mentions path(s) that are not visible in this sandbox: ${paths.join(", ")}. If the command needs them, use host_bash (or the read tool to read them); do not retry with bash. Other causes are possible. ${genericHint}`;

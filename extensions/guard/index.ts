@@ -10,15 +10,15 @@ import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime
 import { DialogGate } from "./dialogs.ts";
 import { FAILURE_STATUSES as PYTHON_FAILURES } from "./tools/python/session.ts";
 import { FAILURE_STATUSES as NODE_FAILURES } from "./tools/node/session.ts";
-import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, SHELL_GONDOLIN_FAILURE_HINT, SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT, SHELL_SANDBOX_FAILURE_HINT, SHELL_WORKSPACE_READ_ONLY_HINT, bashToolDescription, createGuardShellOperations, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
+import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, bashToolDescription, createGuardShellOperations, genericSandboxFailureHint, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
 import type { MountEntry } from "./sandbox/bwrap.ts";
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { detectSandboxMode } from "./sandbox/detect.ts";
 import { PROTECTED_TOP_LEVEL, SCAN_MATCH_CAP_DEFAULT, SCAN_TIMEOUT_MS_DEFAULT } from "./sandbox/spec.ts";
 import { effectivePruneNames } from "./sandbox/scan.ts";
-import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
-import { bashRunsOnHost, bashWorkspaceMode, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
+import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, userConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { bashRunsOnHost, bashWorkspaceReadOnlyReason, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
@@ -145,6 +145,10 @@ export default function guard(pi: ExtensionAPI) {
 		if (annotationSnapshot === null) annotationSnapshot = pi.getAllTools().map((t) => ({ name: t.name, annotations: t.annotations }));
 		return annotationSnapshot.find((t) => t.name === name)?.annotations;
 	}
+	// Every detection call passes the configured backend switch, so the mapping
+	// sits here instead of at five call sites that could drift apart.
+	const detectForConfig = (cfg: ResolvedGuardConfig) => detectSandboxMode({ gondolinEnabled: cfg.gondolin });
+
 	function effectiveConfig(): ResolvedGuardConfig {
 		if (!config) throw new Error("guard session state not initialized");
 		// `config.cwd` is the loaded workspace and is kept equal to the session cwd
@@ -409,7 +413,7 @@ export default function guard(pi: ExtensionAPI) {
 		const baseState = state;
 		let committedConfig = cfg;
 		const policy = toPolicyState(next, overlaySessionPolicy(cfg, ctx.cwd), ctx.cwd, ctx.hasUI);
-		await rt.transition(policy, next.sandbox ?? detectSandboxMode({ gondolinEnabled: cfg.gondolin }), () => {
+		await rt.transition(policy, next.sandbox ?? detectForConfig(cfg), () => {
 			state = { ...next, workspaceLocked: rt.policy.workspaceLocked, workspaceLockReason: rt.policy.workspaceLocked ? state?.workspaceLockReason ?? next.workspaceLockReason : null };
 			config = committedConfig;
 			annotationSnapshot = null;
@@ -434,7 +438,7 @@ export default function guard(pi: ExtensionAPI) {
 			try { keys = leftoverUserOnlyProjectKeys(ctx.cwd); } catch { /* unreadable project config: loadConfig already warned */ }
 			if (keys.length) {
 				projectPinKeysNotified = true;
-				notify(ctx, `guard: ${keys.map((k) => `"${k}"`).join(" and ")} in ${join(ctx.cwd, PROJECT_CONFIG_REL)} ${keys.length > 1 ? "are" : "is"} ignored: classifier pins and the Gondolin backend switch are user-config only. Set them in the user guard config.`, "warning");
+				notify(ctx, `guard: ${keys.map((k) => `"${k}"`).join(" and ")} in ${join(ctx.cwd, PROJECT_CONFIG_REL)} ${keys.length > 1 ? "are" : "is"} ignored: these keys are read from the user config only. Set them in ${userConfigPath()} instead.`, "warning");
 			}
 		}
 		let resolved: ResolvedModel;
@@ -461,7 +465,7 @@ export default function guard(pi: ExtensionAPI) {
 			config = loadConfig(ctx.cwd);
 			sessionReadRoots = [];
 			sessionShellRules.reset();
-			state = createSessionState({ config, sandbox: detectSandboxMode({ gondolinEnabled: config.gondolin }), cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
+			state = createSessionState({ config, sandbox: detectForConfig(config), cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
 		} else if (config.cwd !== ctx.cwd) {
 			config = loadConfig(ctx.cwd);
 		}
@@ -478,7 +482,7 @@ export default function guard(pi: ExtensionAPI) {
 		}
 		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		runtime = new GuardRuntime({
-			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI), detection: state.sandbox ?? detectSandboxMode({ gondolinEnabled: config.gondolin }),
+			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI), detection: state.sandbox ?? detectForConfig(config),
 			// Audit locking advances the epoch without the central transition
 			// wrapper, so invalidation happens here, synchronously in the callback.
 			onLock: (reason) => { dialogs.invalidate("approval expired; the workspace locked"); if (state) { lockWorkspace(state, reason); updateFooter(ctx); } },
@@ -1107,9 +1111,10 @@ export default function guard(pi: ExtensionAPI) {
 			// Gondolin mount is read-only for a locked session too, not only for a
 			// write-denied child, so ask the policy rather than the child predicate.
 			const childWriteDenied = childWriteDeniesWorkspace(execution.policy);
-			const readOnlyMount = execution.policy.sandboxBackend === "gondolin"
-				? bashWorkspaceMode(execution.policy) === "ro"
-				: childWriteDenied;
+			// A locked Gondolin workspace is read-only too, so the reason decides
+			// there; the bwrap hint names the child case only.
+			const readOnlyReason = bashWorkspaceReadOnlyReason(execution.policy);
+			const readOnlyMount = execution.policy.sandboxBackend === "gondolin" ? readOnlyReason !== null : childWriteDenied;
 			let mountedPaths: MountEntry[] | undefined;
 			const tool = createBashTool(ctx.cwd, { operations: createGuardShellOperations(execution, host, (paths) => { mountedPaths = paths; }), exposeSessionEnvironment: false });
 			const run = () => tool.execute(id, input, execution.signal, onUpdate);
@@ -1125,9 +1130,7 @@ export default function guard(pi: ExtensionAPI) {
 				return result;
 			} catch (err) {
 				if (!host) {
-					const hint = execution.policy.sandboxBackend === "gondolin"
-						? readOnlyMount ? SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT : SHELL_GONDOLIN_FAILURE_HINT
-						: childWriteDenied ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
+					const hint = genericSandboxFailureHint(execution.policy.sandboxBackend, readOnlyMount);
 					throw new Error(`${err instanceof Error ? err.message : String(err)}\n${hint}`);
 				}
 				throw err;
@@ -1144,7 +1147,7 @@ export default function guard(pi: ExtensionAPI) {
 	 */
 	const sandboxPaths = (): SandboxPaths | undefined => {
 		const rt = runtime;
-		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashWorkspaceReadOnly: childWriteDeniesWorkspace(rt.policy), sandboxBackend: rt.policy.sandboxBackend };
+		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashReadOnlyReason: bashWorkspaceReadOnlyReason(rt.policy), sandboxBackend: rt.policy.sandboxBackend };
 	};
 	/**
 	 * The loadout hook shared by all four executors: pi re-runs it on every
@@ -1528,7 +1531,7 @@ export default function guard(pi: ExtensionAPI) {
 			// Load first: the switch is an input to detection, so a reload can change
 			// the active backend without restarting pi.
 			const nextConfig = loadConfig(ctx.cwd);
-			await transition({ ...state, sandbox: detectSandboxMode({ gondolinEnabled: nextConfig.gondolin }) }, nextConfig, ctx);
+			await transition({ ...state, sandbox: detectForConfig(nextConfig) }, nextConfig, ctx);
 		} catch (err) {
 			notify(ctx, `guard: classifier config reload failed: ${String(err)}`, "warning");
 			return false;
@@ -1760,7 +1763,7 @@ export default function guard(pi: ExtensionAPI) {
 			if (command === "reload") {
 				if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
 				const nextConfig = loadConfig(ctx.cwd);
-				await transition({ ...state, sandbox: detectSandboxMode({ gondolinEnabled: nextConfig.gondolin }) }, nextConfig, ctx);
+				await transition({ ...state, sandbox: detectForConfig(nextConfig) }, nextConfig, ctx);
 				refreshClassifierLabel(ctx);
 				notify(ctx, "guard: config reloaded."); return;
 			}

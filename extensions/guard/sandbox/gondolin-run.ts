@@ -20,17 +20,11 @@ import { Writable } from "node:stream";
 import type { GondolinAssets } from "./gondolin-assets.ts";
 import { formatStagingNotice, stageWorkspaceSnapshot, type StageOptions, type StagedSnapshot } from "./gondolin-stage.ts";
 import { isWithin } from "./host-paths.ts";
+import type { GondolinWorkspaceMode } from "./spec.ts";
 import type { ExecutionContext } from "../runtime.ts";
 
 export const GUEST_WORKSPACE_MOUNT = "/tmp/workspace";
 const TEARDOWN_TIMEOUT_MS = 5_000;
-
-/**
- * How one call mounts the staged workspace copy: `overlay` is a writable copy
- * whose writes are discarded with it (the bwrap overlay semantics), `ro` is the
- * read-only snapshot. Any other value fails closed to `ro`.
- */
-export type GondolinWorkspaceMode = "overlay" | "ro";
 
 /** The provider surface this file needs, so a test can pass a fake module. */
 export type GondolinProviderModule = Pick<typeof import("@earendil-works/gondolin"), "RealFSProvider" | "ReadonlyProvider">;

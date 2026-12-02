@@ -7,11 +7,10 @@
 //
 // Run: env -u PI_GUARD_INHERIT node --test tests/guard-gondolin-provider.test.mts
 import assert from "node:assert/strict";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { existsSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 
 const require = createRequire(import.meta.url);

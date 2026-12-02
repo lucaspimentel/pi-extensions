@@ -80,16 +80,20 @@ test("Gondolin live macOS VM mounts a writable per-call copy, omits secrets, has
 	const runtime = new GuardRuntime({ policy, detection, runtimeRoot: path.join(base, "rt") });
 	t.after(async () => { await runtime.dispose().catch(() => {}); });
 
-	const runCmd = async (command: string) => {
+	const runOn = async (rt: GuardRuntime, command: string) => {
 		const chunks: Buffer[] = [];
+		const res = await rt.run(async () => true, (ctx) => rt.sandboxBoundary(async () => {
+			const ops = createGuardShellOperations(ctx, false);
+			return await ops.exec(command, ws, { onData: (d) => chunks.push(d), timeout: 30 });
+		}, ctx.warnings));
+		return { exitCode: res.result.exitCode, output: Buffer.concat(chunks).toString("utf8"), warnings: res.warnings };
+	};
+
+	const runCmd = async (command: string) => {
 		const prevCanary = process.env.PI_TEST_HOST_CANARY;
 		process.env.PI_TEST_HOST_CANARY = "canary-value-123";
 		try {
-			const res = await runtime.run(async () => true, (ctx) => runtime.sandboxBoundary(async () => {
-				const ops = createGuardShellOperations(ctx, false);
-				return await ops.exec(command, ws, { onData: (d) => chunks.push(d), timeout: 30 });
-			}, ctx.warnings));
-			return { exitCode: res.result.exitCode, output: Buffer.concat(chunks).toString("utf8"), warnings: res.warnings };
+			return await runOn(runtime, command);
 		} finally {
 			if (prevCanary === undefined) delete process.env.PI_TEST_HOST_CANARY;
 			else process.env.PI_TEST_HOST_CANARY = prevCanary;
@@ -201,15 +205,10 @@ test("Gondolin live macOS VM mounts a writable per-call copy, omits secrets, has
 		runtimeRoot: path.join(base, "rt-locked"),
 	});
 	t.after(async () => { await lockedRuntime.dispose().catch(() => {}); });
-	const lockedChunks: Buffer[] = [];
-	const locked = await lockedRuntime.run(async () => true, (ctx) => lockedRuntime.sandboxBoundary(async () => {
-		const ops = createGuardShellOperations(ctx, false);
-		return await ops.exec("cat hello.txt; touch locked.txt 2>/dev/null && echo WROTE || echo RO_MOUNT", ws, { onData: (d) => lockedChunks.push(d), timeout: 30 });
-	}, ctx.warnings));
-	const lockedOutput = Buffer.concat(lockedChunks).toString("utf8");
-	assert.equal(locked.result.exitCode, 0, lockedOutput || "no output");
-	assert.match(lockedOutput, /hello-from-ws/);
-	assert.match(lockedOutput, /RO_MOUNT/);
+	const locked = await runOn(lockedRuntime, "cat hello.txt; touch locked.txt 2>/dev/null && echo WROTE || echo RO_MOUNT");
+	assert.equal(locked.exitCode, 0, locked.output || "no output");
+	assert.match(locked.output, /hello-from-ws/);
+	assert.match(locked.output, /RO_MOUNT/);
 
 	const nz = await runCmd("echo err-line >&2; exit 7");
 	assert.equal(nz.exitCode, 7);
