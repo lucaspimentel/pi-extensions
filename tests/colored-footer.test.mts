@@ -490,7 +490,7 @@ async function main() {
 		const guard = pillFill(rgbColor(255, 255, 0));
 		test(
 			"pill: truecolor status is filled with a tint of its own color",
-			line.includes(`${guard.fg}\uE0B6\x1b[39m${guard.bg} \x1b[38;2;255;255;0mguard: no sandbox`),
+			line.includes(`${guard.fg}\uE0B6\x1b[39m${guard.bg}\x1b[38;2;255;255;0mguard: no sandbox`),
 			line,
 		);
 		test(
@@ -501,7 +501,7 @@ async function main() {
 		const pony = pillFill(indexedColor(12));
 		test(
 			"pill: a 16-color status is tinted from its palette color",
-			line.includes(`${pony.bg} \x1b[94m🐴 ponytail: FULL`),
+			line.includes(`${pony.bg}\x1b[94m🐴 ponytail: FULL`),
 			line,
 		);
 		test(
@@ -530,7 +530,7 @@ async function main() {
 		const cost = pillFill(indexedColor(208));
 		test(
 			"pill: a 256-color status is tinted from its palette color",
-			line.includes(`${cost.bg} \x1b[38;5;208m💸 pup not authenticated`),
+			line.includes(`${cost.bg}\x1b[38;5;208m💸 pup not authenticated`),
 			line,
 		);
 		test(
@@ -542,7 +542,7 @@ async function main() {
 		);
 		test(
 			"pill: a color combined with another attribute in one sequence still tints",
-			line.includes(`${pillFill(rgbColor(255, 255, 0)).bg} \x1b[1;38;2;255;255;0mguard: bold and colored`),
+			line.includes(`${pillFill(rgbColor(255, 255, 0)).bg}\x1b[1;38;2;255;255;0mguard: bold and colored`),
 			line,
 		);
 		cleanup();
@@ -575,7 +575,7 @@ async function main() {
 		const fill = pillFill(indexedColor(226), "256color");
 		test(
 			"pill: at 256-color depth the fill is a real color, not black",
-			line.includes(`${fill.bg} \x1b[38;5;226mguard: no sandbox`) && !line.includes("\x1b[48;5;16m"),
+			line.includes(`${fill.bg}\x1b[38;5;226mguard: no sandbox`) && !line.includes("\x1b[48;5;16m"),
 			line,
 		);
 		test(
@@ -598,7 +598,7 @@ async function main() {
 		const line = rendered.split("\n").at(-1)!;
 		test(
 			"pill: a bright status color gets a fill lifted off the background",
-			line.includes(`${pillFill(bright).bg} \x1b[38;2;222;224;225m$0.47 session`),
+			line.includes(`${pillFill(bright).bg}\x1b[38;2;222;224;225m$0.47 session`),
 			line,
 		);
 		cleanup();
@@ -612,6 +612,11 @@ async function main() {
 		const statusLine = footer.render(200).at(-1)!;
 		const exact = footer.render(visibleWidth(statusLine));
 		test("pill: each cap is one column", visibleWidth("\uE0B6") === 1 && visibleWidth("\uE0B4") === 1);
+		test(
+			"pill: a pill is the status text plus one cap column per side",
+			visibleWidth(statusLine) === 13,
+			`${visibleWidth(statusLine)} | ${statusLine}`,
+		);
 		test(
 			"pill: one pill per status",
 			(statusLine.match(/\uE0B6/g) ?? []).length === 2 && (statusLine.match(/\uE0B4/g) ?? []).length === 2,

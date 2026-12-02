@@ -226,7 +226,7 @@ function renderStatusPill(text: string, theme: Theme): string {
 
 	// The caps sit on the terminal background: the fill starts after the left cap
 	// and ends before the right one, both caps drawn in the fill color.
-	return `${fg}${PILL_CAP_LEFT}\x1b[39m${bg} ${rearmFill(text, bg)} \x1b[49m${fg}${PILL_CAP_RIGHT}\x1b[39m`;
+	return `${fg}${PILL_CAP_LEFT}\x1b[39m${bg}${rearmFill(text, bg)}\x1b[49m${fg}${PILL_CAP_RIGHT}\x1b[39m`;
 }
 
 // Providers echo model ids back in their own canonical form ("zai-org/GLM-5.3-Flash"
