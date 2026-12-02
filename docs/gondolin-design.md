@@ -8,6 +8,8 @@ code to. Phase 1's settled record lives in `docs/guard-design.md` (the "Opt-in
 Darwin arm64 Gondolin backend for `bash`" row) and
 `extensions/guard/README.md` (runtime modes and sandbox file table); this
 document restates them and adds the unbuilt work, and does not supersede them.
+Phase 2 remains open: the 2026-12-02 workspace-mount spikes recorded under
+workstream 1 are evidence for a decision, not a landed change.
 
 ## Problem
 
@@ -143,16 +145,59 @@ not a plan.
 bwrap runs `bash` with a workspace overlay in `full` mode
 (`extensions/guard/sandbox/run.ts:271`, `extensions/guard/sandbox/bwrap.ts:188`),
 so in-sandbox writes land in a per-launch overlay. Under Gondolin v1 the
-workspace is `ro` (`decision.ts:878`), which means no `dotnet build`, no test
-run that writes artifacts, and no formatter. Options: a writable virtio-fs
-mount of an overlay directory the host keeps; a writable mount plus a
-post-run audit and quarantine pass, reusing `scanWorkspace` and the quarantine
-directory; or keep read-only and route all mutating work to `host_bash`.
-Trade-off: write-through is where most of the value is and also where guard's
-audit, protected-path, and CS structures currently live. Decision needed:
-whether the audit contract can be satisfied over a VM-side writable mount at
-all, or only over a host-side overlay that guard controls. Blocked on
-workstream 8, which is a prerequisite rather than a follow-up.
+workspace is `ro` (`extensions/guard/policy/decision.ts:878`), which means no
+`dotnet build`, no test run that writes artifacts, and no formatter.
+
+Spiked 2026-12-02 on the reference host (Gondolin 0.14.0, darwin arm64, using
+guard's real staging path and VM options): the mount is writable by dropping the
+`ReadonlyProvider` wrapper, `new RealFSProvider(stagedDir)` in place of
+`new ReadonlyProvider(new RealFSProvider(stagedDir))`
+(`extensions/guard/sandbox/gondolin-run.ts:131`). `rootfs: { mode: "readonly" }`
+does not constrain a VFS mount, and there is no server-side read-only gate. In
+one guest call, directories were created, files written, appended and renamed
+into a subdirectory, and a staged file deleted; every write was visible in the
+host-side copy, and the source checkout was byte-identical afterwards. Because
+the writable mount is the already-filtered copy, masks and prunes still hold.
+
+The cheapest shape is consequently guard's own disposable copy, which is the
+bwrap overlay precedent (`extensions/guard/runtime.ts:257`: "overlay writes are
+not escaped workspace writes"): the guest writes into a directory guard owns,
+nothing is promoted to the checkout, and the host-side audit contract is
+unchanged. This item is therefore NOT blocked on workstream 8. Workstream 8 is a
+prerequisite only for a variant that writes the live checkout or copies the
+writable layer back into it.
+
+Containment was probed at the provider level, which is the level a hostile guest
+kernel speaks at, plus a guest-side battery: 39 provider cases and every guest
+shape held. Every `..` form was refused with `ENOENT` across write, open, mkdir,
+rmdir, rename, unlink, chmod, copyFile, link, realpath and read; reads of files
+outside the root, and hardlinks pointing outside, were refused; an escaping
+symlink target can be created but every read or write through it is refused by
+realpath containment, and an escaping link name is refused outright. From
+inside the guest, `..` and absolute paths land in the guest's own `/tmp` or on
+the read-only rootfs, never beside the host copy. Two outside canaries compared
+whole-tree before and after were unchanged, which catches an escaped deletion as
+well as an escaped creation.
+
+Two behaviors to carry forward rather than rediscover:
+
+- `..` after a symlink component is collapsed lexically, not POSIX-style, so one
+  probe wrote into the mount root where POSIX would have gone to the link
+  target's parent. Both outcomes stay in-root; in-sandbox tools may see
+  non-POSIX results for symlinked paths.
+- A guest can plant host-pointing symlinks inside the copy (verified: the link
+  is created on the host). Nothing in guard follows them today, and
+  `staged.cleanup()` was verified not to follow one. Any future step that walks
+  or copies this directory MUST resolve with nofollow semantics: a promotion or
+  audit pass written as a following copy turns a planted link into an arbitrary
+  host read.
+
+Open decisions: whether writes ever promote to the checkout at all (bwrap does
+not); which profiles get a writable Gondolin workspace
+(`extensions/guard/README.md:392` has the sandbox workspace column as "overlay
+(ro unless full mode)"); and whether a writable layer is per-call or
+per-session (workstream 5). A writable copy buys mutating commands that run, not
+artifacts that persist.
 
 ### 2. Host `readRoots` and grants
 
@@ -241,12 +286,16 @@ implementation); this section records the options and the measurement caveat.
 ### 8. Protected-path audit and quarantine
 
 Host-side boundary auditing is skipped under Gondolin because the mount is
-read-only (`extensions/guard/runtime.ts:258`). That is correct today and
-becomes false the
-moment workstream 1 lands. Options: reuse `snapshotProtected` plus the
-quarantine directory against an overlay; a VM-internal equivalent; or make
-write-through conditional on the audit being available. Decision needed: this
-is a prerequisite of workstream 1, not a follow-up.
+read-only (`extensions/guard/runtime.ts:258`). That stays correct for a
+guard-owned disposable copy (workstream 1), whose writes never reach the
+checkout, which is the same argument the bwrap overlay case makes at
+`runtime.ts:257`: the audit is host-view only. It becomes false the moment a
+design writes the live workspace or promotes a writable layer back into it.
+Options for that variant: reuse `snapshotProtected` plus the quarantine
+directory over the promoted set; a VM-internal equivalent; or make promotion
+conditional on the audit being available. Decision needed: whether any writable
+Gondolin design promotes at all; if one does, this audit is a prerequisite
+rather than a follow-up.
 
 ### 9. Enablement, packaging, and CI
 
@@ -323,6 +372,12 @@ test looks like.
   replacement before and after open, regular-file-to-FIFO swap, inode/`st_dev`
   divergence, byte/count/depth/time cap overflow before publication) must keep
   passing, plus new probes for whatever the change adds.
+- Writable-mount changes: the escape probes from the 2026-12-02 spike (all `..`
+  forms across the mutating calls, escaping symlink targets and escaping link
+  names, reads and hardlinks outside the root, and two outside canaries compared
+  whole-tree) must land as a committed test rather than staying a throwaway
+  script, and any code that walks or copies the writable layer needs a probe
+  that plants a host-pointing symlink in it.
 - Lifecycle changes: regression coverage for cancellation during asynchronous
   staging and start, a successful command leaving descendants, no stale start
   after revocation, and closed VMs refusing reuse
