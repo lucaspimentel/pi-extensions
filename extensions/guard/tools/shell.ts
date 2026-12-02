@@ -45,8 +45,15 @@ export function createGuardShellOperations(
 			});
 		} else if (ctx.detection.backend === "gondolin") {
 			if (!ctx.detection.gondolin) throw new Error("guard: Gondolin assets are not verified; sandboxed bash cannot run");
+			const gondolinMode = bashWorkspaceMode(ctx.policy);
+			if (gondolinMode === "none") throw new Error("guard: raw shell must use HostBash authorization");
 			onLaunch?.([{ dest: "/tmp", kind: "special" }, { dest: GUEST_WORKSPACE_MOUNT, kind: "bind" }]);
-			return await executeGondolinBash({ command, cwd, timeout, onData, ctx, assets: ctx.detection.gondolin });
+			return await executeGondolinBash({
+				command, cwd, timeout, onData, ctx, assets: ctx.detection.gondolin,
+				// bashWorkspaceMode resolves to overlay or ro for this backend; anything
+				// else mounts read-only rather than guessing writable.
+				workspaceMode: gondolinMode === "overlay" ? "overlay" : "ro",
+			});
 		} else {
 			const mode = bashWorkspaceMode(ctx.policy);
 			if (mode === "none") throw new Error("guard: raw shell must use HostBash authorization");
@@ -207,7 +214,13 @@ export const SHELL_SANDBOX_FAILURE_HINT = `Guard sandbox: network is disabled; o
  */
 export const SHELL_WORKSPACE_READ_ONLY_HINT = `Guard sandbox: this session's workspace is mounted read-only because its write/edit gate denies without a UI, so a write here cannot succeed. Ask the parent session to switch to allow-edits or auto and re-dispatch; do not retry with bash. ${NO_HOST_FALLBACK_TAIL}`;
 
-export const SHELL_GONDOLIN_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered read-only snapshot of the workspace is mounted at /tmp/workspace (no .git, no host readRoots, no host /tmp, and commands cannot write back to the checkout). Use git_read for git state or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
+export const SHELL_GONDOLIN_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered writable copy of the workspace is mounted at /tmp/workspace (writes inside it succeed for this call and are discarded with the copy, so nothing reaches the checkout; no .git, no host readRoots, no host /tmp). Use git_read for git state, the edit/write tools for a change that must persist, or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
+
+/**
+ * The same hint for a session whose Gondolin mount is read-only: a locked
+ * workspace or a child whose write/edit gate denies without a UI.
+ */
+export const SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT = `Guard sandbox (Gondolin VM): network is disabled; only a filtered read-only snapshot of the workspace is mounted at /tmp/workspace (no .git, no host readRoots, no host /tmp, and commands cannot write back to the checkout). Use git_read for git state or host_bash if host access is required. ${NO_HOST_FALLBACK_TAIL}`;
 
 /** Live session locations substituted into the boundary prose. */
 export interface SandboxPaths {
@@ -240,7 +253,11 @@ export function sandboxBoundaryText(paths?: SandboxPaths): string {
 	const scratch = paths === undefined ? "the per-session scratch directory" : paths.scratch;
 	const homePi = paths === undefined ? "~/.pi" : `${paths.home}/.pi`;
 	if (paths?.sandboxBackend === "gondolin") {
-		return `Visible: a bounded, filtered read-only snapshot of ${workspace} mounted at /tmp/workspace inside a Linux VM (ephemeral guest /tmp scratch; no .git, no host readRoots, no host /tmp, and writes do not reach the checkout; host file edits appear on the next bash call). Everything else on the host is absent, including ${homePi} and other repositories.`;
+		const absent = "no .git, no host readRoots, no host /tmp";
+		if (paths.bashWorkspaceReadOnly === true) {
+			return `Visible: a bounded, filtered read-only snapshot of ${workspace} mounted at /tmp/workspace inside a Linux VM (ephemeral guest /tmp scratch; ${absent}; writes fail because this session's write/edit gate denies without a UI, so ask the parent session to switch to allow-edits or auto and re-dispatch). Everything else on the host is absent, including ${homePi} and other repositories.`;
+		}
+		return `Visible: a bounded, filtered writable copy of ${workspace} mounted at /tmp/workspace inside a Linux VM (writes inside it succeed for this call and are discarded with the copy, so they never reach the checkout; host file edits appear on the next bash call; ephemeral guest /tmp scratch; ${absent}). Everything else on the host is absent, including ${homePi} and other repositories.`;
 	}
 	return `Visible: the workspace ${workspace}, the session scratch directory ${scratch}, read roots you were granted, and standard toolchain directories (protected paths are read-only; the sandbox /tmp is a private tmpfs, not the host /tmp). Everything else on the host is absent, including ${homePi} and other repositories.`;
 }
@@ -335,7 +352,7 @@ export function bashToolDescription(native: string, paths?: SandboxPaths, readTo
 		: "";
 	const clause = renderReadToolClause(readToolClause);
 	const trailingNote = gondolin
-		? "Read roots are not mounted in the Gondolin snapshot and .git is omitted: use git_read for git state, or read/host_bash for files outside the snapshot."
+		? "Read roots are not mounted in the Gondolin workspace copy and .git is omitted: use git_read for git state, or read/host_bash for files outside the copy."
 		: READ_GRANT_NOTE;
 	return `Sandboxed shell: no network, no host credentials. ${sandboxBoundaryText(paths)}${readOnly} ${SANDBOX_TOOL_ROUTING}${clause} ${BASH_SANDBOX_NOTE} ${TRUNCATED_OUTPUT_NOTE} ${native} ${trailingNote}`;
 }
@@ -458,7 +475,7 @@ export function sandboxFailureHint(
 		return `Guard sandbox: '${reason}' needs network access or host credentials and cannot succeed here. Re-run this command with host_bash (not bash); do not retry with bash.`;
 	}
 	const genericHint = sandboxBackend === "gondolin"
-		? SHELL_GONDOLIN_FAILURE_HINT
+		? workspaceReadOnly ? SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT : SHELL_GONDOLIN_FAILURE_HINT
 		: workspaceReadOnly ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
 	const paths = mountedPaths === undefined ? [] : unmountedPathCandidates(analysis, mountedPaths);
 	if (paths.length > 0) {

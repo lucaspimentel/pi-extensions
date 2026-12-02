@@ -10,7 +10,7 @@ import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime
 import { DialogGate } from "./dialogs.ts";
 import { FAILURE_STATUSES as PYTHON_FAILURES } from "./tools/python/session.ts";
 import { FAILURE_STATUSES as NODE_FAILURES } from "./tools/node/session.ts";
-import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, SHELL_GONDOLIN_FAILURE_HINT, SHELL_SANDBOX_FAILURE_HINT, SHELL_WORKSPACE_READ_ONLY_HINT, bashToolDescription, createGuardShellOperations, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
+import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, SHELL_GONDOLIN_FAILURE_HINT, SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT, SHELL_SANDBOX_FAILURE_HINT, SHELL_WORKSPACE_READ_ONLY_HINT, bashToolDescription, createGuardShellOperations, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
 import type { MountEntry } from "./sandbox/bwrap.ts";
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
@@ -18,7 +18,7 @@ import { detectSandboxMode } from "./sandbox/detect.ts";
 import { PROTECTED_TOP_LEVEL, SCAN_MATCH_CAP_DEFAULT, SCAN_TIMEOUT_MS_DEFAULT } from "./sandbox/spec.ts";
 import { effectivePruneNames } from "./sandbox/scan.ts";
 import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverProjectPinKeys, loadConfig, loadUserConfigRaw, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
-import { bashRunsOnHost, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
+import { bashRunsOnHost, bashWorkspaceMode, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
@@ -1103,8 +1103,13 @@ export default function guard(pi: ExtensionAPI) {
 			// One predicate for both layers: the bash ban in decide() uses the
 			// same helper, so routing and authorization cannot drift.
 			const host = name === "host_bash" || bashRunsOnHost(execution.policy);
-			// One evaluation, shared by the failure hint and the throw below.
+			// One evaluation, shared by the failure hint and the throw below. The
+			// Gondolin mount is read-only for a locked session too, not only for a
+			// write-denied child, so ask the policy rather than the child predicate.
 			const childWriteDenied = childWriteDeniesWorkspace(execution.policy);
+			const readOnlyMount = execution.policy.sandboxBackend === "gondolin"
+				? bashWorkspaceMode(execution.policy) === "ro"
+				: childWriteDenied;
 			let mountedPaths: MountEntry[] | undefined;
 			const tool = createBashTool(ctx.cwd, { operations: createGuardShellOperations(execution, host, (paths) => { mountedPaths = paths; }), exposeSessionEnvironment: false });
 			const run = () => tool.execute(id, input, execution.signal, onUpdate);
@@ -1115,13 +1120,13 @@ export default function guard(pi: ExtensionAPI) {
 					// its own analysis of the command: without this both specific
 					// hints (host-bound command, unmounted path) are unreachable.
 					const hintAnalysis = await analyzeHostCommand(input.command);
-					return appendWarnings(result, [sandboxFailureHint(hintAnalysis, mountedPaths, childWriteDenied, execution.policy.sandboxBackend)]);
+					return appendWarnings(result, [sandboxFailureHint(hintAnalysis, mountedPaths, readOnlyMount, execution.policy.sandboxBackend)]);
 				}
 				return result;
 			} catch (err) {
 				if (!host) {
 					const hint = execution.policy.sandboxBackend === "gondolin"
-						? SHELL_GONDOLIN_FAILURE_HINT
+						? readOnlyMount ? SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT : SHELL_GONDOLIN_FAILURE_HINT
 						: childWriteDenied ? SHELL_WORKSPACE_READ_ONLY_HINT : SHELL_SANDBOX_FAILURE_HINT;
 					throw new Error(`${err instanceof Error ? err.message : String(err)}\n${hint}`);
 				}

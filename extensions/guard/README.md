@@ -402,6 +402,14 @@ filter stays observe-only:
 | Sandboxed exec: python/node | allow | allow | allow | allow | allow | allow (raw) | allow (raw) |
 | Meta (codemode, subagent, ...) | allow | allow | allow | allow | allow | allow | allow |
 
+- Under the opt-in Gondolin backend every non-raw profile gets a **writable
+  per-call copy** of the workspace instead of a live mount: writes succeed
+  inside `/tmp/workspace` and are discarded with the copy, so they never reach
+  the checkout, and research's overlay is served the same way (the reduced-mode
+  degradation above exists because a reduced bwrap run has no launcher to mount
+  overlayfs, which does not apply to a provider over a copy). A locked session
+  and a write-denied subagent child get a read-only copy, and `python`/`node`
+  stay unavailable.
 - **ctrl+alt+g** cycles research -> default -> allow-edits -> auto ->
   trusted -> yolo -> research, no confirmation on entering yolo.
   `cycleShortcut` in guard.json overrides the key (read at load time).
@@ -719,8 +727,8 @@ Full contract and the per-profile expected text: `docs/guard-design.md`
 | `nuget.ts` | NuGet.Config sanitizer |
 | `run.ts` | `spawnSandboxed()`: runtime dirs, spawn, cleanup |
 | `gondolin-assets.ts` | Opt-in Darwin arm64 Gondolin runner/image pinning, permission checks, and Python 3 probe |
-| `gondolin-stage.py` / `gondolin-stage.ts` | Descriptor-relative (`dir_fd` / `O_NOFOLLOW`) bounded read-only workspace snapshot stager |
-| `gondolin-run.ts` | Fresh-VM-per-call Gondolin `bash` runner with zero-egress network policy and PID-verified teardown |
+| `gondolin-stage.py` / `gondolin-stage.ts` | Descriptor-relative (`dir_fd` / `O_NOFOLLOW`) bounded workspace-copy stager; the mount mode decides whether the copy is writable |
+| `gondolin-run.ts` | Fresh-VM-per-call Gondolin `bash` runner with zero-egress network policy, a writable or read-only workspace copy per policy, and PID-verified teardown |
 
 ### Runtime modes
 
@@ -730,7 +738,7 @@ process (reset with `resetSandboxDetection()` for tests).
 | Mode | When | Behavior |
 |---|---|---|
 | `full` | Linux, bwrap present, the compiled launcher works | Overlays, seccomp, rlimits through the launcher |
-| `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): `PI_GUARD_GONDOLIN=1` with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered read-only workspace snapshot at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch); `python`/`node` remain unavailable |
+| `reduced` | Linux: bwrap works without the compiled launcher. macOS arm64 (opt-in): `PI_GUARD_GONDOLIN=1` with verified Gondolin assets | Linux: bwrap namespaces only (no seccomp, no overlays; overlay requests degrade to read-only). macOS opt-in (`backend: "gondolin"`): `bash` runs in a fresh zero-egress Linux `krun` VM over a bounded, filtered per-call copy of the workspace at `/tmp/workspace` (no `.git`, no host `readRoots`, ephemeral guest `/tmp` scratch), mounted writable unless the session is locked or a write-denied child, in which case it is a read-only snapshot; `python`/`node` remain unavailable |
 | `degraded` | not Linux (without opt-in Gondolin or when Gondolin asset checks fail), no bwrap, or the bwrap namespace probe fails | `spawnSandboxed` refuses (throws). `bash` is denied by name (it is sandbox-only), python/node are unavailable, and `host_bash` is the host shell; in the research profile `host_bash` is limited to the read-only tier |
 
 The Gondolin Python probe and snapshot helper run in isolated mode (`-I`),
@@ -761,7 +769,7 @@ order; later binds shadow earlier ones.
 | Caches | `~/.cargo/registry`, `~/.cargo/git`, `~/.nuget/packages`, `~/.npm`, plus the .NET state path `~/.dotnet/corefx` (SDK 11 creates `corefx/Runtime` for named-mutex shared memory on every startup), 1:1. In full mode with `cacheOverlays` each is a per-launch overlay (writes land in the upper layer and are discarded); otherwise read-only, and SDK 11+ `dotnet` then cannot start. |
 | Credentials | `/dev/null` over `~/.cargo/credentials` and `credentials.toml` when they exist; a sanitized copy of `~/.nuget/NuGet/NuGet.Config` (credentials and apikeys sections removed) over the original |
 | Read roots | granted host dirs, read-only, 1:1, filtered against reserved mountpoints and the workspace |
-| Workspace | at its real path: read-write, read-only, or the launcher-mounted overlay view (full mode); in reduced mode an overlay workspace degrades to read-only. A subagent child whose write/edit gate collapses to deny (an inherited `default`) always gets read-only. |
+| Workspace | at its real path: read-write, read-only, or the launcher-mounted overlay view (full mode); in reduced mode an overlay workspace degrades to read-only. A subagent child whose write/edit gate collapses to deny (an inherited `default`) always gets read-only. Under Gondolin it is a per-call copy at `/tmp/workspace`, writable unless the session is locked or the child rule applies, and discarded when the call ends. |
 | Protected paths | top-level entries (`.git` as a whole, `.pi`, `.claude`, `.agents`, `.vscode`, `skills`, `.envrc`, `AGENTS.md`, `CLAUDE.md`, ...) bound read-only when they exist; nested `AGENTS.md`, `CLAUDE.md`, `.envrc`, and `.git` entries from the scan; a worktree's common dir |
 | Secret masks | `/dev/null` over every workspace file matching a mask pattern |
 

@@ -37,11 +37,12 @@ import {
 	sha256File,
 	type GondolinAssets,
 } from "../extensions/guard/sandbox/gondolin-assets.ts";
-import { buildGondolinVmOptions, executeGondolinBash, type GondolinVmLike } from "../extensions/guard/sandbox/gondolin-run.ts";
-import { compileExceptionRegexes, stageWorkspaceSnapshot } from "../extensions/guard/sandbox/gondolin-stage.ts";
+import { buildGondolinVmOptions, createGondolinWorkspaceProvider, executeGondolinBash, type GondolinProviderModule, type GondolinVmLike, type GondolinWorkspaceMode } from "../extensions/guard/sandbox/gondolin-run.ts";
+import { compileExceptionRegexes, formatStagingNotice, stageWorkspaceSnapshot, type StageStats } from "../extensions/guard/sandbox/gondolin-stage.ts";
 import { isMaskedName } from "../extensions/guard/sandbox/spec.ts";
 import {
 	SHELL_GONDOLIN_FAILURE_HINT,
+	SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT,
 	bashToolDescription,
 	sandboxFailureHint,
 	workerToolDescription,
@@ -605,56 +606,162 @@ runpy.run_path(${JSON.stringify(realStagePy)}, run_name="__main__")
 
 // ── Policy, mode-line, and tool description alignment ─────────────────────────
 
-test("policy and mode-line reflect Gondolin bash-only read-only snapshot semantics", () => {
+test("policy, mode-line, and descriptions follow the Gondolin per-call workspace copy", () => {
 	const cwd = "/Users/dev/proj";
 	const config = mergeConfig({}, {}, cwd);
+	const policyFor = (profile: PolicyState["profile"], over: Partial<PolicyState> = {}): PolicyState => ({
+		profile,
+		config,
+		sandboxMode: "reduced",
+		sandboxBackend: "gondolin",
+		cwd,
+		workspaceLocked: false,
+		interactive: true,
+		inherited: false,
+		...over,
+	});
+	const lineFor = (over: Record<string, unknown>): string => renderGuardStateSection({
+		initialized: true,
+		inheritanceError: null,
+		teardownFailure: null,
+		profile: "default",
+		sandboxMode: "reduced",
+		sandboxBackend: "gondolin",
+		workspaceLocked: false,
+		inheritedProfile: null,
+		interactive: true,
+		bashWorkspaceReadOnly: false,
+		...over,
+	})!;
+
 	for (const profile of ALL_PROFILES) {
-		const policy: PolicyState = {
-			profile,
-			config,
-			sandboxMode: "reduced",
-			sandboxBackend: "gondolin",
-			cwd,
-			workspaceLocked: false,
-			interactive: true,
-			inherited: false,
-		};
+		const policy = policyFor(profile);
+		const raw = profile === "yolo" || profile === "unrestricted";
 		assert.equal(decide(policy, { kind: "sandboxed-exec", tool: "python", command: "1+1" }, null).action, "deny");
 		assert.equal(decide(policy, { kind: "sandboxed-exec", tool: "node", command: "1+1" }, null).action, "deny");
 		const bashAction = decide(policy, { kind: "sandboxed-exec", tool: "bash", command: "ls" }, null).action;
-		assert.equal(bashAction, profile === "yolo" || profile === "unrestricted" ? "deny" : "allow");
-		assert.equal(bashWorkspaceMode(policy), profile === "yolo" || profile === "unrestricted" ? "none" : "ro");
-
-		const line = renderGuardStateSection({
-			initialized: true,
-			inheritanceError: null,
-			teardownFailure: null,
-			profile,
-			sandboxMode: "reduced",
-			sandboxBackend: "gondolin",
-			workspaceLocked: false,
-			inheritedProfile: null,
-			interactive: true,
-			bashWorkspaceReadOnly: false,
-		})!;
-		if (profile !== "yolo" && profile !== "unrestricted") {
-			assert.match(line, /gondolin read-only workspace snapshot/);
-		}
-		if (profile === "default") {
-			assert.match(line, /cannot write to the checkout/);
-		}
+		assert.equal(bashAction, raw ? "deny" : "allow");
+		// The copy is per-call, so a writable mount cannot reach the checkout: every
+		// non-raw profile gets overlay, and the raw profiles keep no mount at all.
+		assert.equal(bashWorkspaceMode(policy), raw ? "none" : "overlay");
+		if (!raw) assert.match(lineFor({ profile }), /gondolin writable workspace copy/);
 	}
+	assert.match(lineFor({}), /sandboxed bash writes a disposable copy and cannot write the checkout/);
+	assert.match(lineFor({ interactive: false }), /still writes a disposable copy, never the checkout/);
 
-	const bashDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin" });
-	assert.match(bashDesc, /\/tmp\/workspace/);
-	assert.match(bashDesc, /read-only snapshot/);
-	assert.match(bashDesc, /git_read/);
+	// A lock and a write-denied child stay on the read-only snapshot, and the prose
+	// follows the mount rather than the backend.
+	assert.equal(bashWorkspaceMode(policyFor("default", { workspaceLocked: true })), "ro");
+	assert.match(lineFor({ workspaceLocked: true }), /workspace locked: gondolin read-only snapshot/);
+	assert.equal(bashWorkspaceMode(policyFor("default", { inherited: true, interactive: false })), "ro");
+	assert.match(lineFor({ bashWorkspaceReadOnly: true }), /gondolin read-only snapshot: writes denied without a UI/);
+	assert.match(lineFor({ bashWorkspaceReadOnly: true }), /mounts a read-only snapshot and cannot write to the checkout/);
+	assert.match(lineFor({ bashWorkspaceReadOnly: true, interactive: false }), /cannot write the read-only snapshot/);
+
+	const writableDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin" });
+	assert.match(writableDesc, /\/tmp\/workspace/);
+	assert.match(writableDesc, /writable copy/);
+	assert.match(writableDesc, /never reach the checkout/);
+	assert.match(writableDesc, /git_read/);
+
+	const readOnlyDesc = bashToolDescription("NATIVE", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin", bashWorkspaceReadOnly: true });
+	assert.match(readOnlyDesc, /read-only snapshot/);
+	assert.match(readOnlyDesc, /ask the parent session to switch to allow-edits or auto/);
 
 	const pyDesc = workerToolDescription("python", { workspace: cwd, scratch: "/tmp/s", home: "/Users/dev", sandboxBackend: "gondolin" });
 	assert.match(pyDesc, /unavailable with the opt-in Gondolin macOS backend/);
 
-	const hint = sandboxFailureHint(null, undefined, false, "gondolin");
-	assert.equal(hint, SHELL_GONDOLIN_FAILURE_HINT);
+	assert.equal(sandboxFailureHint(null, undefined, false, "gondolin"), SHELL_GONDOLIN_FAILURE_HINT);
+	assert.equal(sandboxFailureHint(null, undefined, true, "gondolin"), SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT);
+	assert.match(SHELL_GONDOLIN_FAILURE_HINT, /discarded with the copy/);
+});
+
+test("the mount provider is writable only for an explicit overlay mode", () => {
+	const calls: string[] = [];
+	class FakeReal {
+		readonly root: string;
+		constructor(root: string) { this.root = root; calls.push(`real:${root}`); }
+	}
+	class FakeReadonly {
+		readonly backend: unknown;
+		constructor(backend: unknown) { this.backend = backend; calls.push("readonly"); }
+	}
+	const mod = { RealFSProvider: FakeReal, ReadonlyProvider: FakeReadonly } as unknown as GondolinProviderModule;
+
+	const writable = createGondolinWorkspaceProvider(mod, "/staged", "overlay");
+	assert.ok(writable instanceof FakeReal);
+	assert.deepEqual(calls, ["real:/staged"]);
+
+	calls.length = 0;
+	const readOnly = createGondolinWorkspaceProvider(mod, "/staged", "ro");
+	assert.ok(readOnly instanceof FakeReadonly);
+	assert.deepEqual(calls, ["real:/staged", "readonly"]);
+});
+
+test("the staging notice follows the mount mode", () => {
+	const stats: StageStats = { files_copied: 1, bytes_copied: 10, omitted_masks: 2, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 1, duration_ms: 1 };
+	assert.match(formatStagingNotice(stats, "overlay")!, /writable copy, writes discarded when the call ends/);
+	assert.match(formatStagingNotice(stats)!, /read-only snapshot/);
+	assert.match(formatStagingNotice(stats)!, /2 secret-masked/);
+	assert.equal(formatStagingNotice({ ...stats, omitted_masks: 0, pruned_dirs: 0 }), null);
+});
+
+test("executeGondolinBash mounts the copy writable only when asked and read-only by default", async (t) => {
+	const det = gondolinDetection("/fake/py");
+	const { cwd, runtime } = makeRuntime(t, det);
+	const stagedDir = makeTempDir(t, "fake-staged-mode-");
+	const seen: GondolinWorkspaceMode[] = [];
+	let pidAlive = true;
+	const vm: GondolinVmLike = {
+		async start() {},
+		async close() { pidAlive = false; },
+		getHostPid() { return 51515; },
+		exec() { return Promise.resolve({ exitCode: 0 }); },
+	};
+	const run = (workspaceMode?: GondolinWorkspaceMode) => runtime.run(async () => true, (ctx) => executeGondolinBash({
+		command: "true",
+		cwd,
+		onData: () => {},
+		ctx,
+		assets: det.gondolin!,
+		...(workspaceMode === undefined ? {} : { workspaceMode }),
+		deps: {
+			stage: async () => ({
+				stageRoot: stagedDir,
+				stagedDir,
+				workspaceReal: cwd,
+				stats: { files_copied: 1, bytes_copied: 5, omitted_masks: 0, omitted_sensitive: 0, omitted_links: 0, omitted_specials: 0, omitted_cross_dev: 0, pruned_dirs: 0, duration_ms: 1 },
+				cleanup: () => {},
+			}),
+			createVm: async (options) => { seen.push(options.workspaceMode); pidAlive = true; return vm; },
+			isPidAlive: () => pidAlive,
+			killPid: () => { throw new Error("unexpected kill"); },
+		},
+	}));
+
+	await run("overlay");
+	await run("ro");
+	await run();
+	assert.deepEqual(seen, ["overlay", "ro", "ro"]);
+});
+
+test("disposing a writable copy never follows a guest-planted symlink", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+	const ws = makeTempDir(t, "ws-planted-link-");
+	writeFileSync(path.join(ws, "hello.txt"), "hello\n");
+	const rt = makeTempDir(t, "rt-planted-link-");
+	const canary = makeTempDir(t, "canary-planted-link-");
+	writeFileSync(path.join(canary, "secret.txt"), "CANARY\n");
+
+	const staged = await stageWorkspaceSnapshot({ workspace: ws, runtimeDir: rt, pythonPath: TEST_PYTHON! });
+	// A writable mount lets the guest create a symlink with any target, so the
+	// disposal path is where a following walk would turn one into a host read.
+	symlinkSync(canary, path.join(staged.stagedDir, "esc-host"));
+	symlinkSync("..", path.join(staged.stagedDir, "up"));
+	staged.cleanup();
+
+	assert.equal(existsSync(staged.stageRoot), false);
+	assert.deepEqual(readdirSync(canary), ["secret.txt"]);
+	assert.equal(readFileSync(path.join(canary, "secret.txt"), "utf8"), "CANARY\n");
 });
 
 // ── GuardRuntime lifecycle, cancellation, preemption, and teardown ────────────
@@ -1159,7 +1266,7 @@ test("executeGondolinBash rejects cwd outside workspace or inside pruned dir", a
 				}),
 			},
 		})),
-		/omitted from the Gondolin snapshot/,
+		/omitted from the Gondolin workspace copy/,
 	);
 	assert.equal(cleaned, true);
 });

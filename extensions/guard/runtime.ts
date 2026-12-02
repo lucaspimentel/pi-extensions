@@ -254,7 +254,9 @@ export class GuardRuntime {
 	/** Host-view audit only; overlay writes are not escaped workspace writes. */
 	async sandboxBoundary<T>(execute: () => Promise<T>, warnings: string[]): Promise<T> {
 		if (this.active) this.active.sandboxed = true;
-		// Gondolin mounts a filtered read-only snapshot, never the live checkout.
+		// Gondolin mounts a filtered per-call copy, never the live checkout, so a
+		// guest write can only ever reach that copy (a writable mount discards it
+		// with the copy), which is the bwrap overlay argument above.
 		if (this.detection.backend === "gondolin") return await execute();
 		let before: ProtectedSnapshot;
 		try { before = this.snapshot(); }

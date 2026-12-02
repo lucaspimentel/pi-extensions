@@ -264,6 +264,17 @@ test("bashWorkspaceMode and childWriteDeniesWorkspace pin the child rule", () =>
 	// Reduced mode degrades a research overlay but never invents rw for a child.
 	assert.equal(bashWorkspaceMode(makePolicy({ profile: "research", inherited: true, interactive: false, sandboxMode: "reduced" })), "ro");
 	assert.equal(bashWorkspaceMode(makePolicy({ inherited: true, interactive: false, sandboxMode: "reduced" })), "ro");
+	// Gondolin mounts a fresh copy per call, so a writable mount cannot reach the
+	// checkout and the reduced-mode degradation (no launcher, so no overlayfs)
+	// does not apply: every non-raw profile gets overlay, a lock or a write-denied
+	// child still gets ro, and the raw profiles keep no sandbox workspace.
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin" })), "overlay");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", profile: "research" })), "overlay");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", profile: "allow-edits" })), "overlay");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", sandboxMode: "reduced" })), "overlay");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", profile: "yolo" })), "none");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", inherited: true, interactive: false })), "ro");
+	assert.equal(bashWorkspaceMode(makePolicy({ sandboxBackend: "gondolin", workspaceLocked: true })), "ro");
 	// The workspace lock still wins, and renders on the sandbox clause.
 	assert.equal(bashWorkspaceMode(makePolicy({ inherited: true, interactive: false, workspaceLocked: true })), "ro");
 	// decideLocalWrite keeps returning the raw prompt; resolveDecision collapses it.
@@ -288,10 +299,12 @@ test("bashWorkspaceMode and childWriteDeniesWorkspace pin the child rule", () =>
 			for (const interactive of [false, true]) {
 				for (const workspaceLocked of [false, true]) {
 					for (const sandboxMode of ["full", "reduced", "degraded"] as const) {
-						const p = makePolicy({ profile, inherited, interactive, workspaceLocked, sandboxMode });
-						if (!childWriteDeniesWorkspace(p)) continue;
-						assert.equal(inherited, true, "only an inherited session can trigger the child rule");
-						assert.equal(bashWorkspaceMode(p), "ro", `${profile}/inherited=${inherited}/interactive=${interactive}/locked=${workspaceLocked}/${sandboxMode}`);
+						for (const sandboxBackend of [undefined, "gondolin"] as const) {
+							const p = makePolicy({ profile, inherited, interactive, workspaceLocked, sandboxMode, sandboxBackend });
+							if (!childWriteDeniesWorkspace(p)) continue;
+							assert.equal(inherited, true, "only an inherited session can trigger the child rule");
+							assert.equal(bashWorkspaceMode(p), "ro", `${sandboxBackend ?? "bwrap"}/${profile}/inherited=${inherited}/interactive=${interactive}/locked=${workspaceLocked}/${sandboxMode}`);
+						}
 					}
 				}
 			}

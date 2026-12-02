@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Descriptor-relative read-only workspace snapshot stager for guard Gondolin."""
+"""Descriptor-relative workspace copy stager for guard Gondolin.
+
+The copy is built here and never writes the live checkout; whether the guest
+mounts it writable is decided by the caller.
+"""
 
 import json
 import os

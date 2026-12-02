@@ -1,6 +1,7 @@
 /**
  * TypeScript wrapper around `gondolin-stage.py` for descriptor-relative,
- * bounded, filtered read-only workspace snapshots.
+ * bounded, filtered workspace copies. The mount mode decides whether the copy
+ * is mounted writable; staging itself never writes the live checkout.
  */
 
 import { spawn } from "node:child_process";
@@ -9,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PYTHON3_PATH } from "./gondolin-assets.ts";
+import type { GondolinWorkspaceMode } from "./gondolin-run.ts";
 import { effectivePruneNames } from "./scan.ts";
 import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, patternToRegexSource } from "./spec.ts";
 import { isWithin, sensitiveHostPaths } from "./host-paths.ts";
@@ -75,7 +77,7 @@ export function compileExceptionRegexes(exceptions: readonly string[]): string[]
 	return exceptions.map((e) => patternToRegexSource(e.normalize("NFC"), false));
 }
 
-export function formatStagingNotice(stats: StageStats): string | null {
+export function formatStagingNotice(stats: StageStats, workspaceMode: GondolinWorkspaceMode = "ro"): string | null {
 	const parts: string[] = [];
 	if (stats.pruned_dirs > 0) parts.push(`${stats.pruned_dirs} pruned/.git`);
 	if (stats.omitted_masks > 0) parts.push(`${stats.omitted_masks} secret-masked`);
@@ -84,7 +86,8 @@ export function formatStagingNotice(stats: StageStats): string | null {
 	if (stats.omitted_specials > 0) parts.push(`${stats.omitted_specials} special`);
 	if (stats.omitted_cross_dev > 0) parts.push(`${stats.omitted_cross_dev} cross-filesystem`);
 	if (parts.length === 0) return null;
-	return `Guard Gondolin snapshot omitted ${parts.join(", ")} entry/entries (read-only snapshot; use git_read for git state).`;
+	const mount = workspaceMode === "overlay" ? "writable copy, writes discarded when the call ends" : "read-only snapshot";
+	return `Guard Gondolin workspace copy omitted ${parts.join(", ")} entry/entries (${mount}; use git_read for git state).`;
 }
 
 export async function stageWorkspaceSnapshot(options: StageOptions): Promise<StagedSnapshot> {

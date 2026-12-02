@@ -2,7 +2,8 @@
  * Opt-in Gondolin VM execution for guard's `bash` tool on Darwin arm64.
  *
  * One fresh VM per call:
- *   - Stages a bounded, filtered, read-only workspace snapshot under `/tmp/workspace`
+ *   - Stages a bounded, filtered workspace copy under `/tmp/workspace`, mounted
+ *     writable (writes are discarded with the copy) or read-only per policy
  *   - Boots `krun` with virtio-net (`netEnabled: true`, disabling `libkrun` TSI)
  *     plus deny-all HTTP hooks, WebSockets disabled, synthetic DNS, `rootfs: { mode: "readonly" }`,
  *     minimal sanitized env, and native guest `/tmp` scratch
@@ -23,6 +24,29 @@ import type { ExecutionContext } from "../runtime.ts";
 
 export const GUEST_WORKSPACE_MOUNT = "/tmp/workspace";
 const TEARDOWN_TIMEOUT_MS = 5_000;
+
+/**
+ * How one call mounts the staged workspace copy: `overlay` is a writable copy
+ * whose writes are discarded with it (the bwrap overlay semantics), `ro` is the
+ * read-only snapshot. Any other value fails closed to `ro`.
+ */
+export type GondolinWorkspaceMode = "overlay" | "ro";
+
+/** The provider surface this file needs, so a test can pass a fake module. */
+export interface GondolinProviderModule {
+	RealFSProvider: new (rootPath: string) => unknown;
+	ReadonlyProvider: new (backend: unknown) => unknown;
+}
+
+/**
+ * The mount provider for one call. Only an explicit `overlay` gets the writable
+ * provider, so a missing or unexpected mode can never mount the copy writable.
+ */
+export function createGondolinWorkspaceProvider(mod: GondolinProviderModule, stagedDir: string, workspaceMode: GondolinWorkspaceMode): unknown {
+	const base = new mod.RealFSProvider(stagedDir);
+	return workspaceMode === "overlay" ? base : new mod.ReadonlyProvider(base);
+}
+
 const PID_POLL_INTERVAL_MS = 25;
 const PID_EXIT_WAIT_MS = 2_000;
 const MAX_STREAM_OUTPUT_BYTES = 64 * 1024 * 1024;
@@ -42,6 +66,7 @@ export interface GondolinExecDeps {
 		stagedDir: string;
 		assets: GondolinAssets;
 		env: Record<string, string>;
+		workspaceMode: GondolinWorkspaceMode;
 	}) => Promise<GondolinVmLike>;
 	isPidAlive?: (pid: number) => boolean;
 	killPid?: (pid: number, signal: NodeJS.Signals) => void;
@@ -56,6 +81,8 @@ export interface GondolinExecRequest {
 	onData: (data: Buffer) => void;
 	ctx: ExecutionContext;
 	assets: GondolinAssets;
+	/** Defaults to `ro`, so an omitted mode can never mount the copy writable. */
+	workspaceMode?: GondolinWorkspaceMode;
 	deps?: GondolinExecDeps;
 }
 
@@ -126,10 +153,11 @@ async function defaultCreateVm(options: {
 	stagedDir: string;
 	assets: GondolinAssets;
 	env: Record<string, string>;
+	workspaceMode: GondolinWorkspaceMode;
 }): Promise<GondolinVmLike> {
 	// Dynamic import keeps Linux and default macOS runs free of gondolin loading.
 	const mod = await import("@earendil-works/gondolin");
-	const provider = new mod.ReadonlyProvider(new mod.RealFSProvider(options.stagedDir));
+	const provider = createGondolinWorkspaceProvider(mod, options.stagedDir, options.workspaceMode);
 	const { httpHooks } = mod.createHttpHooks({
 		allowedHosts: [],
 		isRequestAllowed: () => false,
@@ -168,7 +196,7 @@ export function resolveGuestCwd(workspace: string, cwd: string): { workspaceReal
 }
 
 export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ exitCode: number }> {
-	const { command, cwd, timeout, onData, ctx, assets, deps } = req;
+	const { command, cwd, timeout, onData, ctx, assets, deps, workspaceMode = "ro" } = req;
 	const stageFn = deps?.stage ?? stageWorkspaceSnapshot;
 	const createVmFn = deps?.createVm ?? defaultCreateVm;
 	const teardownTimeoutMs = deps?.teardownTimeoutMs ?? TEARDOWN_TIMEOUT_MS;
@@ -314,14 +342,14 @@ export async function executeGondolinBash(req: GondolinExecRequest): Promise<{ e
 
 		const stagedCwd = relCwd ? path.join(staged.stagedDir, relCwd) : staged.stagedDir;
 		if (!existsSync(stagedCwd) || !statSync(stagedCwd).isDirectory()) {
-			throw new Error(`guard: cwd (${cwd}) was omitted from the Gondolin snapshot (pruned or non-regular directory)`);
+			throw new Error(`guard: cwd (${cwd}) was omitted from the Gondolin workspace copy (pruned or non-regular directory)`);
 		}
 
-		const notice = formatStagingNotice(staged.stats);
+		const notice = formatStagingNotice(staged.stats, workspaceMode);
 		if (notice) ctx.warnings.push(notice);
 
 		const guestEnv = buildGuestEnv();
-		vmCreationPromise = createVmFn({ stagedDir: staged.stagedDir, assets, env: guestEnv });
+		vmCreationPromise = createVmFn({ stagedDir: staged.stagedDir, assets, env: guestEnv, workspaceMode });
 		vm = await Promise.race([vmCreationPromise, teardownFailure]);
 		if (stopRequested || ctx.signal.aborted) throw new Error("aborted");
 

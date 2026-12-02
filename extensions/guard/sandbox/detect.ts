@@ -243,7 +243,7 @@ export function detectSandboxMode(options: DetectOptions = {}): SandboxDetection
 					mode: "reduced",
 					backend: "gondolin",
 					gondolin: probed.assets,
-					diagnostics: ["Gondolin macOS VM active (bash only; read-only workspace snapshot; python/node unavailable)."],
+					diagnostics: ["Gondolin macOS VM active (bash only; per-call workspace copy, writable unless locked or write-denied; python/node unavailable)."],
 					bwrapPath: null,
 					launcherPath: null,
 					prlimitPath: null,

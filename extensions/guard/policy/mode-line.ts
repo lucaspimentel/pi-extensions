@@ -111,7 +111,8 @@ function sandboxClause(input: GuardStateSectionInput): string | null {
 	if (raw) return "sandbox none (tools run raw)";
 	if (input.sandboxBackend === "gondolin") {
 		if (input.workspaceLocked) return "sandbox reduced (workspace locked: gondolin read-only snapshot)";
-		return "sandbox reduced (gondolin read-only workspace snapshot; workers unavailable)";
+		if (input.bashWorkspaceReadOnly) return "sandbox reduced (gondolin read-only snapshot: writes denied without a UI; workers unavailable)";
+		return "sandbox reduced (gondolin writable workspace copy; writes discarded; workers unavailable)";
 	}
 	if (input.workspaceLocked) return `sandbox ${mode} (workspace locked: read-only)`;
 	if (input.bashWorkspaceReadOnly) return `sandbox ${mode} (workspace read-only: writes denied without a UI)`;
@@ -155,11 +156,18 @@ function writesClause(input: GuardStateSectionInput): string | null {
 		case "prompt":
 			// The prompt cell is a barrier only for the file tools: sandboxed bash
 			// writes the workspace directly unless the session is a child whose
-			// workspace is read-only or Gondolin mounts a read-only snapshot.
+			// workspace is read-only, or Gondolin mounts a per-call copy (read-only
+			// for a locked session or a write-denied child, otherwise writable and
+			// discarded, so it reaches neither the checkout nor a later call).
 			if (input.sandboxBackend === "gondolin") {
+				if (input.bashWorkspaceReadOnly) {
+					return input.interactive
+						? "writes prompted (in-root or not); sandboxed bash mounts a read-only snapshot and cannot write to the checkout"
+						: "writes denied (no UI, so prompts collapse, and sandboxed bash cannot write the read-only snapshot)";
+				}
 				return input.interactive
-					? "writes prompted (in-root or not); sandboxed bash mounts a read-only snapshot and cannot write to the checkout"
-					: "writes denied (no UI, so prompts collapse, and sandboxed bash cannot write the read-only snapshot)";
+					? "writes prompted (in-root or not); sandboxed bash writes a disposable copy and cannot write the checkout"
+					: "writes denied (no UI, so prompts collapse, but sandboxed bash still writes a disposable copy, never the checkout)";
 			}
 			if (!input.interactive) {
 				return input.bashWorkspaceReadOnly

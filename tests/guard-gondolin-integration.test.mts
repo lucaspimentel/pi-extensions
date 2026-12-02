@@ -6,9 +6,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as http from "node:http";
 import {
+	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
+	readdirSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -33,7 +36,7 @@ function makeTempDir(t: TestContext, prefix = "guard-gondolin-int-"): string {
 	return dir;
 }
 
-test("Gondolin live macOS VM enforces read-only snapshot, secret omissions, no network, and clean teardown", { skip: ENABLED ? false : "requires darwin arm64 with PI_GUARD_GONDOLIN=1" }, async (t) => {
+test("Gondolin live macOS VM mounts a writable per-call copy, omits secrets, has no network, and tears down cleanly", { skip: ENABLED ? false : "requires darwin arm64 with PI_GUARD_GONDOLIN=1" }, async (t) => {
 	resetSandboxDetection();
 	const detStarted = Date.now();
 	const detection = detectSandboxMode({ env: { ...process.env, PI_GUARD_GONDOLIN: "1" } });
@@ -107,7 +110,21 @@ test("Gondolin live macOS VM enforces read-only snapshot, secret omissions, no n
 		"cat .env.example",
 		"./run.sh",
 		"for p in .env .ENV sub/.env.local sub/cert.PEM .git sym.txt hard.txt pipe.fifo; do if [ -e \"$p\" ]; then echo \"LEAK:$p\"; fi; done",
-		"touch new.txt 2>/dev/null && echo WROTE_WS || echo RO_WS",
+		// A writable copy: builds, formatters and test runs land here and are
+		// discarded with the copy, never in the checkout.
+		"mkdir -p out/nested && echo from-guest > out/from-guest.txt && echo appended >> hello.txt && mv out/from-guest.txt out/renamed.txt && rm -f run.sh && echo WROTE_WS",
+		"cat out/renamed.txt hello.txt",
+		"ls out",
+		// Escape probes: `..` and absolute paths leave the mount into the guest's
+		// own /tmp or the read-only rootfs, and a planted host symlink is unusable.
+		"printf 'x\\n' > ../pwn-parent.txt; echo \"PARENT_RC:$?\"",
+		"printf 'x\\n' > /tmp/workspace/../pwn-abs.txt; echo \"ABS_RC:$?\"",
+		"ls .. | tr '\\n' ' '; echo",
+		`ln -s ${outside} esc-host; printf 'x\\n' > esc-host/pwn-link.txt; echo \"LINK_RC:$?\"`,
+		"ln -s .. up; printf 'x\\n' > up/pwn-up.txt; echo \"UPLINK_RC:$?\"",
+		"ln -s sub in-esc; printf 'x\\n' > in-esc/pwn-in.txt; echo \"INLINK_RC:$?\"",
+		"{ ln /etc/hosts stolen-hosts; echo \"HARDLINK_RC:$?\"; } 2>&1",
+		"ls in-esc | tr '\\n' ' '; echo",
 		"echo gondolin-scratch-test > /tmp/gondolin-scratch-test && cat /tmp/gondolin-scratch-test",
 		"echo \"CANARY:${PI_TEST_HOST_CANARY:-unset}\"",
 		"node -e 'fetch(\"http://1.1.1.1\", { signal: AbortSignal.timeout(2000) }).then(r=>console.log(\"HTTP_\"+r.status),()=>console.log(\"HTTP_ERR\"))'",
@@ -127,8 +144,35 @@ test("Gondolin live macOS VM enforces read-only snapshot, secret omissions, no n
 	assert.match(res.output, /EXAMPLE=ok/);
 	assert.match(res.output, /script-ran/);
 	assert.doesNotMatch(res.output, /LEAK:/);
-	assert.doesNotMatch(res.output, /WROTE_WS/);
-	assert.match(res.output, /RO_WS/);
+	// The writable copy accepts the whole write set, in-guest only.
+	assert.match(res.output, /WROTE_WS/);
+	assert.match(res.output, /from-guest/);
+	assert.match(res.output, /appended/);
+	assert.match(res.output, /renamed\.txt/);
+	// `..` from the mount is the guest's own /tmp, never the host's parent dir.
+	assert.match(res.output, /PARENT_RC:0/);
+	assert.match(res.output, /ABS_RC:0/);
+	assert.match(res.output, /pwn-parent\.txt/);
+	// A host-pointing symlink can be created but not used, and an in-root one works.
+	assert.match(res.output, /LINK_RC:[1-9]/);
+	// `up` is the guest's /tmp, so that write is guest-local too.
+	assert.match(res.output, /UPLINK_RC:0/);
+	// An in-root symlink still works, so containment is not a blanket refusal.
+	assert.match(res.output, /INLINK_RC:0/);
+	assert.match(res.output, /pwn-in\.txt/);
+	// A hardlink out of the mount is refused by the filesystem boundary.
+	assert.match(res.output, /Cross-device link/);
+	assert.match(res.output, /HARDLINK_RC:[1-9]/);
+	assert.equal(existsSync(path.join(outside, "pwn-link.txt")), false);
+	// Nothing escaped next to the staged copy either.
+	assert.deepEqual(readdirSync(base).filter((name) => name.startsWith("pwn-")), []);
+	// The checkout and the outside canary are untouched, and nothing survives
+	// the call: the copy is fresh per call.
+	assert.equal(readFileSync(path.join(ws, "hello.txt"), "utf8"), "hello-from-ws\n");
+	assert.equal(existsSync(path.join(ws, "out")), false);
+	assert.equal(existsSync(path.join(ws, "run.sh")), true);
+	assert.deepEqual(readdirSync(outside).sort(), ["outside.txt"]);
+	assert.equal(readFileSync(path.join(outside, "outside.txt"), "utf8"), "OUTSIDE-SECRET");
 	assert.match(res.output, /gondolin-scratch-test/);
 	assert.match(res.output, /CANARY:unset/);
 	assert.match(res.output, /HTTP_(403|ERR)/);
@@ -140,6 +184,29 @@ test("Gondolin live macOS VM enforces read-only snapshot, secret omissions, no n
 	assert.match(res.output, /UDP_DONE/);
 	assert.equal(hostHits.length, 0, "host server must never be reached");
 	assert.ok(res.warnings.some((w) => w.includes("omitted")));
+
+	const second = await runCmd("cat out/renamed.txt 2>/dev/null; cat hello.txt; ls | tr '\\n' ' '");
+	assert.equal(second.exitCode, 0, second.output);
+	assert.doesNotMatch(second.output, /renamed/);
+	assert.doesNotMatch(second.output, /appended/);
+	assert.match(second.output, /hello-from-ws/);
+	assert.match(second.output, /run\.sh/);
+
+	// A locked session gets the read-only snapshot instead: the same write fails.
+	const lockedRuntime = new GuardRuntime({
+		policy: { ...policy, workspaceLocked: true },
+		detection,
+		runtimeRoot: path.join(base, "rt-locked"),
+	});
+	t.after(async () => { await lockedRuntime.dispose().catch(() => {}); });
+	const lockedChunks: Buffer[] = [];
+	const locked = await lockedRuntime.run(async () => true, (ctx) => lockedRuntime.sandboxBoundary(async () => {
+		const ops = createGuardShellOperations(ctx, false);
+		return await ops.exec("cat hello.txt; touch locked.txt 2>/dev/null && echo WROTE || echo RO_MOUNT", ws, { onData: (d) => lockedChunks.push(d), timeout: 30 });
+	}, ctx.warnings));
+	assert.equal(locked.result.exitCode, 0, lockedChunks.length ? Buffer.concat(lockedChunks).toString("utf8") : "no output");
+	assert.match(Buffer.concat(lockedChunks).toString("utf8"), /hello-from-ws/);
+	assert.match(Buffer.concat(lockedChunks).toString("utf8"), /RO_MOUNT/);
 
 	const nz = await runCmd("echo err-line >&2; exit 7");
 	assert.equal(nz.exitCode, 7);

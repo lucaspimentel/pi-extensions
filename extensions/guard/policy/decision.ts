@@ -872,10 +872,23 @@ export function childWriteDeniesWorkspace(policy: PolicyState): boolean {
  * effectiveWorkspaceMode: their worker-lifetime overlay already prevents
  * workspace writes from reaching the host, so `ro` there would only turn
  * discarded writes into EROFS failures.
+ *
+ * Gondolin resolves the profile intent itself rather than reusing
+ * effectiveWorkspaceMode. It mounts a fresh per-call copy of the workspace, so a
+ * writable mount cannot reach the checkout and carries overlay semantics: every
+ * profile whose bwrap counterpart is `rw` or `overlay` gets `overlay`, and the
+ * writes are discarded with the copy. effectiveWorkspaceMode's reduced-mode
+ * degradation exists because a reduced bwrap run has no launcher to mount
+ * overlayfs, which does not apply to a provider over a copy. A locked session
+ * and a write-denied child keep `ro`, and the raw profiles stay `none`.
  */
 export function bashWorkspaceMode(policy: PolicyState): WorkspaceMode | "none" {
+	if (policy.sandboxBackend === "gondolin") {
+		if (policy.workspaceLocked) return "ro";
+		if (policy.profile === "yolo" || policy.profile === "unrestricted") return "none";
+		return childWriteDeniesWorkspace(policy) ? "ro" : "overlay";
+	}
 	const mode = effectiveWorkspaceMode(policy);
-	if (mode !== "none" && policy.sandboxBackend === "gondolin") return "ro";
 	return mode === "rw" && childWriteDeniesWorkspace(policy) ? "ro" : mode;
 }
 

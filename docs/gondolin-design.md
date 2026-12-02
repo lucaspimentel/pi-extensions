@@ -1,15 +1,16 @@
 # Guard Gondolin backend: a macOS VM sandbox for `bash`
 
 Status: **phase 1 (opt-in `bash`) implemented and merged** (`4c7c91d`, PR #14,
-2026-12-01). Only the "Phase 1" sections below are settled contract. Everything
-under "Phase 2" and "Cross-cutting decisions" is a proposal: options and
-trade-offs recorded so the work can be decided later, not constraints to hold
-code to. Phase 1's settled record lives in `docs/guard-design.md` (the "Opt-in
-Darwin arm64 Gondolin backend for `bash`" row) and
-`extensions/guard/README.md` (runtime modes and sandbox file table); this
-document restates them and adds the unbuilt work, and does not supersede them.
-Phase 2 remains open: the 2026-12-02 workspace-mount spikes recorded under
-workstream 1 are evidence for a decision, not a landed change.
+2026-12-01), and **workstream 1 (the writable per-call workspace copy)
+implemented 2026-12-02**, so the "Phase 1" sections below describe the backend
+as it stands today with that change folded in. Everything else under "Phase 2"
+and "Cross-cutting decisions" is a proposal: options and trade-offs recorded so
+the work can be decided later, not constraints to hold code to. The settled
+record lives in `docs/guard-design.md` (the "Opt-in Darwin arm64 Gondolin
+backend for `bash`" row and the "Gondolin writable workspace copy, workstream
+1" row) and `extensions/guard/README.md` (runtime modes and sandbox file table);
+this document restates them and adds the unbuilt work, and does not supersede
+them.
 
 ## Problem
 
@@ -42,9 +43,12 @@ VM is the execution mechanism only; it is never the authorization layer.
 - Reported as `mode: "reduced"` with `backend: "gondolin"`, not as a new mode
   (`detect.ts:38-44`). `bash` only; `python`/`node` are denied
   (`extensions/guard/policy/decision.ts:765`, `extensions/guard/runtime.ts:281`).
-- One fresh VM per `bash` call. Workspace is a bounded, filtered, read-only
-  *snapshot copy* mounted at `/tmp/workspace`
-  (`extensions/guard/sandbox/gondolin-run.ts:24`), never the live checkout.
+- One fresh VM per `bash` call. The workspace is a bounded, filtered *copy*
+  mounted at `/tmp/workspace` (`extensions/guard/sandbox/gondolin-run.ts:24`),
+  never the live checkout. It is mounted writable and discarded when the call
+  ends, except for a locked session or a write-denied child, which get a
+  read-only snapshot (`gondolin-run.ts:132`,
+  `extensions/guard/policy/decision.ts:868-880`; workstream 1).
 - Guest scratch is native guest tmpfs; host environment is not forwarded
   (`gondolin-run.ts:147`).
 - Zero egress: `netEnabled: true` plus deny-all `httpHooks`,
@@ -84,11 +88,15 @@ VM is the execution mechanism only; it is never the authorization layer.
   (`extensions/guard/sandbox/gondolin-run.ts:170` and on). A teardown failure is
   latched and every later call rejects with it
   (`extensions/guard/runtime.ts:102`, `extensions/guard/runtime.ts:365`).
-- Overlay requests cannot create write-through: `bashWorkspaceMode` forces `ro`
-  under Gondolin regardless of profile
-  (`extensions/guard/policy/decision.ts:878`), and host-side boundary auditing
-  is skipped because a read-only copy cannot produce an escaped workspace write
-  (`extensions/guard/runtime.ts:258`).
+- A writable mount cannot reach the checkout: `bashWorkspaceMode` returns
+  `overlay` for every profile whose bwrap counterpart is writable and `ro` for a
+  locked session or a write-denied child
+  (`extensions/guard/policy/decision.ts:868-880`),
+  `createGondolinWorkspaceProvider` skips the read-only wrapper only for an
+  explicit `overlay` (`gondolin-run.ts:132`), and host-side boundary auditing
+  stays skipped because the guest can only ever write the per-call copy
+  (`extensions/guard/runtime.ts:257`). Provider containment against escaping
+  paths is asserted by `tests/guard-gondolin-provider.test.mts`.
 
 ### Evidence
 
@@ -122,11 +130,21 @@ VM is the execution mechanism only; it is never the authorization layer.
 - Snapshot cost scales with tree size. Only a metadata estimate exists for this
   repository (~251 regular files / 4.7 MB); no large-repository staging
   benchmark has been run.
-- Because it is a copy, source edits appear only on the next `bash` call, and
-  in-guest writes never reach the checkout.
+- Because it is a copy, host source edits appear only on the next `bash` call,
+  and in-guest writes are discarded when the call ends: they never reach the
+  checkout, and nothing an in-sandbox build produces survives the call.
+- Nothing bounds what a guest writes into the copy. The staging caps bound the
+  copy in, and the call timeout plus per-call disposal bound the rest; a write
+  quota is deferred (workstream 1).
+- A guest can plant host-pointing symlinks inside the copy. Nothing in guard
+  follows them (disposal is verified not to), but any later step that walks or
+  copies the copy must resolve with nofollow semantics (workstream 1).
 - The live integration suite self-skips unless opted in on Darwin arm64, and CI
   runs only on `ubuntu-latest` (Node 22 and 26), so the live suite never runs
   there and the Linux side of the new paths is covered only by the unit suite.
+  The provider-level containment probes need no VM and run wherever the
+  optional dependency installs (plain `npm ci` on Linux included), but they have
+  only been exercised on Darwin arm64 so far.
 - The `TODO.md` entry for this work now reads as phase 2 only ("Gondolin VM
   backend, phase 2") and points here for the open scope. The comparisons it
   originally asked for are spread across the phase-1 sections and the phase-2
@@ -137,16 +155,18 @@ VM is the execution mechanism only; it is never the authorization layer.
 ## Phase 2 (open): candidate workstreams
 
 Each item below names what is missing relative to the bubblewrap backend, the
-options, and the decision required. None are decided; ordering is a judgment,
-not a plan.
+options, and the decision required. Except where an item is marked implemented,
+none are decided; ordering is a judgment, not a plan.
 
 ### 1. Write-through builds (workspace overlays)
+
+**Implemented 2026-12-02.** What remains is listed at the end of this section.
 
 bwrap runs `bash` with a workspace overlay in `full` mode
 (`extensions/guard/sandbox/run.ts:271`, `extensions/guard/sandbox/bwrap.ts:188`),
 so in-sandbox writes land in a per-launch overlay. Under Gondolin v1 the
-workspace is `ro` (`extensions/guard/policy/decision.ts:878`), which means no
-`dotnet build`, no test run that writes artifacts, and no formatter.
+workspace was `ro` (`extensions/guard/policy/decision.ts:868-880`), which ruled
+out `dotnet build`, a test run that writes artifacts, and any formatter.
 
 Spiked 2026-12-02 on the reference host (Gondolin 0.14.0, darwin arm64, using
 guard's real staging path and VM options): the mount is writable by dropping the
@@ -192,12 +212,16 @@ Two behaviors to carry forward rather than rediscover:
   audit pass written as a following copy turns a planted link into an arbitrary
   host read.
 
-Open decisions: whether writes ever promote to the checkout at all (bwrap does
-not); which profiles get a writable Gondolin workspace
-(`extensions/guard/README.md:392` has the sandbox workspace column as "overlay
-(ro unless full mode)"); and whether a writable layer is per-call or
-per-session (workstream 5). A writable copy buys mutating commands that run, not
-artifacts that persist.
+Decided 2026-12-02: the layer is per-call, nothing is promoted to the checkout in
+this landing, and every non-raw profile gets the writable copy while a locked
+session and a write-denied child keep the read-only snapshot
+(`extensions/guard/README.md:392`'s sandbox workspace column still describes
+bwrap; the Gondolin footnote below the profile table states this mapping).
+
+Still open here: whether writes ever promote into the checkout (bwrap does not),
+which is the only variant that needs workstream 8; whether a per-session copy is
+worth its lifecycle cost (workstream 5); and a write quota for the copy. A
+writable copy buys mutating commands that run, not artifacts that persist.
 
 ### 2. Host `readRoots` and grants
 
