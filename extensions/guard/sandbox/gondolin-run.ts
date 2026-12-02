@@ -33,10 +33,7 @@ const TEARDOWN_TIMEOUT_MS = 5_000;
 export type GondolinWorkspaceMode = "overlay" | "ro";
 
 /** The provider surface this file needs, so a test can pass a fake module. */
-export interface GondolinProviderModule {
-	RealFSProvider: new (rootPath: string) => unknown;
-	ReadonlyProvider: new (backend: unknown) => unknown;
-}
+export type GondolinProviderModule = Pick<typeof import("@earendil-works/gondolin"), "RealFSProvider" | "ReadonlyProvider">;
 
 /**
  * The mount provider for one call. Only an explicit `overlay` gets the writable
