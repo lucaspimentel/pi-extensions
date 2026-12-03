@@ -66,6 +66,14 @@ function findTestPython(): string | null {
 }
 
 const TEST_PYTHON = findTestPython();
+const stageProbe = TEST_PYTHON ? spawnSync(TEST_PYTHON, ["-I", "-c", "import os; assert hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd"], { timeout: 5_000 }) : null;
+if (stageProbe && (stageProbe.error || (stageProbe.status !== 0 && process.platform !== "win32"))) {
+	throw new Error(`Python POSIX staging capability probe failed: ${stageProbe.error ?? stageProbe.stderr?.toString()}`);
+}
+const POSIX_STAGE_SKIP = !TEST_PYTHON ? "python3 unavailable" :
+	stageProbe?.status === 0 ? false : "Python lacks POSIX descriptor-relative filesystem operations";
+const POSIX_MODE_SKIP = !TEST_PYTHON ? "python3 unavailable" :
+	process.platform === "win32" ? "POSIX ownership and permission modes unavailable" : false;
 
 function sha256Text(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
@@ -216,7 +224,7 @@ test("Python probe ignores hostile PYTHONPATH startup modules", { skip: TEST_PYT
 	}
 });
 
-test("Python snapshot helper ignores hostile PYTHONPATH modules", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("Python snapshot helper ignores hostile PYTHONPATH modules", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-python-stage-isolation-");
 	const ws = path.join(base, "ws");
 	const rt = path.join(base, "rt");
@@ -242,7 +250,7 @@ test("probePython3 avoids CLT shim when xcode-select fails", () => {
 	if (!res.ok) assert.match(res.diagnostic, /Command Line Tools/);
 });
 
-test("resolveAndVerifyGondolinAssets clones to private 0700 dir, pins hashes, and ignores ambient GONDOLIN_*", { skip: TEST_PYTHON ? false : "python3 unavailable" }, (t) => {
+test("resolveAndVerifyGondolinAssets clones to private 0700 dir, pins hashes, and ignores ambient GONDOLIN_*", { skip: POSIX_MODE_SKIP }, (t) => {
 	const f = makeFakeGondolinFixture(t);
 	const bogusDir = makeTempDir(t, "bogus-gondolin-");
 	const ok = resolveAndVerifyGondolinAssets({
@@ -306,7 +314,7 @@ test("resolveAndVerifyGondolinAssets clones to private 0700 dir, pins hashes, an
 	if (!badImage.ok) assert.match(badImage.diagnostic, /SHA-256/);
 });
 
-test("failed image validation removes temporary image copies", { skip: TEST_PYTHON ? false : "python3 unavailable" }, (t) => {
+test("failed image validation removes temporary image copies", { skip: POSIX_MODE_SKIP }, (t) => {
 	for (const failure of ["missing", "non-regular", "digest"]) {
 		const f = makeFakeGondolinFixture(t);
 		const asset = path.join(f.imageSourceDir, "rootfs.ext4");
@@ -356,7 +364,7 @@ test("detectSandboxMode honours the config switch and still honours the env var"
 
 // ── Descriptor-relative snapshot staging ──────────────────────────────────────
 
-test("stageWorkspaceSnapshot omits secrets (case + NFC), links, specials, and .git/pruned dirs", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("stageWorkspaceSnapshot omits secrets (case + NFC), links, specials, and .git/pruned dirs", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-stage-test-");
 	const ws = path.join(base, "ws");
 	const outside = path.join(base, "outside");
@@ -415,7 +423,7 @@ test("stageWorkspaceSnapshot omits secrets (case + NFC), links, specials, and .g
 	assert.equal(existsSync(staged.stageRoot), false);
 });
 
-test("staging excludes sensitive host descendants and rejects sensitive roots", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("staging excludes sensitive host descendants and rejects sensitive roots", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-stage-sensitive-");
 	const home = path.join(base, "home");
 	const rt = path.join(base, "rt");
@@ -448,7 +456,7 @@ test("staging excludes sensitive host descendants and rejects sensitive roots", 
 	await assert.rejects(stageWorkspaceSnapshot({ workspace: path.join(home, ".AWS"), homePath: home, runtimeDir: rt, pythonPath: TEST_PYTHON!, caseInsensitive: true }), /sensitive host location/);
 });
 
-test("staging omits a sensitive directory renamed after identity capture", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("staging omits a sensitive directory renamed after identity capture", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-stage-sensitive-rename-");
 	const home = path.join(base, "home");
 	const rt = path.join(base, "rt");
@@ -477,7 +485,7 @@ runpy.run_path(${JSON.stringify(path.resolve("extensions/guard/sandbox/gondolin-
 	staged.cleanup();
 });
 
-test("TS spec mask semantics match staged snapshot omissions", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("TS spec mask semantics match staged snapshot omissions", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-mask-parity-");
 	const ws = path.join(base, "ws");
 	const rt = path.join(base, "rt");
@@ -509,7 +517,7 @@ test("TS spec mask semantics match staged snapshot omissions", { skip: TEST_PYTH
 	stagedCase.cleanup();
 });
 
-test("literal asterisks in mask exceptions do not expose .env", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("literal asterisks in mask exceptions do not expose .env", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const exception = new RegExp(compileExceptionRegexes([".env.*"])[0]);
 	assert.equal(exception.test(".env.*"), true);
 	assert.equal(exception.test(".env"), false);
@@ -532,7 +540,7 @@ test("literal asterisks in mask exceptions do not expose .env", { skip: TEST_PYT
 	staged.cleanup();
 });
 
-test("stageWorkspaceSnapshot enforces byte, file-count, depth, and timeout caps without publishing", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("stageWorkspaceSnapshot enforces byte, file-count, depth, and timeout caps without publishing", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-stage-bounds-");
 	const ws = path.join(base, "ws");
 	const rt = path.join(base, "rt");
@@ -564,7 +572,7 @@ test("stageWorkspaceSnapshot enforces byte, file-count, depth, and timeout caps 
 	);
 });
 
-test("stageWorkspaceSnapshot rejects workspace root swap and file-to-FIFO swap before publication", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("stageWorkspaceSnapshot rejects workspace root swap and file-to-FIFO swap before publication", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const base = makeTempDir(t, "guard-stage-swap-");
 	const ws = path.join(base, "ws");
 	const rt = path.join(base, "rt");
@@ -767,7 +775,7 @@ test("executeGondolinBash mounts the copy writable only when asked and read-only
 	assert.deepEqual(seen, ["overlay", "ro", "ro"]);
 });
 
-test("disposing a writable copy never follows a guest-planted symlink", { skip: TEST_PYTHON ? false : "python3 unavailable" }, async (t) => {
+test("disposing a writable copy never follows a guest-planted symlink", { skip: POSIX_STAGE_SKIP }, async (t) => {
 	const ws = makeTempDir(t, "ws-planted-link-");
 	writeFileSync(path.join(ws, "hello.txt"), "hello\n");
 	const rt = makeTempDir(t, "rt-planted-link-");
