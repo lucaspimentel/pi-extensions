@@ -162,11 +162,14 @@ function installOwnedAutopilot(ctx: { ui: Record<string, unknown> }, menuDowns: 
 	return overlays;
 }
 
-/** Override HOME for the duration of fn so config reads/writes stay in a temp dir. */
+/** Override the platform home for the duration of fn so config reads/writes stay isolated. */
 async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 	const realHome = process.env.HOME;
+	const realUserProfile = process.env.USERPROFILE;
 	const home = makeTempDir("guard-harness-home-");
 	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
+	assert.equal(os.homedir(), home, "guard tests must not use the real home");
 	const firstHarness = harnesses.length;
 	try {
 		return await fn();
@@ -175,7 +178,10 @@ async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 			for (const h of harnesses.slice(firstHarness)) {
 				for (const shutdown of h.handlers.session_shutdown ?? []) await shutdown({}, {});
 			}
-		} finally { process.env.HOME = realHome; }
+		} finally {
+			if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+			if (realUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realUserProfile;
+		}
 	}
 }
 
@@ -704,7 +710,7 @@ test("registered executors share one loadout hook, distinct snippets, and the ro
 		const live = bash.prepareLoadout!().descriptions!;
 		assert.deepEqual(Object.keys(live).sort(), ["bash", "host_bash", "node", "python"]);
 		assert.ok(live.bash.includes(cwd), "the live workspace path is substituted");
-		assert.match(live.bash, /session-[^/]+\/scratch/, "the live session scratch path is substituted");
+		assert.match(live.bash, /session-[^/\\]+[/\\]scratch/, "the live session scratch path is substituted");
 		assert.doesNotMatch(live.bash, /the workspace the current workspace/, "no fallback phrase survives initialization");
 		assert.match(live.python, /^Persistent python interpreter managed by guard/);
 		assert.ok(live.python.includes(cwd), "workers name the workspace too");
@@ -1470,7 +1476,7 @@ test("session allow grants memory-only rules, runs matching commands without a d
 		await h.commandHandlers.get("guard")!("list", ctx);
 		const list = h.notifications.join("\n");
 		assert.match(list, /persistent host-shell rules: 0 deny, 0 ask, 0 allow/, "persistent rules stay zero");
-		assert.match(list, new RegExp(`session host-shell grants \\(this session only, never written to config\\): 1 allow @ ${cwd}`));
+		assert.ok(list.includes(`session host-shell grants (this session only, never written to config): 1 allow @ ${cwd}`));
 		assert.match(list, /session rules in force here: HostBash\(touch guard-harness-probe\)/);
 		// Child isolation: the subagent handshake still carries the profile only, never
 		// the parent's session grants.

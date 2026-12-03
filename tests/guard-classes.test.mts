@@ -353,7 +353,7 @@ test("effective suggestions cannot override ask/deny; expansion-bearing compound
 test("read grants select existing directories themselves rather than broad parents", () => {
 	const cwd = makeTempDir("guard-grant-dir-");
 	fs.mkdirSync(path.join(cwd, "dir"));
-	assert.equal(readGrantSuggestion(path.join(cwd, "dir"), cwd), path.join(cwd, "dir"));
+	assert.equal(readGrantSuggestion(path.join(cwd, "dir"), cwd), path.join(cwd, "dir").replaceAll("\\", "/"));
 });
 
 test("save unions dedupe duplicate existing lists without negative addition counts", () => {
@@ -380,16 +380,17 @@ test("suggestRule: outside-root read suggests the covering directory; outside-ro
 	fs.mkdirSync(path.join(cwd, "exists"), { recursive: true });
 	fs.writeFileSync(path.join(cwd, "exists", "file.txt"), "x");
 	const policy = makePolicy(cwd);
+	const normalizedCwd = cwd.replaceAll("\\", "/");
 	const readPatch = suggestRule({ kind: "local-read", tool: "read", path: `${cwd}/exists/file.txt` }, policy);
 	assert.ok(readPatch && Array.isArray(readPatch.readRoots));
-	assert.equal(readPatch.readRoots[0], `${cwd}/exists`, "the nearest existing directory of the target");
+	assert.equal(readPatch.readRoots[0], `${normalizedCwd}/exists`, "the nearest existing directory of the target");
 	// Missing directories walk up to the nearest existing one.
 	const missing = suggestRule({ kind: "local-read", tool: "read", path: `${cwd}/no/such/file.txt` }, policy);
 	assert.ok(missing && Array.isArray(missing.readRoots));
-	assert.equal(missing.readRoots[0], cwd, "walks up to the nearest existing directory");
+	assert.equal(missing.readRoots[0], normalizedCwd, "walks up to the nearest existing directory");
 	const writePatch = suggestRule({ kind: "local-write", tool: "write", path: `${cwd}/exists/out.txt` }, policy);
-	assert.deepEqual(writePatch, { writeRoots: [`${cwd}/exists`] });
-	assert.equal(readGrantSuggestion("relative/file.txt", cwd), cwd, "relative paths resolve against cwd");
+	assert.deepEqual(writePatch, { writeRoots: [`${normalizedCwd}/exists`] });
+	assert.equal(readGrantSuggestion("relative/file.txt", cwd), normalizedCwd, "relative paths resolve against cwd");
 });
 
 test("suggestRemoteReadRule only fires on prompts on read-classified calls", () => {

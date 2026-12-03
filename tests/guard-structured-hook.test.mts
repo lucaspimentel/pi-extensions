@@ -17,7 +17,9 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 	const home = mkdtempSync(join(tmpdir(), "guard-structured-home-"));
 	const cwd = mkdtempSync(join(tmpdir(), "guard-structured-work-"));
 	const old = process.env.HOME;
+	const oldUserProfile = process.env.USERPROFILE;
 	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
 	const handlers: Record<string, Function[]> = {};
 	const answers: string[] = [];
 	const api = {
@@ -36,7 +38,8 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 		await fn({ handlers, ctx, answers, cwd, home, call: (input: unknown) => handlers.tool_call[0]({ toolName: "test_copy", toolCallId: "test", input }, ctx) });
 	} finally {
 		for (const shutdown of handlers.session_shutdown ?? []) await shutdown({}, ctx);
-		process.env.HOME = old;
+		if (old === undefined) delete process.env.HOME; else process.env.HOME = old;
+		if (oldUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldUserProfile;
 		rmSync(home, { recursive: true, force: true }); rmSync(cwd, { recursive: true, force: true });
 	}
 }

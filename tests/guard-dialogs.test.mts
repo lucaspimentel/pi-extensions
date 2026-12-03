@@ -276,8 +276,11 @@ function harnessCtx(h: Harness, cwd: string): Record<string, any> {
 
 async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 	const realHome = process.env.HOME;
+	const realUserProfile = process.env.USERPROFILE;
 	const home = makeTempDir("guard-dialogs-home-");
 	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
+	assert.equal(os.homedir(), home, "guard tests must not use the real home");
 	const firstHarness = harnesses.length;
 	try {
 		return await fn();
@@ -286,7 +289,10 @@ async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 			for (const h of harnesses.slice(firstHarness)) {
 				for (const shutdown of h.handlers.session_shutdown ?? []) await shutdown({}, {});
 			}
-		} finally { process.env.HOME = realHome; }
+		} finally {
+			if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+			if (realUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realUserProfile;
+		}
 	}
 }
 

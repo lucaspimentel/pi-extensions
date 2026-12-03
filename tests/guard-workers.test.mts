@@ -311,7 +311,12 @@ for (const worker of workers) {
 			const previous = process.env[markerKey];
 			process.env[markerKey] = "host-environment-secret";
 			const c = new worker.Controller({ ...f, workspaceMode, detection, maskPatterns: [".env*", "*.secret"], maskExceptions: [".env.example"], protectedPaths: ["custom-protected.txt"] });
-			const server = net.createServer((socket) => socket.end());
+			const server = net.createServer((socket) => {
+				socket.on("error", (err: NodeJS.ErrnoException) => {
+					if (err.code !== "ECONNRESET") throw err;
+				});
+				socket.end();
+			});
 			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 			const port = (server.address() as net.AddressInfo).port;
 			const read = (filename: string) => worker.name === "python" ? `open(${JSON.stringify(filename)}).read()` : `require('fs').readFileSync(${JSON.stringify(filename)}, 'utf8')`;
@@ -353,7 +358,8 @@ for (const worker of workers) {
 				const connected = await c.execute(network, undefined, undefined);
 				assert.equal(connected.status, "ok", connected.exception?.message ?? connected.diagnostic ?? "");
 				assert.match(worker.name === "python" ? connected.stdout : connected.repr!, workspaceMode === "none" ? /connected/ : /blocked/);
-				if (workspaceMode === "none") {
+				// Python's resource module is POSIX-only; keep the other raw-mode checks on Windows.
+				if (workspaceMode === "none" && (worker.name !== "python" || process.platform !== "win32")) {
 					const resource = await c.execute(worker.name === "python" ? "import resource\nresource.getrlimit(resource.RLIMIT_AS)[0] != 512 * 1024 * 1024" : "require('process').execArgv.some(x => x.startsWith('--max-old-space-size'))", undefined, undefined);
 					assert.equal(resource.repr, worker.name === "python" ? "True" : "false");
 				}

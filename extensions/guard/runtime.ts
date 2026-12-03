@@ -28,6 +28,8 @@ export interface RuntimeOptions {
 	detection: SandboxDetection;
 	runtimeRoot?: string;
 	createWorker?: (kind: "python" | "node", options: ControllerOptions) => WorkerController;
+	/** Per-instance discovery override for tests; production uses scanWorkspace. */
+	scanWorkspace?: typeof scanWorkspace;
 	onLock?: (reason: string) => void;
 	onLockSettled?: () => void;
 	onWarning?: (message: string) => void;
@@ -218,7 +220,8 @@ export class GuardRuntime {
 		// scanner is threaded explicitly: when fd is absent, detection.fdPath is
 		// "/usr/bin/find" with scanner "find", and inferring the kind from the
 		// path would run find with fd argv.
-		return { fdPath: this.detection.fdPath, scanner: this.detection.scanner ?? undefined, patterns: [...DEFAULT_MASK_PATTERNS, ...this.currentPolicy.config.maskPatterns], exceptions: [...DEFAULT_MASK_EXCEPTIONS, ...this.currentPolicy.config.maskExceptions], protectedPaths: this.currentPolicy.config.protectedPaths, pruneNames: this.currentPolicy.config.discoveryPruneNames, cap: this.currentPolicy.config.discoveryMatchCap, timeoutMs: this.currentPolicy.config.discoveryTimeoutMs };
+		const options = { fdPath: this.detection.fdPath, scanner: this.detection.scanner ?? undefined, patterns: [...DEFAULT_MASK_PATTERNS, ...this.currentPolicy.config.maskPatterns], exceptions: [...DEFAULT_MASK_EXCEPTIONS, ...this.currentPolicy.config.maskExceptions], protectedPaths: this.currentPolicy.config.protectedPaths, pruneNames: this.currentPolicy.config.discoveryPruneNames, cap: this.currentPolicy.config.discoveryMatchCap, timeoutMs: this.currentPolicy.config.discoveryTimeoutMs };
+		return { ...options, scan: (workspace: string) => (this.options.scanWorkspace ?? scanWorkspace)(workspace, options) };
 	}
 	private snapshot(): ProtectedSnapshot {
 		const snapshot = snapshotProtected(this.currentPolicy.cwd, this.auditOptions());
@@ -300,7 +303,8 @@ export class GuardRuntime {
 		if (mode !== "none") {
 			try {
 				baseline = this.snapshot();
-				masks = scanWorkspace(ctx.policy.cwd, this.auditOptions()).masks.sort();
+				const options = this.auditOptions();
+				masks = options.scan(ctx.policy.cwd).masks.sort();
 			} catch (err) {
 				this.markLocked(`guard: worker mount/audit snapshot failed: ${String(err)}`, ctx.warnings);
 				try { await this.disposeWorkers("incomplete worker mount scan"); } catch (failure) { this.sticky(failure); }

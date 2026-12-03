@@ -173,6 +173,7 @@ for (const { name, protocol, LIMITS, PROTOCOL_VERSION, runtimeVersion, code } of
 // ── python: live worker read-audit hook (loads the real worker.py) ──────────
 
 test("python: the live worker's read-audit hook denies out-of-mount reads", (t) => {
+	if (process.platform === "win32") return t.skip("read-audit hook models POSIX sandbox mount paths");
 	// A bare interpreter loads worker.py as a module (no sandbox, no protocol),
 	// which covers the hook itself; skip (do not fail) when python3 is absent.
 	const pythonBin = process.env.PI_PYTHON_TOOL_INTERPRETER || "python3";

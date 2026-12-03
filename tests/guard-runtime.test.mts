@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import type { ControllerOptions } from "../extensions/guard/tools/worker-launch.ts";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { GuardRuntime, validateReadGrant, type WorkerController } from "../extensions/guard/runtime.ts";
 import { RESERVED_MOUNTPOINTS } from "../extensions/guard/sandbox/bwrap.ts";
 import { realpathOrSelf } from "../extensions/guard/sandbox/launcher.ts";
+import { classifyEntries, effectivePruneNames, ScanFailure, type ScanOptions, type ScanResult } from "../extensions/guard/sandbox/scan.ts";
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
 import type { PolicyState } from "../extensions/guard/policy/decision.ts";
 import type { SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
@@ -18,11 +19,28 @@ function deferred<T = void>() {
 	const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
 	return { promise, resolve, reject };
 }
-function setup(t: TestContext, createWorker?: (kind: "python" | "node", options: ControllerOptions) => WorkerController) {
+// Fixture-sized discovery for Windows runtime tests. Production scanning, timeout,
+// and symlink semantics remain covered by the real scanner tests on POSIX.
+function fixtureScan(workspace: string, options: ScanOptions = {}): ScanResult {
+	const entries: string[] = [];
+	const pruned = effectivePruneNames(options.pruneNames);
+	function walk(dir: string): void {
+		for (const item of readdirSync(dir, { withFileTypes: true })) {
+			const entry = join(dir, item.name);
+			entries.push(entry);
+			if (item.isDirectory() && item.name !== ".git" && !pruned.includes(item.name)) walk(entry);
+		}
+	}
+	walk(workspace);
+	const classified = classifyEntries(workspace, entries, options);
+	if (classified.masks.length + classified.nestedProtected.length > (options.cap ?? 500)) throw new ScanFailure("fixture scan cap exceeded");
+	return { ...classified, scanner: "find" };
+}
+function setup(t: TestContext, createWorker?: (kind: "python" | "node", options: ControllerOptions) => WorkerController, scan?: typeof fixtureScan) {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "guard-runtime-test-")));
 	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), sandboxMode: "full", workspaceLocked: false, profile: "default", interactive: true };
 	const root = join(cwd, "runtime");
-	const runtime = new GuardRuntime({ policy, detection, runtimeRoot: root, createWorker });
+	const runtime = new GuardRuntime({ policy, detection, runtimeRoot: root, createWorker, scanWorkspace: scan ?? (process.platform === "win32" ? fixtureScan : undefined) });
 	t.after(async () => { await runtime.dispose().catch(() => {}); rmSync(cwd, { recursive: true, force: true }); });
 	return { cwd, policy, runtime };
 }
@@ -263,6 +281,26 @@ test("known kill failure rejects the transition even if execution never settles"
 	assert.equal(existsSync(runtime.scratchDir), true);
 });
 
+test("failed discovery blocks worker launch and locks writes", async (t) => {
+	let started = false;
+	const { runtime } = setup(t, () => { started = true; return fakeWorker(); }, () => { throw new Error("discovery failed"); });
+	await assert.rejects(runtime.run(allow, (ctx) => runtime.worker("node", { code: "1" }, ctx)), /discovery failed/);
+	assert.equal(started, false);
+	assert.equal(runtime.policy.workspaceLocked, true);
+});
+
+test("post-execution discovery failure locks writes", async (t) => {
+	let scans = 0;
+	const { runtime } = setup(t, undefined, (workspace, options) => {
+		if (++scans > 1) throw new Error("post-discovery failed");
+		return fixtureScan(workspace, options);
+	});
+	const result = await runtime.run(allow, (ctx) => runtime.sandboxBoundary(async () => 42, ctx.warnings));
+	assert.equal(result.result, 42);
+	assert.equal(runtime.policy.workspaceLocked, true);
+	assert.match(result.warnings.join(" "), /post-discovery failed/);
+});
+
 test("workspace audits warn but preserve successful results and lock raw routes", async (t) => {
 	const { runtime, cwd } = setup(t);
 	const result = await runtime.run(allow, (ctx) => runtime.sandboxBoundary(async () => {
@@ -308,14 +346,15 @@ test("read grants reject hard exclusions and their covering directories", (t) =>
 	// path, so it only qualifies where TMPDIR is itself reserved (Linux /tmp;
 	// macOS resolves TMPDIR to /private/var).
 	const reservedRoot = RESERVED_MOUNTPOINTS.find((m) => existsSync(m) && realpathOrSelf(m) === m);
-	assert.ok(reservedRoot, "the host must expose a reserved mountpoint that resolves to itself");
-	assert.throws(() => validateReadGrant(reservedRoot!, "/different-workspace", home), /reserved sandbox mount/);
+	if (reservedRoot) assert.throws(() => validateReadGrant(reservedRoot, "/different-workspace", home), /reserved sandbox mount/);
+	else assert.equal(process.platform, "win32", "POSIX hosts must expose a reserved mountpoint that resolves to itself");
 	if (RESERVED_MOUNTPOINTS.some((m) => readable === m || readable.startsWith(`${m}/`))) {
 		assert.throws(() => validateReadGrant(readable, "/different-workspace", home), /reserved sandbox mount/);
 	}
 	const external = realpathSync(mkdtempSync(join(homedir(), ".guard-grant-test-")));
 	t.after(() => rmSync(external, { recursive: true, force: true }));
-	assert.equal(validateReadGrant(external, "/different-workspace", home), external);
+	// Mountable roots use POSIX sandbox paths and are not supported on Windows.
+	if (process.platform !== "win32") assert.equal(validateReadGrant(external, "/different-workspace", home), external);
 });
 
 // ── Command cancellation through final commit ────────────────────────────────

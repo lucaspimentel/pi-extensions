@@ -195,7 +195,8 @@ test("runtime dir checks skip POSIX mode verification on Windows", (skip) => {
 	assert.equal(verifyRuntimeDirPermissions(dir), null);
 });
 
-test("compileLauncher refuses a foreign-owned cache dir (injected stat)", () => {
+test("compileLauncher refuses a foreign-owned cache dir (injected stat)", (skip) => {
+	if (process.platform === "win32") return skip("POSIX user ownership is unavailable");
 	const root = makeTempDir("guard-unit-foreign-");
 	plantCachedLauncher(root);
 	const realStat = fs.statSync;
@@ -296,7 +297,8 @@ if (onLinux) {
 
 // ── Binary lookup ─────────────────────────────────────────────────────────────
 
-test("findBinary resolves PATH fallback hits to absolute paths", () => {
+test("findBinary resolves PATH fallback hits to absolute paths", (skip) => {
+	if (process.platform === "win32") return skip("requires executable POSIX shell script fixtures");
 	const dir = makeTempDir("guard-unit-findbin-");
 	const good = path.join(dir, "guard-fake-good");
 	fs.writeFileSync(good, "#!/bin/sh\nexit 0\n");
@@ -445,7 +447,8 @@ function relPaths(ws: string, paths: string[]): string[] {
 }
 
 if (hasFd) {
-	test("fd and find scans return the same classification", () => {
+	test("fd and find scans return the same classification", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const f = makeScanFixture();
 		const fd = scanRawEntries(f.ws, { scanner: "fd", fdPath: findFdScanner().path });
 		const find = scanRawEntries(f.ws, { scanner: "find" });
@@ -526,7 +529,8 @@ function makeRootPruneFixture(): string {
 	return ws;
 }
 
-test("workspace root whose basename is a prune name is still scanned (find)", () => {
+test("workspace root whose basename is a prune name is still scanned (find)", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX find");
 	const ws = makeRootPruneFixture();
 	const { entries } = scanRawEntries(ws, { scanner: "find" });
 	const cls = classifyEntries(ws, entries);
@@ -536,7 +540,8 @@ test("workspace root whose basename is a prune name is still scanned (find)", ()
 });
 
 if (hasFd) {
-	test("workspace root whose basename is a prune name is still scanned (fd)", () => {
+	test("workspace root whose basename is a prune name is still scanned (fd)", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX scanner path semantics");
 		const ws = makeRootPruneFixture();
 		const { entries } = scanRawEntries(ws, { scanner: "fd", fdPath: findFdScanner().path });
 		const cls = classifyEntries(ws, entries);
@@ -545,7 +550,8 @@ if (hasFd) {
 		assert.ok(entries.some((e) => e.endsWith(path.join("nested", "inner.txt"))));
 	});
 
-	test("fd and find agree on nested prune basenames under a glob-metachar workspace", () => {
+	test("fd and find agree on nested prune basenames under a glob-metachar workspace", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const base = makeTempDir("guard-unit-prune-parity-");
 		const ws = path.join(base, "ws[1]");
 		const write = (rel: string, content = "x") => {
@@ -574,7 +580,8 @@ if (hasFd) {
 		}
 	});
 
-	test("an extra prune name drops matching files and directories for both scanners", () => {
+	test("an extra prune name drops matching files and directories for both scanners", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const base = makeTempDir("guard-unit-extra-prune-");
 		const ws = path.join(base, "burst");
 		const write = (rel: string, content = "x") => {
@@ -610,7 +617,8 @@ test("effectivePruneNames puts built-ins first and dedupes extras", () => {
 	assert.deepEqual(eff, [...SCAN_PRUNE_NAMES, "huge", ".cargo"]);
 });
 
-test("real scanWorkspace enforces the match cap and honors a raised override", () => {
+test("real scanWorkspace enforces the match cap and honors a raised override", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX find");
 	const ws = makeTempDir("guard-unit-cap-");
 	fs.writeFileSync(path.join(ws, ".env"), "x");
 	fs.writeFileSync(path.join(ws, "a.pem"), "x");
@@ -633,7 +641,8 @@ test("real scanWorkspace enforces the match cap and honors a raised override", (
 	assert.equal(raised.masks.length + raised.nestedProtected.length, N);
 });
 
-test("a timeout override is named in the failure and no partial scan is accepted", () => {
+test("a timeout override is named in the failure and no partial scan is accepted", (skip) => {
+	if (process.platform === "win32") return skip("requires an executable POSIX script fixture");
 	const ws = makeTempDir("guard-unit-timeout-");
 	const fake = path.join(makeTempDir("guard-unit-timeout-bin-"), "slow-fd");
 	fs.writeFileSync(fake, `#!${process.execPath}\nsetTimeout(() => {}, 60000);\n`, { mode: 0o755 });
@@ -654,7 +663,8 @@ test("a timeout override is named in the failure and no partial scan is accepted
 
 // ── Read-root filter ──────────────────────────────────────────────────────────
 
-test("read-root filter applies reserved, workspace, and nested dedupe rules", () => {
+test("read-root filter applies reserved, workspace, and nested dedupe rules", (skip) => {
+	if (process.platform === "win32") return skip("models POSIX mount paths");
 	const ws = "/home/user/proj";
 	// Reserved mountpoints are matched on the RESOLVED path, so a candidate is
 	// only reserved where its spelling survives realpath: macOS aliases /tmp
@@ -704,10 +714,10 @@ test("resolveWorktreeCommonDir reads the gitdir and commondir files", () => {
 	fs.mkdirSync(wtDir, { recursive: true });
 	fs.writeFileSync(path.join(ws, ".git"), `gitdir: ${wtDir}\n`);
 	fs.writeFileSync(path.join(wtDir, "commondir"), "../..\n");
-	assert.equal(resolveWorktreeCommonDir(ws), mainRepo + "/.git");
+	assert.equal(resolveWorktreeCommonDir(ws), path.join(mainRepo, ".git"));
 	// Without a commondir file the gitdir parent is the common dir.
 	fs.rmSync(path.join(wtDir, "commondir"));
-	assert.equal(resolveWorktreeCommonDir(ws), mainRepo + "/.git");
+	assert.equal(resolveWorktreeCommonDir(ws), path.join(mainRepo, ".git"));
 	// Missing .git file: null.
 	fs.rmSync(path.join(ws, ".git"));
 	assert.equal(resolveWorktreeCommonDir(ws), null);
@@ -745,7 +755,7 @@ test("buildEnv contains only the allowlist and drops reserved extraEnv keys", ()
 		"NuGetAudit", "MY_VAR",
 	];
 	assert.deepEqual(Object.keys(env).sort(), [...expectedKeys].sort());
-	assert.equal(env.PATH, `${home}/.cargo/bin:${home}/.dotnet:${home}/.dotnet/tools:${home}/.local/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin`);
+	assert.equal(env.PATH, [path.join(home, ".cargo", "bin"), path.join(home, ".dotnet"), path.join(home, ".dotnet", "tools"), path.join(home, ".local", "bin"), "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"));
 	assert.equal(env.HOME, home);
 	assert.equal(env.CARGO_HOME, path.join(home, ".cargo"));
 	assert.equal(env.RUSTUP_HOME, path.join(home, ".rustup"));
@@ -818,7 +828,8 @@ function indexOfAllPairs(args: string[], first: string, second: string): number[
 	return out;
 }
 
-test("argv golden: full mode with rw workspace and rlimits", () => {
+test("argv golden: full mode with rw workspace and rlimits", (skip) => {
+	if (process.platform === "win32") return skip("models Linux mount paths");
 	const spec = makeSpec();
 	const ctx = makeCtx();
 	const args = buildBwrapArgs(spec, ctx);
@@ -929,7 +940,8 @@ test("argv golden: masks, nested protected, and worktree common dir", () => {
 	assert.ok(indexOfAllPairs(args, "--ro-bind", "/runtime/nuget/NuGet.Config").length > 0);
 });
 
-test("bind order invariants hold", () => {
+test("bind order invariants hold", (skip) => {
+	if (process.platform === "win32") return skip("models Linux mount paths");
 	const ws = "/home/testuser/proj";
 	const home = "/home/testuser";
 	const ctx = makeCtx({
@@ -1103,10 +1115,11 @@ test("audit includes removed nested entries from the baseline", () => {
 	const session = makeTempDir("guard-unit-audit-nested-rt-");
 	fs.mkdirSync(path.join(ws, "sub"));
 	fs.writeFileSync(path.join(ws, "sub", "AGENTS.md"), "instructions");
-	const before = snapshotProtected(ws);
+	const scanOptions = process.platform === "win32" ? { scan: auditScanStub(ws) } : {};
+	const before = snapshotProtected(ws, scanOptions);
 	fs.rmSync(path.join(ws, "sub"), { recursive: true });
-	const result = auditProtected(before, ws, { quarantineDir: path.join(session, "quarantine") });
-	assert.deepEqual(result.missing, ["sub/AGENTS.md"]);
+	const result = auditProtected(before, ws, { quarantineDir: path.join(session, "quarantine"), ...scanOptions });
+	assert.deepEqual(result.missing, [path.join("sub", "AGENTS.md")]);
 	assert.equal(result.lockWrites, true);
 });
 
@@ -1122,7 +1135,7 @@ test("incomplete initial and post scans lock writes and retain diagnostics", () 
 	assert.equal(initial.lockWrites, true);
 	assert.match(initial.diagnostics.join(" "), /scan unavailable/);
 	assert.doesNotMatch(initial.summary, /audit clean/);
-	const before = snapshotProtected(ws);
+	const before = snapshotProtected(ws, process.platform === "win32" ? { scan: auditScanStub(ws) } : {});
 	assert.equal(before.complete, true);
 	const post = auditProtected(before, ws, { quarantineDir: session, scan: brokenScan });
 	assert.equal(post.lockWrites, true);
@@ -1165,11 +1178,12 @@ test("custom top-level protected entries participate in snapshot and audit", () 
 	assert.deepEqual(result.quarantined.map((q) => q.from).sort(), ["custom-config", "new-config"]);
 });
 
-test("snapshot rejects protected-path traversal and marks real scan failures incomplete", () => {
+test("snapshot rejects protected-path traversal and marks real scan failures incomplete", (skip) => {
 	const ws = makeTempDir("guard-unit-audit-invalid-");
 	for (const name of ["", ".", "..", "../escape", "/tmp/escape", "nested/name", "nested\\name", "name\0suffix"]) {
 		assert.throws(() => snapshotProtected(ws, { protectedPaths: [name] }), /top-level names/);
 	}
+	if (process.platform === "win32") return skip("real scan cap requires POSIX find");
 	fs.mkdirSync(path.join(ws, "sub"));
 	fs.writeFileSync(path.join(ws, "sub/AGENTS.md"), "instructions");
 	const before = snapshotProtected(ws, { cap: 0 });
@@ -1179,7 +1193,8 @@ test("snapshot rejects protected-path traversal and marks real scan failures inc
 	assert.equal(result.lockWrites, true);
 });
 
-test("quarantine does not follow a renamed protected parent outside the workspace", () => {
+test("quarantine does not follow a renamed protected parent outside the workspace", (skip) => {
+	if (process.platform === "win32") return skip("requires POSIX scanning and symlink behavior");
 	const ws = makeTempDir("guard-unit-audit-symlink-parent-");
 	const outside = makeTempDir("guard-unit-audit-outside-");
 	const session = makeTempDir("guard-unit-audit-symlink-parent-rt-");

@@ -530,7 +530,7 @@ function makeFixtureDir(...parts: string[]): string {
 	return fs.realpathSync(dir);
 }
 
-test("an edited root that covers the request path validates and canonicalizes", () => {
+test("an edited root that covers the request path validates and canonicalizes", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => {
 	const base = makeFixtureDir("cover");
 	const workspace = makeFixtureDir("cover", "ws");
 	const rootDir = makeFixtureDir("cover", "root");
@@ -543,7 +543,7 @@ test("an edited root that covers the request path validates and canonicalizes", 
 	assert.equal(validateReadRootSave(link, request, workspace), rootDir);
 });
 
-test("an unrelated root is rejected even when it is a valid directory", () => {
+test("an unrelated root is rejected even when it is a valid directory", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => {
 	const workspace = makeFixtureDir("unrelated", "ws");
 	const rootDir = makeFixtureDir("unrelated", "root");
 	const other = makeFixtureDir("unrelated", "other");
@@ -551,7 +551,7 @@ test("an unrelated root is rejected even when it is a valid directory", () => {
 	void rootDir; void workspace;
 });
 
-test("prefix traps respect path boundaries: a sibling prefix root does not cover", () => {
+test("prefix traps respect path boundaries: a sibling prefix root does not cover", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => {
 	const parent = makeFixtureDir("prefix");
 	const workspace = makeFixtureDir("prefix", "ws");
 	const covered = makeFixtureDir("prefix", "data");
@@ -560,7 +560,7 @@ test("prefix traps respect path boundaries: a sibling prefix root does not cover
 	assert.equal(validateReadRootSave(covered, path.join(covered, "file.txt"), workspace), covered);
 });
 
-test("a root inside the workspace is rejected by the existing mountability rule", () => {
+test("a root inside the workspace is rejected by the existing mountability rule", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => {
 	const workspace = makeFixtureDir("inside", "ws");
 	assert.throws(() => validateReadRootSave(workspace, path.join(workspace, "file.txt"), workspace), /covered by the workspace/);
 });
@@ -576,7 +576,17 @@ test("missing and non-directory roots fail with the existing grant errors", () =
 
 test("hard-excluded roots keep failing with the existing reason", () => {
 	const workspace = makeFixtureDir("hard", "ws");
-	const sshDir = path.join(os.homedir(), ".ssh");
-	fs.mkdirSync(sshDir, { recursive: true });
-	assert.throws(() => validateReadRootSave(sshDir, path.join(sshDir, "known_hosts"), workspace), /hard-excluded|sensitive|never mounted/);
+	const home = makeFixtureDir("hard", "home");
+	const sshDir = path.join(home, ".ssh");
+	const oldHome = process.env.HOME;
+	const oldUserProfile = process.env.USERPROFILE;
+	try {
+		process.env.HOME = home;
+		if (process.platform === "win32") process.env.USERPROFILE = home;
+		fs.mkdirSync(sshDir, { recursive: true });
+		assert.throws(() => validateReadRootSave(sshDir, path.join(sshDir, "known_hosts"), workspace), /hard-excluded|sensitive|never mounted/);
+	} finally {
+		if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+		if (oldUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldUserProfile;
+	}
 });

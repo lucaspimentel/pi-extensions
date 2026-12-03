@@ -222,11 +222,14 @@ function installOwnedAutopilot(ctx: Record<string, any>, menuDowns: number[]): A
 /** Override HOME for the duration of fn so guard config stays in a temp dir. */
 async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 	const realHome = process.env.HOME;
+	const realUserProfile = process.env.USERPROFILE;
 	process.env.HOME = tempDir("guard-req-access-home-");
+	if (process.platform === "win32") process.env.USERPROFILE = process.env.HOME;
 	try {
 		return await fn();
 	} finally {
-		process.env.HOME = realHome;
+		if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+		if (realUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realUserProfile;
 	}
 }
 

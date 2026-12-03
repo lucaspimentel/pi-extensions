@@ -57,11 +57,14 @@ function externalDir(): string {
 /** Override HOME for the duration of fn so guard config stays in a temp dir. */
 async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 	const realHome = process.env.HOME;
+	const realUserProfile = process.env.USERPROFILE;
 	process.env.HOME = makeTempDir("guard-record-home-");
+	if (process.platform === "win32") process.env.USERPROFILE = process.env.HOME;
 	try {
 		return await fn();
 	} finally {
-		process.env.HOME = realHome;
+		if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+		if (realUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realUserProfile;
 	}
 }
 
@@ -377,7 +380,7 @@ test("a fail-closed block records an error and keeps its reason", () => withTemp
 	assert.equal("action" in data, false);
 }));
 
-test("read-grant prompts record their answers, including the refusal paths", () => withTempHome(async () => {
+test("read-grant prompts record their answers, including the refusal paths", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => withTempHome(async () => {
 	const h = makeHarness();
 	const workspace = makeTempDir("guard-record-cwd-");
 	// Outside the workspace, so the request is a real read grant rather than one

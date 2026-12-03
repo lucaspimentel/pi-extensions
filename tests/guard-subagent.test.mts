@@ -171,13 +171,16 @@ function guardCtx(h: GuardHarness, cwd: string) {
 const harnessHomeDirs: string[] = [];
 async function withTempHome<T>(fn: () => Promise<T> | T): Promise<T> {
 	const realHome = process.env.HOME;
+	const realUserProfile = process.env.USERPROFILE;
 	const home = makeTempDir("guard-subagent-home-");
 	harnessHomeDirs.push(home);
 	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
 	try {
 		return await fn();
 	} finally {
-		process.env.HOME = realHome;
+		if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+		if (realUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = realUserProfile;
 	}
 }
 
