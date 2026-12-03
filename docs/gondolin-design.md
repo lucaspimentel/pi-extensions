@@ -3,9 +3,10 @@
 Status: **phase 1 (opt-in `bash`) implemented and merged** (`4c7c91d`, PR #14,
 2026-12-01), and **workstream 1 (the writable per-call workspace copy)
 implemented 2026-12-02**, so the "Phase 1" sections below describe the backend
-as it stands today with that change folded in. Everything else under "Phase 2"
-and "Cross-cutting decisions" is a proposal: options and trade-offs recorded so
-the work can be decided later, not constraints to hold code to. The settled
+as it stands today with that change folded in. **Workstream 2 is designed but
+not implemented.** The other unimplemented workstreams and "Cross-cutting
+decisions" remain proposals: options and trade-offs recorded for later, not
+constraints to hold code to. The settled implementation
 record lives in `docs/guard-design.md` (the "Opt-in Darwin arm64 Gondolin
 backend for `bash`" row and the "Gondolin writable workspace copy, workstream
 1" row) and `extensions/guard/README.md` (runtime modes and sandbox file table);
@@ -156,9 +157,9 @@ VM is the execution mechanism only; it is never the authorization layer.
 
 ## Phase 2: candidate workstreams
 
-Each item below names what is missing relative to the bubblewrap backend, the
-options, and the decision required. Except where an item is marked implemented,
-none are decided; ordering is a judgment, not a plan.
+Each item below names what is missing relative to the bubblewrap backend.
+Workstream 1 is implemented and workstream 2 is designed but not implemented;
+the remaining options are undecided, and their ordering is a judgment, not a plan.
 
 ### 1. Write-through builds (workspace overlays)
 
@@ -228,18 +229,41 @@ writable copy buys mutating commands that run, not artifacts that persist.
 
 ### 2. Host `readRoots` and grants
 
-Read roots are filtered and ro-bound 1:1 under bwrap
-(`extensions/guard/sandbox/run.ts:287`,
+**Design settled; not implemented.** Read roots are filtered and ro-bound 1:1
+under bwrap (`extensions/guard/sandbox/run.ts:287`,
 `extensions/guard/sandbox/bwrap.ts:345`) and are named in `request_read_access`
-grants.
-Gondolin v1 mounts the workspace snapshot only, and the tool descriptions and
-failure hints say so (`extensions/guard/tools/shell.ts:216,250,358`). Options:
-extend the snapshot to cover granted roots (bounded and filtered the same way),
-mount them as a second read-only provider, or keep them host-only. Trade-off:
-root coverage is what makes `request_read_access` meaningful inside the
-sandbox, but every added mount widens the snapshot's cost and its filter
-surface, and `filterMountableReadRoots` exists precisely because not every
-configured root is mountable.
+grants. Gondolin currently mounts only the workspace snapshot.
+
+- Automatically expose eligible configured roots and approved session or
+  persistent grants as live, read-only mounts at their host-absolute paths.
+  Host changes may become visible during a call; no stable per-call view is
+  promised. Keep existing grant lifetimes, policy transitions and preemption;
+  never replay a command.
+- Retain existing root eligibility filtering and report rejected roots. If an
+  eligible root cannot be mounted, fail the `bash` call with a diagnostic;
+  never fall back to host execution. An ancestor of the workspace may be
+  mounted.
+- Apply workspace-style secret masks, protected-path checks and directory
+  prunes, including `.git`. Reject special files and multi-link files. Permit
+  symlinks only to targets within the root, checking both link and resolved
+  target against masks and protected paths. Deny affected access on filter
+  errors. These checks are **best effort**, not a confidentiality boundary:
+  concurrent host changes and aliases can defeat path-based checks.
+- Mount the existing filtered, disposable workspace copy at its host-absolute
+  path instead of `/tmp/workspace`, with the workspace mount taking precedence
+  over an ancestor root. Update the guest cwd and model guidance accordingly.
+  Fail closed if the host path conflicts with a guest system path or cannot be
+  mounted. Aliases through an ancestor can still expose the original checkout.
+- Warn users and the model when live roots are active, including the weaker
+  disclosure boundary in grant approval and sandbox guidance. Existing
+  configured roots become live automatically; no separate opt-in is required.
+- Verify guest mount paths and nested precedence, filtering and read-only
+  behavior, grant transitions, and failure paths in addition to unit coverage.
+  If the pinned provider cannot implement the agreed filters, stop and revisit
+  the design rather than silently dropping them or switching to snapshots.
+
+Workspace write-through is a separate future design. This workstream does not
+authorize writes to host roots or promotion of the disposable workspace copy.
 
 ### 3. Persistent `python`/`node` workers
 
