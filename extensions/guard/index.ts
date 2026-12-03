@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createGuardAskSelect } from "./ask-overlay.ts";
 import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime.ts";
 import { DialogGate } from "./dialogs.ts";
@@ -17,11 +18,12 @@ import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { detectSandboxMode } from "./sandbox/detect.ts";
 import { PROTECTED_TOP_LEVEL, SCAN_MATCH_CAP_DEFAULT, SCAN_TIMEOUT_MS_DEFAULT } from "./sandbox/spec.ts";
 import { effectivePruneNames } from "./sandbox/scan.ts";
-import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, userConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveExactToolRules, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
 import { bashRunsOnHost, bashWorkspaceReadOnlyReason, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
+import { adaptStructuredCall, decideStructuredCall, STRUCTURED_ADAPTERS, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScope, effectiveAllowSuggestion, readGrantSuggestion } from "./policy/suggest.ts";
@@ -101,7 +103,7 @@ const workerParameters = Type.Object({
 	timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 120 })),
 });
 
-export default function guard(pi: ExtensionAPI) {
+export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRegistry = STRUCTURED_ADAPTERS) {
 	// Step 5: parse the subagent inheritance contract once per process. Later
 	// environment changes must not relax an already-initialized child, and an
 	// explicitly present but invalid contract blocks the session instead of
@@ -555,6 +557,7 @@ export default function guard(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		const owned = isOwnedExecutor(event.toolName);
+		const adapter = structuredAdapters.get(event.toolName);
 		// Write/edit on non-owned tools is enforced (settled 2026-10-16 design):
 		// block on deny, approval dialog on prompt. Everything else stays
 		// observe-only. Captured outside the try so failures fail closed.
@@ -564,6 +567,10 @@ export default function guard(pi: ExtensionAPI) {
 		const nested = callIsNested(event.toolCallId, event.parentToolCallId);
 		let decided: (() => PromptRecordBase) | null = null;
 		try {
+			if (adapter) {
+				if (owned || enforceWriteEdit || !runtime) throw new Error("structured route unavailable or conflicts with existing enforcement");
+				return await enforceStructured(runtime, event.toolName, event.input, adapter, ctx);
+			}
 			const input = (event.input ?? {}) as Record<string, unknown>;
 			const policy = policyFor(ctx);
 			const mapped = mappedCall(event.toolName, input);
@@ -600,11 +607,85 @@ export default function guard(pi: ExtensionAPI) {
 				} catch { /* an unmappable tool is still named by the record */ }
 				return { tool: event.toolName, class: cls, kind, subjects: [], display: "", reason: refusalReason(err), profile: sessionProfile(), fromCodemode: nested, toolCallId: event.toolCallId };
 			};
+			if (adapter) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: structured authorization failed closed: ${String(err)}` }; }
 			if (owned) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: authorization failed closed: ${String(err)}` }; }
 			if (enforceWriteEdit) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: write/edit authorization failed closed: ${String(err)}` }; }
 			// Observation errors never block unrelated tools.
 		}
 	});
+	/** Structured adapters are opt-in. The production registry is intentionally empty. */
+	async function enforceStructured(rt: GuardRuntime, tool: string, input: unknown, adapter: StructuredAdapter, ctx: ExtensionContext) {
+		const signal = ctx.signal;
+		const cwd = ctx.cwd;
+		const original = adaptStructuredCall(adapter, input, cwd);
+		const identity = JSON.stringify(original);
+		const rules = original.effects.map(({ subject }) => ({ tool, subject, match: "exact" as const }));
+		const remote = original.effects.some((effect) => effect.kind === "remote-write");
+		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
+			try { return readFileSync(path, "utf8"); }
+			catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
+		});
+		const sameCall = () => {
+			if (JSON.stringify(adaptStructuredCall(adapter, input, cwd)) !== identity) throw new Error("structured call changed during authorization");
+		};
+		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => {
+			const mapped: GuardCall = effect.kind === "remote-write"
+				? { kind: "remote-write", tool }
+				: { kind: effect.kind, tool, path: effect.path };
+			const result = decide({ ...policy, interactive: true }, mapped, null);
+			return result.action === "classify" ? { action: "prompt", reason: "structured effect requires classification or approval" } : { action: result.action, reason: result.reason };
+		});
+		for (;;) {
+			const epoch = rt.epoch;
+			assertCallActive(signal);
+			assertDialogCurrent(rt, epoch, ctx, cwd, "guard: structured authorization expired");
+			sameCall();
+			const rawDisk = JSON.stringify(diskContents());
+			const disk = loadConfig(cwd);
+			if (JSON.stringify(diskContents()) !== rawDisk) throw new Error("guard config changed during read");
+			if (configSignature(disk) !== configSignature(config!)) throw new Error("guard config changed; reload before authorizing structured calls");
+			const policy = policyFor(ctx);
+			const decision = evaluate(policy);
+			if (decision.action === "deny") return { block: true as const, reason: `guard: ${decision.reason}` };
+			if (decision.action === "allow") return undefined;
+			if (!ctx.hasUI) return { block: true as const, reason: "guard: headless structured prompts deny" };
+			const hypothetical = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, allow: [...policy.config.toolRules.allow, ...rules] } } };
+			const canSaveAllow = !remote && evaluate(hypothetical).action === "allow";
+			const options = ["Allow once", "Deny", ...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []), ...(!remote ? ["Save deny (project)", "Save deny (user)"] : [])];
+			const title = `guard: ${tool}: ${decision.reason}\nEffects: ${JSON.stringify(original.effects)}`;
+			const { outcome } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", async (dialogSignal) => {
+				const choice = await promptIO(ctx).select(title, options, dialogSignal);
+				if (!choice?.startsWith("Save ")) return choice;
+				const scope = choice.endsWith("(project)") ? "project" : "user";
+				const preview = `${choice} to ${configDestination(ctx, scope)}\nThese rules match each effect independently, including in future calls with other effects.\nExact rules: ${JSON.stringify(rules)}\nEffects: ${JSON.stringify(original.effects)}`;
+				const confirm = await promptIO(ctx).select(preview, ["Confirm", "Cancel"], dialogSignal);
+				return confirm === "Confirm" ? choice : undefined;
+			});
+			assertCallActive(signal);
+			assertDialogCurrent(rt, epoch, ctx, cwd, "guard: structured approval expired");
+			sameCall();
+			if (JSON.stringify(diskContents()) !== rawDisk || configSignature(loadConfig(cwd)) !== configSignature(disk)) throw new Error("guard config changed during approval");
+			const freshDecision = evaluate(policyFor(ctx));
+			if (JSON.stringify(freshDecision) !== JSON.stringify(decision)) throw new Error("structured decision changed during approval");
+			if (outcome === "Allow once") return undefined;
+			if (!outcome || !options.includes(outcome) || !outcome.startsWith("Save ")) return { block: true as const, reason: "guard: structured call denied" };
+			const intent = outcome.startsWith("Save allow") ? "allow" : "deny";
+			const scope = outcome.endsWith("(project)") ? "project" : "user";
+			const candidate = { ...disk, toolRules: { ...disk.toolRules, [intent]: [...disk.toolRules[intent], ...rules] } };
+			const expected = intent === "allow" ? "allow" : "deny";
+			if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== expected) throw new Error("saved rules would not authorize the complete call");
+			await transition({ ...state! }, candidate, ctx, { epoch, beforeCommit: () => {
+				assertCallActive(signal);
+				sameCall();
+				if (JSON.stringify(diskContents()) !== rawDisk || configSignature(loadConfig(cwd)) !== configSignature(disk)) throw new Error("guard config changed before save");
+				if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== expected) throw new Error("structured save no longer valid");
+				saveExactToolRules(scope, cwd, intent, rules);
+				return loadConfig(cwd);
+			} });
+			if (intent === "deny") return { block: true as const, reason: "guard: structured deny rule saved" };
+			// A save never grants execution: loop and reauthorize under the committed policy.
+		}
+	}
 	pi.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "grep" && event.toolName !== "ffgrep") return;
 		try { return filterSearchResult(event as unknown as SearchResultEvent, { profile: state?.profile ?? "default", cwd: ctx.cwd, config: effectiveConfig() }); }

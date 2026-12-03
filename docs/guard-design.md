@@ -24,6 +24,35 @@ see the decision log), plus changes to `extensions/subagent/`. The standalone
 removed outright (see the decision log).
 Breaking changes are acceptable.
 
+## Structured-tool foundation settlement (2026-12-03)
+
+This is Step 1 of the shell-reduction workstream, distinct from the historical
+steps above. The production adapter registry is empty. Only exact registered
+identities are enforced; unknown tools, existing write/edit, and owned executors
+retain their established routes. Test adapters are not production tools.
+
+A registered adapter validates input and returns a stable execution identity and
+nonempty complete effects. Each effect has an adapter-defined subject and a
+read, write, or remote-write kind. Deny beats ask beats allow; each effect also
+passes the existing independent profile and path gates. An allow never overrides
+an independent safety prompt or denial. Invalid `toolRules` or unavailable
+runtime fail closed for enrolled tools. Classifier cells prompt rather than
+classifying structured inputs without an operation-aware contract.
+
+Approval covers the entire displayed call. Exact per-effect saves apply to those
+subjects even in future combinations, and their preview says so. Remote-write
+calls have once-only approvals. Before saving, compare the current call, runtime
+and disk configuration with the reviewed state, validate the hypothetical
+whole-call decision, and recheck at the transition commit boundary. Reauthorize
+after an allow save. The config write is not an interprocess transaction, so
+concurrent external writers can still race it.
+
+Subjects must encode action and target unambiguously, including effect kind
+where necessary; generated exact rules interpret wildcard characters literally.
+Path checks are lexical, not filesystem containment. The hook cannot bind a
+later extension's mutations or prevent symlink swaps: before enrolling a real
+tool, establish its execution-time input binding and filesystem safeguards.
+
 ## Goals
 
 1. Protect against prompt injection and against an AI model that misbehaves

@@ -39,6 +39,48 @@ export function compilePattern(pattern: string): RegExp {
 	return new RegExp(`^${escaped}$`, "i");
 }
 
+/** A general tool rule. Subjects are adapter-defined opaque strings, not paths. */
+export interface ToolRule {
+	tool: string;
+	subject?: string;
+	/** Exact is the default. Glob supports only * and ?, and is case-sensitive. */
+	match?: "exact" | "glob";
+}
+
+/** Validate an untrusted general rule without widening malformed rules. */
+export function parseToolRule(value: unknown): ToolRule | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const rule = value as Record<string, unknown>;
+	if (Object.keys(rule).some((key) => !["tool", "subject", "match"].includes(key))) return null;
+	if (typeof rule.tool !== "string" || !rule.tool || rule.tool !== rule.tool.trim()) return null;
+	if ("subject" in rule && typeof rule.subject !== "string") return null;
+	if ("match" in rule && (rule.match !== "exact" && rule.match !== "glob" || !("subject" in rule))) return null;
+	return { tool: rule.tool, ...("subject" in rule ? { subject: rule.subject as string } : {}), ...("match" in rule ? { match: rule.match as "exact" | "glob" } : {}) };
+}
+
+/** Match one adapter-provided subject; tool-wide rules also match an absent subject. */
+export function toolRuleMatches(rule: ToolRule, tool: string, subject?: string): boolean {
+	if (rule.tool !== tool) return false;
+	if (rule.subject === undefined) return true;
+	if (subject === undefined) return false;
+	if (rule.match !== "glob") return rule.subject === subject;
+	// Dynamic programming avoids exponential regex backtracking on repeated stars.
+	// Array.from gives ? one Unicode code point, including a newline.
+	const chars = Array.from(subject);
+	let previous = new Uint8Array(chars.length + 1);
+	previous[0] = 1;
+	for (const token of rule.subject) {
+		const next = new Uint8Array(chars.length + 1);
+		if (token === "*") next[0] = previous[0];
+		for (let i = 1; i <= chars.length; i++) {
+			if (token === "*") next[i] = previous[i] || next[i - 1];
+			else if (previous[i - 1] && (token === "?" || token === chars[i - 1])) next[i] = 1;
+		}
+		previous = next;
+	}
+	return previous[chars.length] === 1;
+}
+
 export interface ParsedRule {
 	tool: string;
 	pattern?: string;

@@ -18,6 +18,28 @@ implementations and their tests were deleted on 2026-10-28 after porting
 frame-protocol coverage to `tests/guard-worker-protocol.test.mts`, which tests
 the live guard implementations.
 
+## Structured-tool rule foundation
+
+Guard has an opt-in adapter and effect authorization path for structured tools.
+The production adapter registry is **empty**: `toolRules` do not enforce or
+change permissions for any current tool, including `write`, `edit`, or remote
+writes. Test adapters exercise the foundation only; they do not establish the
+schemas or execution safety of future tools.
+
+For an enrolled tool, `toolRules` has `deny`, `ask`, and `allow` arrays of
+objects such as `{ "tool": "example", "subject": "read:target" }`. Tool names
+and subjects are case-sensitive. An omitted subject matches the whole tool;
+exact subjects are the default, while `"match": "glob"` enables `*` and `?`.
+Deny takes precedence over ask, then allow; every effect also passes its
+independent safety checks. Invalid tool-rule configuration denies enrolled calls.
+Interactive exact saves apply to each displayed effect independently, including
+in future calls. Remote-write effects offer once-only approval, not persistence.
+
+Path checks at the hook are lexical. They do not establish physical containment
+or prevent symlink replacement and check/use races. A future adapter must bind
+its validated input to execution, and its executor must provide appropriate
+filesystem protections; passing a hook check alone is not sufficient.
+
 ## Tools and enforcement (step 3)
 
 `runtime.ts` owns the four tools, one execution queue, and the policy

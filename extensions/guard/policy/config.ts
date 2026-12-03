@@ -28,7 +28,7 @@ import { clearModelPin, coerceModelPin, writeModelPin } from "../../shared/model
 import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
-import { compilePattern } from "./rules.ts";
+import { compilePattern, parseToolRule, type ToolRule } from "./rules.ts";
 import {
 	DEFAULT_MASK_EXCEPTIONS,
 	DEFAULT_MASK_PATTERNS,
@@ -46,6 +46,13 @@ export interface HostBashRules {
 	allow?: string[];
 	deny?: string[];
 	ask?: string[];
+}
+
+/** General tool rules are parsed but not enforced by this configuration layer. */
+export interface ToolRules {
+	allow?: ToolRule[];
+	deny?: ToolRule[];
+	ask?: ToolRule[];
 }
 
 export interface GuardConfig {
@@ -67,6 +74,8 @@ export interface GuardConfig {
 	webFetchAllow?: string[];
 	/** HostBash(...) rules for the host shell tier. */
 	hostBash?: HostBashRules;
+	/** General tool rules; enforcement requires a separate registered adapter. */
+	toolRules?: ToolRules;
 	/** Read roots for the read-only tier's path containment. */
 	readRoots?: string[];
 	/** Writable roots for write/edit (default profile) and redirect exemptions. */
@@ -104,6 +113,9 @@ export interface ResolvedGuardConfig {
 	discoveryTimeoutMs: number;
 	webFetchAllow: string[];
 	hostBash: Required<HostBashRules>;
+	toolRules: Required<ToolRules>;
+	/** Invalid tool-rule configuration must not weaken enrolled tools. */
+	toolRulesInvalid?: boolean;
 	readRoots: string[];
 	writeRoots: string[];
 	/** The opt-in Gondolin macOS VM backend switch (user config only). */
@@ -186,6 +198,22 @@ export function loadProjectConfigRaw(cwd: string, warnings: string[] = []): Guar
 
 export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
 	writeJson(projectConfigPath(cwd), cfg);
+}
+
+/** Append exact structured rules without discarding malformed or unrelated config. */
+export function saveExactToolRules(scope: "user" | "project", cwd: string, intent: "allow" | "deny", rules: readonly ToolRule[], home: string = homedir()): void {
+	const warnings: string[] = [];
+	const existing = scope === "user" ? loadUserConfigRaw(home, warnings) : loadProjectConfigRaw(cwd, warnings);
+	const parsed = coerceToolRules(existing.toolRules, warnings, scope);
+	if (warnings.length) throw new Error("cannot save rules to invalid guard configuration");
+	for (const rule of rules) {
+		const valid = parseToolRule(rule);
+		if (!valid || valid.subject === undefined || valid.match === "glob") throw new Error("only exact tool rules can be saved");
+		if (!parsed[intent].some((item) => item.tool === valid.tool && item.subject === valid.subject && item.match !== "glob")) parsed[intent].push(valid);
+	}
+	const next = { ...existing, toolRules: parsed };
+	if (scope === "user") saveUserConfig(next, home);
+	else saveProjectConfig(cwd, next);
 }
 
 /**
@@ -288,6 +316,31 @@ function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRule
 	};
 }
 
+function coerceToolRules(raw: unknown, warnings: string[], scope: string): Required<ToolRules> {
+	const result: Required<ToolRules> = { allow: [], deny: [], ask: [] };
+	if (raw === undefined) return result;
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		warnings.push(`guard config: ${scope} toolRules must be an object; ignoring it`);
+		return result;
+	}
+	for (const [slot, value] of Object.entries(raw)) {
+		if (slot !== "allow" && slot !== "deny" && slot !== "ask") {
+			warnings.push(`guard config: ${scope} toolRules.${slot} is unknown; ignoring it`);
+			continue;
+		}
+		if (!Array.isArray(value)) {
+			warnings.push(`guard config: ${scope} toolRules.${slot} must be a list; ignoring it`);
+			continue;
+		}
+		for (const [index, item] of value.entries()) {
+			const rule = parseToolRule(item);
+			if (!rule) warnings.push(`guard config: ${scope} toolRules.${slot}[${index}] is invalid; ignoring it`);
+			else result[slot].push(rule);
+		}
+	}
+	return result;
+}
+
 function coerceValidators(raw: unknown, warnings: string[]): Record<string, string> | undefined {
 	if (raw === undefined) return undefined;
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
@@ -350,6 +403,10 @@ export function mergeConfig(
 			: typeof user.cycleShortcut === "string" && user.cycleShortcut
 				? user.cycleShortcut
 				: "ctrl+alt+g";
+	const toolRuleWarnings = warnings.length;
+	const userToolRules = coerceToolRules(user.toolRules, warnings, "user");
+	const projectToolRules = coerceToolRules(project.toolRules, warnings, "project");
+	const toolRulesInvalid = warnings.length !== toolRuleWarnings;
 	const validatorsRaw = { ...coerceValidators(user.bashValidators, warnings), ...coerceValidators(project.bashValidators, warnings) };
 	// toolClasses: project wins per key; invalid classes are warned and ignored.
 	const userClasses = coerceToolClasses(user.toolClasses, warnings) ?? {};
@@ -404,6 +461,13 @@ export function mergeConfig(
 			deny: dedupe([...coerceHostBash(user.hostBash, warnings).deny, ...coerceHostBash(project.hostBash, warnings).deny]),
 			ask: dedupe([...coerceHostBash(user.hostBash, warnings).ask, ...coerceHostBash(project.hostBash, warnings).ask]),
 		},
+		// Keep scope order and duplicates; this layer does not decide precedence.
+		toolRules: {
+			allow: [...userToolRules.allow, ...projectToolRules.allow],
+			deny: [...userToolRules.deny, ...projectToolRules.deny],
+			ask: [...userToolRules.ask, ...projectToolRules.ask],
+		},
+		toolRulesInvalid,
 		readRoots: dedupe([...stringList(user.readRoots, warnings, "readRoots"), ...stringList(project.readRoots, warnings, "readRoots")]),
 		writeRoots: dedupe([...stringList(user.writeRoots, warnings, "writeRoots"), ...stringList(project.writeRoots, warnings, "writeRoots")]),
 		gondolin,
@@ -507,6 +571,9 @@ export function discoveryNoticeText(cfg: ResolvedGuardConfig): string | null {
 
 /** Load and merge both scopes; warnings go to console.warn. */
 export function loadConfig(cwd: string, home: string = homedir()): ResolvedGuardConfig {
-	const { user, project } = loadConfigRaws(cwd, home);
-	return mergeConfig(user, project, cwd, home);
+	const { user, project, warnings } = loadConfigRaws(cwd, home);
+	const merged = mergeConfig(user, project, cwd, home);
+	// An unreadable or invalid config could contain a tool deny/ask rule.
+	if (warnings.length > 0) merged.toolRulesInvalid = true;
+	return merged;
 }
