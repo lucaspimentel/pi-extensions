@@ -955,7 +955,7 @@ test("listing reports resolved panelists and judges, unresolved agents, roles, t
 		assert.equal(rejectedSc.ignoredPanels.length, 1);
 		assert.equal(rejectedSc.ignoredPanels[0].name, "subagent.json");
 		assert.match(rejectedSc.ignoredPanels[0].reason, /panels\."bad": preset should be an object/);
-		assert.ok(rejected.content[0].text.includes(rejectedSc.ignoredPanels[0].reason.replaceAll('"', '\\"')));
+		assert.ok(rejected.content[0].text.includes(JSON.stringify(rejectedSc.ignoredPanels[0])));
 
 		configure(agentDir, {});
 		const empty = await runList(h, cwd);
