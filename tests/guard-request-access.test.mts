@@ -269,6 +269,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000, stepMs = 5): 
 
 // ── Registration shape and classification ────────────────────────────────────
 
+const posixGrantPaths = { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false };
+
 test("request_read_access registers with the specified shape and a mutation-declaring description", () => {
 	const h = makeHarness();
 	const registered = tool(h);
@@ -319,7 +321,7 @@ test("request_read_access refuses before the session state exists", async () => 
 
 // ── Decision contract (real decisionFor through the registered flow) ─────────
 
-test("prompt decision in an interactive session opens the dialog; declining grants nothing", async () => {
+test("prompt decision in an interactive session opens the dialog; declining grants nothing", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -361,7 +363,7 @@ test("deny decisions refuse with the cause and never open a dialog", async () =>
 	});
 });
 
-test("a nested call labels the read-grant dialog title with the codemode origin", async () => {
+test("a nested call labels the read-grant dialog title with the codemode origin", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -404,7 +406,7 @@ test("a nested call's read-grant deny reason carries the codemode origin suffix"
 	});
 });
 
-test("allow decisions still open the dialog and never grant automatically", async () => {
+test("allow decisions still open the dialog and never grant automatically", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -480,10 +482,15 @@ test("the real classifier request carries the tool name and path, evaluates once
 		const result = await tool(h).execute("id", { path: requestPath }, undefined, undefined, ctx);
 		assert.equal(registry.prompts.length, 1, "hook + execute share one evaluation via the classifier cache");
 		assert.match(registry.prompts[0], /request_read_access/);
-		assert.match(registry.prompts[0], new RegExp(requestPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-		assert.equal(calls.length, 1, "an allow verdict still reaches the dialog");
+		assert.ok(registry.prompts[0].includes(JSON.stringify({ path: requestPath })), "the serialized request path reaches the classifier");
 		assert.equal(result.isError, true);
-		assert.match(resultText(result), /the request was not approved/);
+		if (process.platform === "win32") {
+			assert.equal(calls.length, 0);
+			assert.match(resultText(result), /not an absolute path/);
+		} else {
+			assert.equal(calls.length, 1, "an allow verdict still reaches the dialog");
+			assert.match(resultText(result), /the request was not approved/);
+		}
 		await shutdownSession(h);
 	});
 });
@@ -540,15 +547,20 @@ test("classifierEnvironment and classifierAllow reach the prompt without bypassi
 		assert.equal(registry.prompts.length, 1, "the configured lists do not block evaluation");
 		assert.match(registry.prompts[0], /Trusted fixture domain: example\.test/);
 		assert.match(registry.prompts[0], /Reading fixture directories under the real home/);
-		assert.equal(calls.length, 1, "the configured lists do not bypass evaluation either");
-		assert.match(resultText(result), /the request was not approved/);
+		if (process.platform === "win32") {
+			assert.equal(calls.length, 0);
+			assert.match(resultText(result), /not an absolute path/);
+		} else {
+			assert.equal(calls.length, 1, "the configured lists do not bypass evaluation either");
+			assert.match(resultText(result), /the request was not approved/);
+		}
 		await shutdownSession(h);
 	});
 });
 
 // ── Grant outcomes ───────────────────────────────────────────────────────────
 
-test("a session grant names the root, scope, and worker-disposal consequence without touching disk config", async () => {
+test("a session grant names the root, scope, and worker-disposal consequence without touching disk config", posixGrantPaths, async () => {
 	const external = externalDir();
 	writeFileSync(path.join(external, "data.txt"), "granted-read");
 	await withTempHome(async () => {
@@ -574,7 +586,7 @@ test("a session grant names the root, scope, and worker-disposal consequence wit
 	});
 });
 
-test("a persistent project save writes .pi/guard.local.json, names the destination, and states the no-replay consequence", async () => {
+test("a persistent project save writes .pi/guard.local.json, names the destination, and states the no-replay consequence", posixGrantPaths, async () => {
 	const external = externalDir();
 	writeFileSync(path.join(external, "data.txt"), "allowed");
 	await withTempHome(async () => {
@@ -599,7 +611,7 @@ test("a persistent project save writes .pi/guard.local.json, names the destinati
 	});
 });
 
-test("a persistent user save writes the user guard.json and names its destination", async () => {
+test("a persistent user save writes the user guard.json and names its destination", posixGrantPaths, async () => {
 	const external = externalDir();
 	writeFileSync(path.join(external, "data.txt"), "allowed");
 	await withTempHome(async () => {
@@ -621,7 +633,7 @@ test("a persistent user save writes the user guard.json and names its destinatio
 
 // ── Denial, cancellation, no-UI, capability-limited UI ───────────────────────
 
-test("an explicit denial delivers steering and persists nothing", async () => {
+test("an explicit denial delivers steering and persists nothing", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -642,7 +654,7 @@ test("an explicit denial delivers steering and persists nothing", async () => {
 	});
 });
 
-test("selector cancellation grants nothing, dispatches no steering, and writes nothing", async () => {
+test("selector cancellation grants nothing, dispatches no steering, and writes nothing", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -693,7 +705,7 @@ test("no-UI sessions get distinct actionable refusals and never open a dialog", 
 	});
 });
 
-test("capability-limited hosts offer session grant and deny only, append the offerable note on non-grants, and still grant sessions", async () => {
+test("capability-limited hosts offer session grant and deny only, append the offerable note on non-grants, and still grant sessions", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -731,7 +743,7 @@ test("capability-limited hosts offer session grant and deny only, append the off
 
 // ── Abort, concurrency, staleness, config races ──────────────────────────────
 
-test("aborting the owning signal while the dialog is open grants nothing and writes nothing", async () => {
+test("aborting the owning signal while the dialog is open grants nothing and writes nothing", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -756,7 +768,7 @@ test("aborting the owning signal while the dialog is open grants nothing and wri
 	});
 });
 
-test("an out-of-band config write during the open dialog is absorbed by the post-dialog snapshot", async () => {
+test("an out-of-band config write during the open dialog is absorbed by the post-dialog snapshot", posixGrantPaths, async () => {
 	// Documented divergence from the task spec (which expects no commit for a
 	// during-dialog mutation): the diskConfig snapshot is taken AFTER the
 	// dialog settles, so an out-of-band write is absorbed and the user's
@@ -847,7 +859,7 @@ test("a config write after the post-dialog snapshot fails closed at the signatur
 	});
 });
 
-test("a policy transition while the dialog is open invalidates it and fails closed before any write", async () => {
+test("a policy transition while the dialog is open invalidates it and fails closed before any write", posixGrantPaths, async () => {
 	// Through the extension, every epoch-advancing transition (here /guard
 	// reload) invalidates the dialog gate synchronously first, so the observed
 	// refusal is the gate invalidation; the post-answer epoch revalidation
@@ -876,7 +888,7 @@ test("a policy transition while the dialog is open invalidates it and fails clos
 	});
 });
 
-test("the one dialog gate serializes concurrent requests: the winner grants once, the loser sees invalidation", async () => {
+test("the one dialog gate serializes concurrent requests: the winner grants once, the loser sees invalidation", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();

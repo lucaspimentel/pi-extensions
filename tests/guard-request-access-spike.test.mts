@@ -27,6 +27,7 @@ import type { SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
 
 // ── Infrastructure ───────────────────────────────────────────────────────────
 
+const posixGrantPaths = { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false };
 const detection: SandboxDetection = { mode: "full", bwrapPath: "/usr/bin/bwrap", launcherPath: "/test/launcher", fdPath: null, prlimitPath: null, scanner: null, diagnostics: [] };
 
 function tempDir(prefix: string): string {
@@ -190,7 +191,7 @@ async function spikeGrantInteraction(deps: {
 
 // ── Session grant ────────────────────────────────────────────────────────────
 
-test("spike: session grant adds the root to session roots and the published policy", async () => {
+test("spike: session grant adds the root to session roots and the published policy", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: ["Grant for session"] });
@@ -207,7 +208,7 @@ test("spike: session grant adds the root to session roots and the published poli
 
 // ── Persistent save ──────────────────────────────────────────────────────────
 
-test("spike: persistent project save writes guard.local.json and merges into the policy", async () => {
+test("spike: persistent project save writes guard.local.json and merges into the policy", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: ["Save for project", "Confirm"], editors: [spike.external] });
@@ -222,7 +223,7 @@ test("spike: persistent project save writes guard.local.json and merges into the
 	} finally { spike.cleanup(); }
 });
 
-test("spike: an edited root that does not cover the request path is rejected by the loop", async () => {
+test("spike: an edited root that does not cover the request path is rejected by the loop", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const unrelated = externalDir();
@@ -241,7 +242,7 @@ test("spike: an edited root that does not cover the request path is rejected by 
 
 // ── Denial, cancellation, and no-UI outcomes ─────────────────────────────────
 
-test("spike: explicit denial delivers steering and persists nothing", async () => {
+test("spike: explicit denial delivers steering and persists nothing", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: ["Deny"], inputs: ["stop reading there"] });
@@ -255,7 +256,7 @@ test("spike: explicit denial delivers steering and persists nothing", async () =
 	} finally { spike.cleanup(); }
 });
 
-test("spike: selector cancellation grants nothing", async () => {
+test("spike: selector cancellation grants nothing", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: [undefined] });
@@ -275,7 +276,7 @@ test("spike: no UI returns an actionable diagnostic without opening a dialog", a
 	spike.cleanup();
 });
 
-test("spike: capability-limited UI offers session grant and deny only", async () => {
+test("spike: capability-limited UI offers session grant and deny only", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io, calls } = fakeIO({ selects: [undefined] }, true);
@@ -286,7 +287,7 @@ test("spike: capability-limited UI offers session grant and deny only", async ()
 	} finally { spike.cleanup(); }
 });
 
-test("spike: aborting the owning signal mid-dialog cancels without a grant or unhandled rejection", async () => {
+test("spike: aborting the owning signal mid-dialog cancels without a grant or unhandled rejection", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const blocker = Promise.withResolvers<string | undefined>();
@@ -305,7 +306,7 @@ test("spike: aborting the owning signal mid-dialog cancels without a grant or un
 
 // ── Epoch and config-race final revalidation ─────────────────────────────────
 
-test("spike: a stale epoch fails closed at commit and persists nothing", async () => {
+test("spike: a stale epoch fails closed at commit and persists nothing", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: ["Grant for session"] });
@@ -322,7 +323,7 @@ test("spike: a stale epoch fails closed at commit and persists nothing", async (
 	} finally { spike.cleanup(); }
 });
 
-test("spike: a config race while the dialog is open fails closed before any write", async () => {
+test("spike: a config race while the dialog is open fails closed before any write", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const { io } = fakeIO({ selects: ["Save for project", "Confirm"], editors: [spike.external] });
@@ -346,7 +347,7 @@ test("spike: a config race while the dialog is open fails closed before any writ
 
 // ── Transition semantics without workers ─────────────────────────────────────
 
-test("spike: the grant transition disposes the fake worker, preempts the active execution, and invalidates the queued one", async () => {
+test("spike: the grant transition disposes the fake worker, preempts the active execution, and invalidates the queued one", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const allow = async () => true;
@@ -399,7 +400,7 @@ test("spike: one dialog gate serializes the grant against a concurrent dialog", 
 
 // ── Path contracts the tool entry must uphold ────────────────────────────────
 
-test("spike: readGrantSuggestion walks a missing nested target up to the nearest existing directory", () => {
+test("spike: readGrantSuggestion walks a missing nested target up to the nearest existing directory", posixGrantPaths, () => {
 	const spike = setup();
 	try {
 		const requestPath = path.join(spike.external, "missing", "deep", "file.txt");
@@ -407,7 +408,7 @@ test("spike: readGrantSuggestion walks a missing nested target up to the nearest
 	} finally { spike.cleanup(); }
 });
 
-test("spike: the primitives resolve rather than reject relative input, so the tool entry must enforce isAbsolute", () => {
+test("spike: the primitives resolve rather than reject relative input, so the tool entry must enforce isAbsolute", posixGrantPaths, () => {
 	const spike = setup();
 	try {
 		mkdirSync(path.join(spike.cwd, "sub"));
