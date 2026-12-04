@@ -1098,15 +1098,22 @@ permits benign property names and quoted keywords such as `.include` and
 rather than guessing. jq 1.7 loads no modules at startup (verified against
 the jq manual/source: loading happens only via import/include, which the
 lexical gate rejects; there is no config file). Defense in depth: the jq
-child gets a minimal environment (exactly HOME and LC_ALL, no inherited
-credentials or loader-injection variables) with HOME overridden to a
+child gets a minimal environment (HOME and LC_ALL as the only nonempty
+variables, no inherited credentials or loader-injection variables). On Windows,
+libuv also carries HOMEDRIVE, HOMEPATH, LOGONSERVER, PATH, SYSTEMDRIVE,
+SYSTEMROOT, TEMP, USERDOMAIN, USERNAME, USERPROFILE, and WINDIR; each is set to
+an empty value to prevent inheritance from the parent. Real-child tests check
+the entire environment, including unexpected future inherited keys. The
+Windows resolver searches drive-qualified or UNC PATH entries for `jq.exe`
+(excluding Windows device namespaces), without a shell or
+`.cmd`/`.bat` fallback. An executable shim can still perform its own actions and
+is trusted like any other PATH-selected executable. HOME is overridden to a
 tool-owned guard FILE, proven unusable as a directory, so `~/.jq` and
 `$HOME/.jq` search locations cannot exist. `-L` is never passed and no
 caller-controlled flags, module paths, filter files, or input files are
 accepted; the expression is one argv element and the document flows
-through stdin. The binary's own directory ($ORIGIN) is a residual path,
-accepted because writing there requires root and canary tests assert
-startup loads nothing. Output is compact JSON lines; zero output is an
+through stdin. The binary's own directory ($ORIGIN) is a residual path; its trust
+depends on who can modify it, and canary tests assert startup loads nothing. Output is compact JSON lines; zero output is an
 empty filtered result, not failure; jq applies once to the final newly
 fetched batch, never to tool metadata. Target, completeness, errors, and
 continuation stay outside filtered output.

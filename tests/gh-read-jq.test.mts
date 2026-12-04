@@ -9,6 +9,8 @@
 // Run: node --test tests/gh-read-jq.test.mts
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import * as path from "node:path";
 
 import {
 	JQ_OUTPUT_CAP,
@@ -30,8 +32,33 @@ test("jq executable resolves to an absolute path", () => {
 	const resolved = resolveJqExecutable();
 	assert.equal(resolved.ok, true);
 	if (resolved.ok) {
-		assert.ok(resolved.path.startsWith("/"), `expected absolute path, got ${resolved.path}`);
-		assert.ok(resolved.path.endsWith("jq"));
+		assert.ok(path.isAbsolute(resolved.path), `expected absolute path, got ${resolved.path}`);
+		assert.equal(resolved.path, realpathSync(resolved.path), "the selected executable is canonicalized");
+	}
+});
+
+test("jq resolution ignores relative PATH entries and command wrappers on Windows", { skip: process.platform !== "win32" ? "Windows executable resolution" : false }, () => {
+	const base = mkdtempSync(path.join(process.cwd(), ".jq-resolution-"));
+	const oldPath = process.env.PATH;
+	try {
+		const first = path.join(base, "first");
+		const second = path.join(base, "second");
+		mkdirSync(first); mkdirSync(second);
+		writeFileSync(path.join(first, "jq.cmd"), "not an executable");
+		writeFileSync(path.join(first, "jq.exe"), "relative candidate");
+		writeFileSync(path.join(second, "jq.exe"), "fixture");
+		const relative = path.relative(process.cwd(), first);
+		const currentDriveRooted = first.slice(path.parse(first).root.length - 1);
+		const driveRelative = `${path.parse(first).root.slice(0, 2)}${relative}`;
+		const devicePath = `\\\\?\\${first}`;
+		process.env.PATH = ["", relative, driveRelative, currentDriveRooted, devicePath, second].join(path.delimiter);
+		assert.deepEqual(resolveJqExecutable(), { ok: true, path: realpathSync(path.join(second, "jq.exe")) });
+		rmSync(path.join(first, "jq.exe"));
+		process.env.PATH = ["", relative, first].join(path.delimiter);
+		assert.equal(resolveJqExecutable().ok, false);
+	} finally {
+		if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+		rmSync(base, { recursive: true, force: true });
 	}
 });
 
@@ -73,7 +100,7 @@ test("real jq: compact output, zero output is an empty result, multiple values a
 	assert.equal(prepared.kind, "prepared");
 	const one = await executeJq(prepared, '.a', '{"a":42}', { deadlineAt: DEADLINE });
 	assert.equal(one.kind, "result");
-	if (one.kind === "result") assert.equal(one.output, "42\n");
+	if (one.kind === "result") assert.match(one.output, /^42\r?\n$/);
 
 	const zero = await runJq(".missing // empty", '{"a":1}', { deadlineAt: DEADLINE });
 	assert.equal(zero.kind, "result");
@@ -83,7 +110,7 @@ test("real jq: compact output, zero output is an empty result, multiple values a
 	}
 
 	const many = await runJq(".[]", "[1,2,3]", { deadlineAt: DEADLINE });
-	if (many.kind === "result") assert.equal(many.output, "1\n2\n3\n");
+	if (many.kind === "result") assert.match(many.output, /^1\r?\n2\r?\n3\r?\n$/);
 });
 
 test("real jq: syntax errors are caught in preflight (exit 3) before execution", async () => {
@@ -104,7 +131,7 @@ test("real jq: environment is minimal and credential-free; HOME is an unusable g
 	const guard = createJqHomeGuardFile();
 	try {
 		const env = buildJqEnv(guard);
-		assert.deepEqual(Object.keys(env).sort(), ["HOME", "LC_ALL"]);
+		assert.deepEqual(Object.entries(env).filter(([, value]) => value !== "").map(([key]) => key).sort(), ["HOME", "LC_ALL"]);
 		assert.notEqual(env.HOME, process.env.HOME);
 	} finally {
 		deleteJqHomeGuardFile(guard);
@@ -177,11 +204,26 @@ test("real jq: stdin-only behavior, invalid expressions at runtime, and excessiv
 	}
 });
 
-test("real jq: expressions with env/$ENV see only the minimal tool environment", async () => {
-	const result = await runJq('[$ENV | keys[]] | sort | join(",")', "null", { deadlineAt: DEADLINE });
-	assert.equal(result.kind, "result");
-	if (result.kind === "result") {
-		assert.equal(JSON.parse(result.output), "HOME,LC_ALL", "jq children get exactly HOME and LC_ALL, no inherited secrets");
+test("real jq: expressions see only the approved child environment", async () => {
+	const sentinel = "guard-jq-environment-sentinel";
+	const names = ["GUARD_JQ_SECRET_SENTINEL", "USERPROFILE", "HOMEPATH", "LOGONSERVER"];
+	const previous = names.map((name) => process.env[name]);
+	try {
+		for (const name of names) process.env[name] = sentinel;
+		const result = await runJq('$ENV', "null", { deadlineAt: DEADLINE });
+		assert.equal(result.kind, "result");
+		if (result.kind === "result") {
+			const env = JSON.parse(result.output) as Record<string, string>;
+			const windowsEmpty = ["HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR"];
+			assert.deepEqual(Object.keys(env).sort(), ["HOME", "LC_ALL", ...(process.platform === "win32" ? windowsEmpty : [])].sort());
+			assert.deepEqual(Object.keys(env).filter((key) => env[key] !== "").sort(), ["HOME", "LC_ALL"]);
+			assert.ok(!Object.values(env).some((value) => value.includes(sentinel)));
+			assert.notEqual(env.HOME, process.env.HOME);
+		}
+	} finally {
+		for (let i = 0; i < names.length; i++) {
+			if (previous[i] === undefined) delete process.env[names[i]]; else process.env[names[i]] = previous[i];
+		}
 	}
 });
 

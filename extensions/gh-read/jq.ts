@@ -22,13 +22,14 @@
  * source: module loading happens only via import/include in the program, and
  * startup reads no config file). Defense in depth is still applied: the jq
  * child gets a minimal environment with HOME overridden to a tool-owned
- * guard FILE (never a directory), so `~/.jq` and `$HOME/.jq` module search
+ * guard FILE (never a directory). Windows also has empty entries to prevent
+ * libuv from inheriting its required variables from the parent, so `~/.jq` and `$HOME/.jq` module search
  * locations are unusable. `-L` is never passed and no caller-controlled
  * flags, module paths, filter files, or input files are accepted: the
  * expression arrives as a single argv element and the document through
  * stdin. The jq binary's own directory ($ORIGIN search path) is a residual
- * path, accepted because writing there requires root and module canary tests
- * assert startup loads nothing.
+ * path whose trust depends on who can modify it; module canary tests assert
+ * startup loads nothing.
  *
  * Output: compact JSON values separated by newlines (-c). Zero output is an
  * empty filtered result, not a failure. Output and stderr are bounded pipes
@@ -39,7 +40,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, realpathSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { TEARDOWN_GRACE_MS, type ApiClock, defaultClock } from "./api-spawn.ts";
 
 /** Retained jq stdout cap; bytes past it are counted and dropped. */
@@ -75,9 +76,9 @@ export function setJqSpawnOverride(fn: SpawnFunction | null): void {
 /** Resolves jq from PATH to an absolute executable; never runs it. */
 export function resolveJqExecutable(): { ok: true; path: string } | { ok: false; reason: string } {
 	const pathEnv = process.env.PATH ?? "";
-	for (const dir of pathEnv.split(":")) {
-		if (dir.length === 0) continue;
-		const candidate = join(dir, "jq");
+	for (const dir of pathEnv.split(delimiter)) {
+		if (dir.length === 0 || (process.platform === "win32" && (!isAbsolute(dir) || !/^(?![\\/]{2}[?.][\\/])(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/.test(dir)))) continue;
+		const candidate = join(dir, process.platform === "win32" ? "jq.exe" : "jq");
 		try {
 			return { ok: true, path: realpathSync(candidate) };
 		} catch {
@@ -255,10 +256,12 @@ export function deleteJqHomeGuardFile(guard: string): void {
 
 /** Minimal environment for jq: no inherited credentials or loader-injection variables. */
 export function buildJqEnv(homeGuard: string): Record<string, string> {
-	return {
-		HOME: homeGuard,
-		LC_ALL: "C.UTF-8",
-	};
+	const env: Record<string, string> = { HOME: homeGuard, LC_ALL: "C.UTF-8" };
+	if (process.platform === "win32") {
+		// libuv otherwise copies these variables from the parent on Windows.
+		for (const name of ["HOMEDRIVE", "HOMEPATH", "LOGONSERVER", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR"]) env[name] = "";
+	}
+	return env;
 }
 
 interface SpawnedChild {
