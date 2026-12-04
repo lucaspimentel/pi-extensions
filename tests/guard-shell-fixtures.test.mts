@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { fixtureContext, observeFixture, type Fixture } from "./guard-shell-fixture-policy.mts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "guard-shell-fixtures-")));
-for (const path of Object.values(fixtureContext(root).replacements).filter(p => p.startsWith(root))) mkdirSync(path, { recursive: true });
+for (const path of Object.values(fixtureContext(root).replacements).filter(p => p.startsWith(root.replaceAll("\\", "/")))) mkdirSync(path, { recursive: true });
 after(() => rmSync(root, { recursive: true, force: true }));
 const parts = ["hard", "widening", "incompleteness"] as const;
 const fixtures = Object.fromEntries(parts.map(part => [part, JSON.parse(readFileSync(new URL(`./fixtures/guard-shell/${part}.json`, import.meta.url), "utf8")) as Fixture[]]));

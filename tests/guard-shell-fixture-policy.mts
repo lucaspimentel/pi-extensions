@@ -6,11 +6,14 @@ import { analyzeHostCommand } from "../extensions/guard/policy/shellast.ts";
 import type { Profile } from "../extensions/guard/policy/profiles.ts";
 
 export function fixtureContext(root: string) {
+	// These paths are interpolated into Bash source, where backslashes escape
+	// the next character rather than acting as Windows path separators.
+	const shellPath = (name: string) => join(root, name).replaceAll("\\", "/");
 	const replacements: Record<string, string> = {
-		"{{CWD}}": join(root, "workspace"),
-		"{{READ}}": join(root, "read"),
-		"{{WRITE}}": join(root, "write"),
-		"{{OUTSIDE}}": join(root, "outside"),
+		"{{CWD}}": shellPath("workspace"),
+		"{{READ}}": shellPath("read"),
+		"{{WRITE}}": shellPath("write"),
+		"{{OUTSIDE}}": shellPath("outside"),
 		"{{ITEM_ID}}": "synthetic-item",
 	};
 	const expand = (text: string) => Object.entries(replacements).reduce((s, [key, value]) => s.replaceAll(key, value), text);
