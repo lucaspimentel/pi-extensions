@@ -18,6 +18,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/guard-home"
           env -u CARGO_HOME -u RUSTUP_HOME HOME="$RUNNER_TEMP/guard-home" strace -f -e trace=openat,unshare -o "$RUNNER_TEMP/guard-strace" node tests/guard-sandbox-integration.test.mts
           grep -F setgroups "$RUNNER_TEMP/guard-strace" || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          env -u CARGO_HOME -u RUSTUP_HOME HOME="$RUNNER_TEMP/guard-home" node tests/guard-sandbox-integration.test.mts
   windows:
     runs-on: windows-latest
     steps:

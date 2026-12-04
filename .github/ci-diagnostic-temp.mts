@@ -11,7 +11,7 @@ import { explainHostShellCommand } from '../extensions/guard/policy/decision.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'ci-diag-'));
 try {
-  console.log('TEMP ROOT', root, 'REAL', realpathSync(root));
+  console.log('TEMP ROOT', root, 'REAL', realpathSync(root), 'NATIVE', realpathSync.native(root));
   console.log('GIT LOCATION', spawnSync('where.exe', ['git'], { encoding: 'utf8' }).stdout);
   console.log('GIT VERSION', spawnSync('git', ['--version'], { encoding: 'utf8' }).stdout);
   const init = spawnSync('git', ['init', root], { encoding: 'utf8' });
