@@ -48,3 +48,27 @@ jobs:
           done
       - run: npx tsc --noEmit
       - run: npm run test:ci
+
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Create isolated test home
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\pi-test-home" | Out-Null
+      - name: Run tests
+        shell: pwsh
+        env:
+          HOME: ${{ runner.temp }}\pi-test-home
+          USERPROFILE: ${{ runner.temp }}\pi-test-home
+        run: |
+          Get-Command jq.exe -ErrorAction Stop | Out-Null
+          jq.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:ci
