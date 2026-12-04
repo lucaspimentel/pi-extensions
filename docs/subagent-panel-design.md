@@ -48,8 +48,9 @@ and inline parameters (`single`, `tasks[i]`, `chain[i]`, `panelists[i]`,
 resolved (removing `inheritsDispatchConfig` omission for pinned agents), and
 session fallback skips `settings.modelThinkingLevels`. Panelists dedupe by
 `(agent, model, thinking)`, judge blocks include `thinking: <resolved | "inherit">`,
-collision-aware labels qualify shared models with `(agent)`, `(thinking)`,
-`(agent, thinking)`, or `#N`, and `subagent_list` reports `thinking` (`string | null`)
+panelist and judge labels show `model (thinking)` (qualifying shared models
+with `(agent, thinking)` or `#N`), single/chain/parallel usage lines show
+`model (thinking)`, and `subagent_list` reports `thinking` (`string | null`)
 on agents, panelists, and judge.
 
 Everything lands in `extensions/subagent/`. The standalone `model-panel`

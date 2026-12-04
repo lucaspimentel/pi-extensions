@@ -314,12 +314,14 @@ What a call does:
   when there is one, then a section per panelist (mark, tool calls, error line
   and answer, usage) and the judge with every attempt, then a `Total:`. A
   running panel shows progress from details instead, with `⏳` for pending
-  sections and no expand hint. Seats sharing a full model ID disambiguate with
-  `model (agent)`, `model (thinking)`, `model (agent, thinking)`, or `#1`/`#2`
-  ordinal fallback when seats remain identical in fallback answers, usage/failure
-  lines, notices, and running/expanded views; unique models keep their existing
-  labels. Labels use all configured seats, including pending, failed, and refused
-  ones, so attribution does not change as the run progresses.
+  sections and no expand hint. Panelist labels always show `model (thinking)`
+  (or `inherit` when unset), qualifying shared models with `model (agent, thinking)`
+  when agents differ and `#1`/`#2` ordinal fallback when seats remain identical
+  in fallback answers, usage/failure lines, notices, and running/expanded views;
+  judge headers and usage lines show `model (thinking)` too, and single/chain/parallel
+  usage lines show `model (thinking)` next to the model name. Labels use all
+  configured seats, including pending, failed, and refused ones, so attribution
+  does not change as the run progresses.
 
 Tool availability is a runtime property, not a declaration. `resolveAgentTools`
 drops every declared name the dispatching session did not register, and only

@@ -120,6 +120,7 @@ function formatUsageStats(
 		turns?: number;
 	},
 	model?: string,
+	thinkingLevel?: ThinkingLevel,
 ): string {
 	const parts: string[] = [];
 	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
@@ -131,7 +132,7 @@ function formatUsageStats(
 	if (usage.contextTokens && usage.contextTokens > 0) {
 		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
 	}
-	if (model) parts.push(model);
+	if (model) parts.push(`${model} (${thinkingLevel ?? "inherit"})`);
 	return parts.join(" ");
 }
 
@@ -539,9 +540,9 @@ function buildPanelNotices(
 }
 
 /**
- * Collision-aware seat labels in `results` order:
- * unique model -> `model`; shared model disambiguates with `(agent)`,
- * `(thinking)`, `(agent, thinking)`, and `#N` ordinal fallback when seats
+ * Seat labels in `results` order:
+ * `model (thinking)` by default; shared models with differing agents qualify as
+ * `model (agent, thinking)`, and `#N` ordinal fallback disambiguates seats that
  * remain identical. Uses explicit indices and `??` so `"off"` is preserved.
  */
 function panelistLabels(results: readonly PanelistResult[]): string[] {
@@ -553,22 +554,15 @@ function panelistLabels(results: readonly PanelistResult[]): string[] {
 	});
 
 	const baseLabels = results.map((result) => {
+		const thinking = result.thinkingLevel ?? "inherit";
 		const peerIndices = byModel.get(result.model)!;
-		if (peerIndices.length === 1) return result.model;
-		const agents = new Set(peerIndices.map((idx) => results[idx].agent));
-		const thinkings = new Set(peerIndices.map((idx) => results[idx].thinkingLevel ?? "inherit"));
-		const agentsDiffer = agents.size > 1;
-		const thinkingDiffers = thinkings.size > 1;
-		if (agentsDiffer && thinkingDiffers) {
-			return `${result.model} (${result.agent}, ${result.thinkingLevel ?? "inherit"})`;
+		if (peerIndices.length > 1) {
+			const agents = new Set(peerIndices.map((idx) => results[idx].agent));
+			if (agents.size > 1) {
+				return `${result.model} (${result.agent}, ${thinking})`;
+			}
 		}
-		if (agentsDiffer) {
-			return `${result.model} (${result.agent})`;
-		}
-		if (thinkingDiffers) {
-			return `${result.model} (${result.thinkingLevel ?? "inherit"})`;
-		}
-		return result.model;
+		return `${result.model} (${thinking})`;
 	});
 
 	const counts = new Map<string, number>();
@@ -582,6 +576,15 @@ function panelistLabels(results: readonly PanelistResult[]): string[] {
 		seen.set(label, ordinal);
 		return `${label} #${ordinal}`;
 	});
+}
+
+function formatJudgeLabel(
+	judge: { model?: string; thinkingLevel?: ThinkingLevel; thinking?: ThinkingLevel } | null | undefined,
+): string {
+	if (!judge) return "none";
+	const model = judge.model ?? "session model";
+	const thinking = judge.thinkingLevel ?? judge.thinking ?? "inherit";
+	return `${model} (${thinking})`;
 }
 
 /** Capped labeled sections, the fallback whenever there is no merged review. */
@@ -605,7 +608,7 @@ function formatLabeledPanelReviews(results: readonly PanelistResult[]): string {
 function formatPanelContent(details: PanelDetails): string {
 	const panel = details.panel;
 	const judge = details.judge;
-	const judgeLabel = judge ? judge.model ?? "session model" : "none";
+	const judgeLabel = formatJudgeLabel(judge);
 	const modelCount = details.results.length;
 	const lines = [`Panel ${panel?.name ?? "(unknown)"} (${modelCount} model${modelCount === 1 ? "" : "s"}; judge: ${judgeLabel})`];
 	for (const notice of details.notices) lines.push(`${notice.kind}: ${notice.reason}`);
@@ -626,7 +629,7 @@ function formatPanelContent(details: PanelDetails): string {
 		const retryNote = judge.attempts.length > 1 ? ` (${judge.attempts.length} attempts)` : "";
 		const lastAttempt = judge.attempts.at(-1);
 		const failure = !judgeIsMerged(judge) && lastAttempt ? ` failed: ${failureReason(lastAttempt)}` : "";
-		usageLines.push(`- judge ${judge.model ?? "session model"}: ${usageText(judge.usage)}${retryNote}${failure}`);
+		usageLines.push(`- judge ${judgeLabel}: ${usageText(judge.usage)}${retryNote}${failure}`);
 	}
 	if (usageLines.length > 0) lines.push("", ...usageLines);
 
@@ -2356,11 +2359,7 @@ export default function (pi: ExtensionAPI) {
 				const panel = details.panel;
 				const judge = details.judge;
 				const modelCount = details.results.length;
-				const judgeLabel = judge
-					? judge.model ?? "session model"
-					: panel?.judge
-						? panel.judge.model ?? "session model"
-						: "none";
+				const judgeLabel = judge ? formatJudgeLabel(judge) : formatJudgeLabel(panel?.judge);
 				const plural = modelCount === 1 ? "" : "s";
 				const name = panel?.name ?? "(unknown)";
 				const header = `${theme.fg("toolTitle", theme.bold(`Panel ${name}`))}${theme.fg("muted", ` (${modelCount} model${plural}; judge: ${judgeLabel})`)}`;
@@ -2533,7 +2532,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 					}
-					const usageStr = formatUsageStats(r.usage, r.model);
+					const usageStr = formatUsageStats(r.usage, r.model, r.thinkingLevel);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -2555,7 +2554,7 @@ export default function (pi: ExtensionAPI) {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				}
-				const usageStr = formatUsageStats(r.usage, r.model);
+				const usageStr = formatUsageStats(r.usage, r.model, r.thinkingLevel);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
 			}
@@ -2618,7 +2617,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const stepUsage = formatUsageStats(r.usage, r.model);
+						const stepUsage = formatUsageStats(r.usage, r.model, r.thinkingLevel);
 						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
 					}
 
@@ -2703,7 +2702,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const taskUsage = formatUsageStats(r.usage, r.model);
+						const taskUsage = formatUsageStats(r.usage, r.model, r.thinkingLevel);
 						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
 					}
 

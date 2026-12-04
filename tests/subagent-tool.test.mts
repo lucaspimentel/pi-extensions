@@ -618,11 +618,11 @@ test("panel spawns N panelists then the judge with effective models, fixed tools
 			assert.equal(details.judge.model, "p/judge");
 			assert.deepEqual(details.notices, []);
 			const text = result.content[0].text;
-			assert.ok(text.startsWith("Panel pair (2 models; judge: p/judge)\n"), text);
+			assert.ok(text.startsWith("Panel pair (2 models; judge: p/judge (high))\n"), text);
 			assert.ok(text.includes("judge merge"));
-			assert.ok(text.includes("- p/a: 1 turn ↑1 ↓1 $0.0001"));
-			assert.ok(text.includes("- p/org/b: 1 turn ↑1 ↓1 $0.0001"));
-			assert.ok(text.includes("- judge p/judge: 1 turn ↑1 ↓1 $0.0001"));
+			assert.ok(text.includes("- p/a (low): 1 turn ↑1 ↓1 $0.0001"));
+			assert.ok(text.includes("- p/org/b (high): 1 turn ↑1 ↓1 $0.0001"));
+			assert.ok(text.includes("- judge p/judge (high): 1 turn ↑1 ↓1 $0.0001"));
 			assert.ok(text.includes("Total: 3 turns ↑3 ↓3 $0.0003"));
 			const totalLine = text.split("\n").find((line) => line.startsWith("Total: "))!;
 			assert.equal(/ctx:\d/.test(totalLine), false, "context tokens are never summed into the total");
@@ -813,8 +813,8 @@ test("partial panel failures preserve successful output and all-failed panels ar
 			const h = makeHarness({ guard: true });
 			const mixed = await runSubagent(h, cwd, { panel: "pair", task: "x" });
 			assert.equal(mixed.isError, false);
-			assert.match(mixed.content[0].text, /\[p\/a\] completed\n\nsurvivor/);
-			assert.match(mixed.content[0].text, /\[p\/org\/b\] failed\n\nstderr: failed panelist/);
+			assert.match(mixed.content[0].text, /\[p\/a \(inherit\)\] completed\n\nsurvivor/);
+			assert.match(mixed.content[0].text, /\[p\/org\/b \(inherit\)\] failed\n\nstderr: failed panelist/);
 			assert.equal((mixed.details?.results as any[]).length, 2);
 			failAll = true;
 			assert.equal((await runSubagent(h, cwd, { panel: "pair", task: "x" })).isError, true);
@@ -1177,10 +1177,10 @@ test("failures are labeled as a partial merge and a one-answer merge as single-m
 			assert.equal(result.details.mergedOutput, "merged review");
 			assert.deepEqual(result.details.notices.map((n: any) => n.kind).sort(), ["partial-merge", "single-model-merge"]);
 			const partial = result.details.notices.find((n: any) => n.kind === "partial-merge");
-			assert.match(partial.reason, /1 of 2 panelists failed: p\/org\/b \(provider exploded\)/);
+			assert.match(partial.reason, /1 of 2 panelists failed: p\/org\/b \(inherit\) \(provider exploded\)/);
 			const text = result.content[0].text;
 			assert.ok(text.includes("merged review"));
-			assert.ok(text.includes("- p/org/b failed: provider exploded"));
+			assert.ok(text.includes("- p/org/b (inherit) failed: provider exploded"));
 			assert.equal((text.match(/### \[/g) ?? []).length, 0, "no fallback sections when the merge succeeded");
 			assert.equal(result.details.results.length, 2, "both panelists stay in configured order");
 			assert.equal(result.details.results[1].model, "p/org/b");
@@ -1204,8 +1204,8 @@ test("zero survivors skip the judge and return an error with every failure kept"
 			assert.equal(result.details.judge, null);
 			assert.deepEqual(result.details.notices.map((n: any) => n.kind), ["no-survivors"]);
 			const text = result.content[0].text;
-			assert.ok(text.includes("### [p/a] failed"));
-			assert.ok(text.includes("### [p/org/b] failed"));
+			assert.ok(text.includes("### [p/a (inherit)] failed"));
+			assert.ok(text.includes("### [p/org/b (inherit)] failed"));
 			assert.equal(text.includes("- judge"), false);
 		} finally { recording.restore(); }
 	});
@@ -1227,7 +1227,7 @@ test("a null judge skips the merge with no judge spawn, no judge usage line, and
 				assert.equal(result.details.judge, null);
 				assert.deepEqual(result.details.notices.map((n: any) => n.kind), ["merge-skipped"]);
 				const text = result.content[0].text;
-				assert.ok(text.includes("### [p/a] completed\n\nanswer"));
+				assert.ok(text.includes("### [p/a (inherit)] completed\n\nanswer"));
 				assert.equal(text.includes("- judge"), false);
 			} finally { recording.restore(); }
 		}
@@ -1289,8 +1289,8 @@ test("two failed judge attempts fall back to labeled sections and count both att
 			assert.deepEqual(result.details.notices.map((n: any) => n.kind), ["merge-failed"]);
 			assert.equal(result.details.notices[0].reason, "second failure", "the notice carries the judge's failure reason");
 			const text = result.content[0].text;
-			assert.ok(text.includes("### [p/a] completed\n\npanelist answer"));
-			assert.ok(text.includes("- judge p/judge: no usage (2 attempts) failed: second failure"));
+			assert.ok(text.includes("### [p/a (inherit)] completed\n\npanelist answer"));
+			assert.ok(text.includes("- judge p/judge (inherit): no usage (2 attempts) failed: second failure"));
 			assert.ok(text.includes("Total: 1 turn"));
 		} finally { recording.restore(); }
 	});
@@ -1384,7 +1384,7 @@ test("a guard refusal is a failed attempt that retries and then falls back", asy
 			}
 			assert.equal(result.details.mergedOutput, null);
 			assert.deepEqual(result.details.notices.map((n: any) => n.kind), ["merge-failed"]);
-			assert.ok(result.content[0].text.includes("### [p/a] completed"));
+			assert.ok(result.content[0].text.includes("### [p/a (inherit)] completed"));
 		} finally {
 			setBootstrapPathOverride(null);
 			recording.restore();
@@ -1424,8 +1424,8 @@ test("a judge timeout is terminal, keeps partial output, and never retries", asy
 			assert.equal(result.details.mergedOutput, null);
 			const text = result.content[0].text;
 			assert.ok(text.includes("timed out after 10 minutes"));
-			assert.ok(text.includes("### [p/a] completed"));
-			assert.ok(text.includes("- p/a: 1 turn ↑7 ↓3 $0.0002"));
+			assert.ok(text.includes("### [p/a (inherit)] completed"));
+			assert.ok(text.includes("- p/a (inherit): 1 turn ↑7 ↓3 $0.0002"));
 			assert.equal(text.includes("(2 attempts)"), false);
 		} finally { recording.restore(); }
 	});
@@ -1454,7 +1454,7 @@ test("abort during the judge keeps panelists and the judge's partial output with
 			assert.equal(result.details.judge.attempts[0].output, "partial judge text");
 			assert.equal(result.details.mergedOutput, null);
 			assert.deepEqual(result.details.notices.map((n: any) => n.kind), ["merge-aborted"]);
-			assert.ok(result.content[0].text.includes("### [p/a] completed\n\npanelist answer"));
+			assert.ok(result.content[0].text.includes("### [p/a (inherit)] completed\n\npanelist answer"));
 		} finally { recording.restore(); }
 	});
 });
@@ -1526,10 +1526,10 @@ test("totals include failed panelists and every attempt exactly once and never s
 			emitAnswer(recording.spawns[3], "merged", { input: 2, output: 1, totalTokens: 20, cost: { total: 0.0002 } });
 			const result = (await promise) as any;
 			const text = result.content[0].text;
-			assert.ok(text.includes("- p/a: 1 turn ↑10 ↓1 $0.0010"));
-			assert.ok(text.includes("- p/org/b failed: boom"));
+			assert.ok(text.includes("- p/a (inherit): 1 turn ↑10 ↓1 $0.0010"));
+			assert.ok(text.includes("- p/org/b (inherit) failed: boom"));
 			assert.ok(text.includes("usage: 1 turn ↑5 ↓1 $0.0005"));
-			assert.ok(text.includes("- judge p/judge: 1 turn ↑2 ↓1 $0.0002 (2 attempts)"));
+			assert.ok(text.includes("- judge p/judge (inherit): 1 turn ↑2 ↓1 $0.0002 (2 attempts)"));
 			assert.ok(text.includes("Total: 3 turns ↑17 ↓3 $0.0017"));
 			const totalLine = text.split("\n").find((line) => line.startsWith("Total: "))!;
 			assert.equal(/ctx:\d/.test(totalLine), false, "context tokens are never summed into the total");
@@ -1645,13 +1645,13 @@ test("the collapsed panel row reproduces the merged content with only metadata l
 		try {
 			assert.equal(result.content[0].text.includes("\u001b"), false, "model-facing content stays ANSI-free");
 			assert.deepEqual(renderPanel(h, result, { expanded: false }), [
-				"[success]✓ [dim]Panel pair (1 model; judge: p/judge)",
-				"[dim]single-model-merge: only p/a answered",
+				"[success]✓ [dim]Panel pair (1 model; judge: p/judge (inherit))",
+				"[dim]single-model-merge: only p/a (inherit) answered",
 				"",
 				"merged review",
 				"",
-				"[dim]- p/a: 1 turn ↑1 ↓1 $0.0001 ctx:2",
-				"[dim]- judge p/judge: 1 turn ↑1 ↓1 $0.0001",
+				"[dim]- p/a (inherit): 1 turn ↑1 ↓1 $0.0001 ctx:2",
+				"[dim]- judge p/judge (inherit): 1 turn ↑1 ↓1 $0.0001",
 				"",
 				"[dim]Total: 2 turns ↑2 ↓2 $0.0002",
 				"[muted](Ctrl+O to expand)",
@@ -1667,20 +1667,20 @@ test("the expanded panel row shows the merged review, one section per panelist, 
 		const { result, recording } = await runAnsweredPanel(h, cwd);
 		try {
 			assert.deepEqual(renderPanel(h, result, { expanded: true }), [
-				"[success]✓ [toolTitle][bold]Panel pair[muted] (1 model; judge: p/judge)",
-				"[dim]single-model-merge: only p/a answered",
+				"[success]✓ [toolTitle][bold]Panel pair[muted] (1 model; judge: p/judge (inherit))",
+				"[dim]single-model-merge: only p/a (inherit) answered",
 				"",
 				"[dim]Task: shared task",
 				"",
 				"[muted]─── merged review ───",
 				"merged review",
 				"",
-				"[muted]─── [accent]p/a [success]✓",
+				"[muted]─── [accent]p/a (inherit) [success]✓",
 				"",
 				"panelist answer",
 				"[dim]1 turn ↑1 ↓1 $0.0001 ctx:2",
 				"",
-				"[muted]─── [accent]judge p/judge [success]✓",
+				"[muted]─── [accent]judge p/judge (inherit) [success]✓",
 				"",
 				"merged review",
 				"[dim]1 turn ↑1 ↓1 $0.0001",
@@ -1736,7 +1736,7 @@ for (const outcome of ["disabled", "failed", "partial", "no-survivors"] as const
 				const text = result.content[0].text;
 				const expanded = renderPanel(h, result, { expanded: true }).join("\n");
 				for (const agent of ["reviewer", "researcher"]) {
-					const label = `p/shared (${agent})`;
+					const label = `p/shared (${agent}, inherit)`;
 					assert.ok(runningCollapsed.includes(`[accent]${label}`), runningCollapsed);
 					assert.ok(runningExpanded.includes(`[accent]${label}`), runningExpanded);
 					assert.ok(expanded.includes(`[accent]${label}`), expanded);
@@ -1744,10 +1744,10 @@ for (const outcome of ["disabled", "failed", "partial", "no-survivors"] as const
 					if (outcome !== "partial") assert.ok(text.includes(`### [${label}]`), text);
 				}
 				if (outcome === "partial") {
-					assert.ok(text.includes("single-model-merge: only p/shared (reviewer) answered"));
-					assert.ok(text.includes("panelists failed: p/shared (researcher) (researcher failed)"));
+					assert.ok(text.includes("single-model-merge: only p/shared (reviewer, inherit) answered"));
+					assert.ok(text.includes("panelists failed: p/shared (researcher, inherit) (researcher failed)"));
 				} else if (outcome === "no-survivors") {
-					assert.ok(text.includes("all 2 panelists failed: p/shared (reviewer) (reviewer failed); p/shared (researcher) (researcher failed)"));
+					assert.ok(text.includes("all 2 panelists failed: p/shared (reviewer, inherit) (reviewer failed); p/shared (researcher, inherit) (researcher failed)"));
 				}
 			} finally { recording.restore(); }
 		});
@@ -1767,20 +1767,20 @@ test("a running panel derives progress from details, marking pending models and 
 			await waitFor(() => updates.length > 0, "no streamed update");
 			const update = updates[updates.length - 1];
 			assert.deepEqual(renderPanel(h, update, { expanded: false, isPartial: true }), [
-				"[warning]⏳ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge)[accent] 0/2 done, 2 running, 0 pending",
-				"[warning]⏳ [accent]p/a",
-				"[warning]⏳ [accent]p/org/b",
+				"[warning]⏳ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge (inherit))[accent] 0/2 done, 2 running, 0 pending",
+				"[warning]⏳ [accent]p/a (inherit)",
+				"[warning]⏳ [accent]p/org/b (inherit)",
 			]);
 			assert.deepEqual(renderPanel(h, update, { expanded: true, isPartial: true }), [
-				"[warning]⏳ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge)",
+				"[warning]⏳ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge (inherit))",
 				"",
 				"[dim]Task: shared task",
 				"",
-				"[muted]─── [accent]p/a [warning]⏳",
+				"[muted]─── [accent]p/a (inherit) [warning]⏳",
 				"",
 				"partial a",
 				"",
-				"[muted]─── [accent]p/org/b [warning]⏳",
+				"[muted]─── [accent]p/org/b (inherit) [warning]⏳",
 				"",
 				"[dim]Total: 1 turn ↑1 ↓1 $0.0001",
 			]);
@@ -1836,22 +1836,22 @@ test("an unmerged panel skips the merge slot and marks the judge failed with eac
 			failAnswer(recording.spawns[3], "judge exploded again");
 			const lines = renderPanel(h, await promise, { expanded: true });
 			assert.deepEqual(lines, [
-				"[warning]◐ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge)",
+				"[warning]◐ [toolTitle][bold]Panel pair[muted] (2 models; judge: p/judge (inherit))",
 				"[dim]merge-failed: judge exploded again",
 				"",
 				"[dim]Task: shared task",
 				"",
-				"[muted]─── [accent]p/a [success]✓",
+				"[muted]─── [accent]p/a (inherit) [success]✓",
 				"",
 				"p/a answer",
 				"[dim]1 turn ↑1 ↓1 $0.0001 ctx:2",
 				"",
-				"[muted]─── [accent]p/org/b [success]✓",
+				"[muted]─── [accent]p/org/b (inherit) [success]✓",
 				"",
 				"p/org/b answer",
 				"[dim]1 turn ↑1 ↓1 $0.0001 ctx:2",
 				"",
-				"[muted]─── [accent]judge p/judge [error]✗[muted] (2 attempts)",
+				"[muted]─── [accent]judge p/judge (inherit) [error]✗[muted] (2 attempts)",
 				"[muted]attempt 1",
 				"[dim]Error: judge exploded",
 				"[muted]attempt 2",
@@ -1878,20 +1878,20 @@ test("the judge retry is labeled and each attempt keeps its error", async () => 
 			await waitFor(() => recording.spawns.length === 3, "judge retry never spawned");
 			emitAnswer(recording.spawns[2], "merged review attempt");
 			assert.deepEqual(renderPanel(h, await promise, { expanded: true }), [
-				"[success]✓ [toolTitle][bold]Panel pair[muted] (1 model; judge: p/judge)",
-				"[dim]single-model-merge: only p/a answered",
+				"[success]✓ [toolTitle][bold]Panel pair[muted] (1 model; judge: p/judge (inherit))",
+				"[dim]single-model-merge: only p/a (inherit) answered",
 				"",
 				"[dim]Task: shared task",
 				"",
 				"[muted]─── merged review ───",
 				"merged review attempt",
 				"",
-				"[muted]─── [accent]p/a [success]✓",
+				"[muted]─── [accent]p/a (inherit) [success]✓",
 				"",
 				"panelist answer",
 				"[dim]1 turn ↑1 ↓1 $0.0001 ctx:2",
 				"",
-				"[muted]─── [accent]judge p/judge [success]✓[muted] (2 attempts)",
+				"[muted]─── [accent]judge p/judge (inherit) [success]✓[muted] (2 attempts)",
 				"[muted]attempt 1",
 				"[dim]Error: judge exploded",
 				"[muted]attempt 2",
@@ -2723,8 +2723,55 @@ test("panelistLabels falls back to #1/#2 ordinals when rendered seats collide id
 		},
 	};
 	const expanded = renderPanel(h, result, { expanded: true }).join("\n");
-	assert.ok(expanded.includes("[accent]p/shared #1"), expanded);
-	assert.ok(expanded.includes("[accent]p/shared #2"), expanded);
+	assert.ok(expanded.includes("[accent]p/shared (high) #1"), expanded);
+	assert.ok(expanded.includes("[accent]p/shared (high) #2"), expanded);
+});
+
+test("single, chain, and parallel output render model (thinking) including off, effective session level, and inherit", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		configure(agentDir, { agents: { scout: { model: "p/scout", thinking: "off" } } });
+		const h = makeHarness({ guard: true, tools: ["read"] });
+		const recording = installControlledSpawn();
+		try {
+			// Single mode with pinned thinking "off"
+			const singlePromise = runSubagent(h, cwd, { agent: "scout", task: "one" });
+			await waitFor(() => recording.spawns.length === 1);
+			emitAnswer(recording.spawns[0], "done", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
+			const singleResult = await singlePromise;
+			for (const expanded of [false, true]) {
+				const rendered = renderPanel(h, singleResult, { expanded }).join("\n");
+				assert.ok(rendered.includes("p/scout (off)"), `single expanded=${expanded}: ${rendered}`);
+			}
+
+			// Parallel mode: one child uses effective session thinking ("high"), one falls back to "inherit"
+			const p1 = h.tools.get("subagent")!.execute(
+				"id1",
+				{ tasks: [{ agent: "worker", task: "t1" }] },
+				undefined,
+				undefined,
+				toolCtx(cwd, { model: { provider: "session", id: "m" }, thinkingLevel: "high" }),
+			);
+			await waitFor(() => recording.spawns.length === 2);
+			emitAnswer(recording.spawns[1], "w1", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
+			const r1 = await p1;
+			assert.ok(renderPanel(h, r1, { expanded: true }).join("\n").includes("session/m (high)"));
+
+			// Chain mode with undefined session thinking -> "inherit"
+			const c1 = h.tools.get("subagent")!.execute(
+				"id2",
+				{ chain: [{ agent: "worker", task: "c1" }] },
+				undefined,
+				undefined,
+				toolCtx(cwd, { model: { provider: "session", id: "m" } }),
+			);
+			await waitFor(() => recording.spawns.length === 3);
+			emitAnswer(recording.spawns[2], "c1 out", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
+			const cr1 = await c1;
+			assert.ok(renderPanel(h, cr1, { expanded: true }).join("\n").includes("session/m (inherit)"));
+		} finally {
+			recording.restore();
+		}
+	});
 });
 
 // ── Cleanup ───────────────────────────────────────────────────────────────────
