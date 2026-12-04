@@ -7,6 +7,7 @@
  * strings or numbers, so tests import this module directly with no fake pi.
  */
 
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 
 /** Per-answer byte cap, shared with the legacy parallel output truncation. */
@@ -31,6 +32,8 @@ export interface PanelReviewInput {
 	model: string;
 	/** The agent that ran this seat, so two seats sharing one model stay distinguishable. */
 	agent: string;
+	/** Resolved thinking level for this seat, or undefined when inherited. */
+	thinking?: ThinkingLevel;
 	task: string;
 	toolCallSummary: string;
 	status: "completed" | "failed";
@@ -196,6 +199,7 @@ export function buildPanelistBlock(review: PanelReviewInput): string {
 	const lines = [
 		`### PANELIST ${review.model}`,
 		`agent: ${review.agent}`,
+		`thinking: ${review.thinking ?? "inherit"}`,
 		`task: ${review.task}`,
 		`tools: ${review.toolCallSummary}`,
 		`status: ${review.status}`,

@@ -13,22 +13,37 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 export type AgentScope = "user" | "project" | "both";
 export type AgentSource = "user" | "project" | "bundled";
 export type AgentRole = "delegate" | "internal";
 
-/** One panelist: a model plus the read-only agent that runs it. */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
+
+export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+/** One per-agent override from `<agentDir>/subagent.json`. */
+export interface AgentOverride {
+	model: string;
+	thinking?: ThinkingLevel;
+}
+
+/** One panelist: a model plus the read-only agent that runs it and optional thinking level. */
 export interface PanelistConfig {
 	agent: string;
 	model: string;
+	thinking?: ThinkingLevel;
 }
 
-/** Merge step: the agent that merges the answers, plus an optional explicit model. */
+/** Merge step: the agent that merges the answers, plus an optional explicit model and thinking level. */
 export interface JudgeConfig {
 	agent: string;
 	model?: string;
+	thinking?: ThinkingLevel;
 }
 
 /** Validated configuration used to resolve a panel at call time. */
@@ -51,12 +66,18 @@ export interface PanelParseResult {
 	ignoredPanels: IgnoredPanel[];
 }
 
+export interface ParsedConfiguration extends PanelParseResult {
+	agents: Record<string, AgentOverride>;
+	error?: string;
+}
+
 export interface AgentConfig {
 	name: string;
 	role: AgentRole;
 	description: string;
 	tools?: string[];
 	model?: string;
+	thinking?: ThinkingLevel;
 	systemPrompt: string;
 	source: AgentSource;
 	filePath: string;
@@ -72,12 +93,12 @@ export interface AgentDiscoveryResult extends PanelParseResult {
 	 */
 	configPath: string;
 	/**
-	 * Accepted, normalized `models` overrides from `subagent.json` by agent name.
+	 * Accepted, normalized `agents` overrides from `subagent.json` by agent name.
 	 * Separate from `AgentConfig.model` because that field also carries a
 	 * frontmatter pin, and the judge precedence chain must distinguish the two:
 	 * a frontmatter pin is not an extra level between the preset and the session.
 	 */
-	configuredModels: Record<string, string>;
+	configuredAgents: Record<string, AgentOverride>;
 }
 
 /**
@@ -231,9 +252,23 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	}
 
 	const configPath = path.join(getAgentDir(), "subagent.json");
-	const raw = readConfiguration(configPath);
-	const configuredModels = applyModelOverrides(agentMap, raw, configPath, knownAgentNames);
-	const result = parsePanels((raw as { panels?: unknown } | null)?.panels);
+	const configRead = readConfiguration(configPath);
+	const parsedConfig: ParsedConfiguration =
+		configRead.status === "missing"
+			? { agents: {}, panels: [], ignoredPanels: [] }
+			: configRead.status === "error"
+				? {
+						agents: {},
+						panels: [],
+						ignoredPanels: [{ name: "subagent.json", reason: configRead.reason }],
+						error: configRead.reason,
+					}
+				: parseConfiguration(configRead.raw, configPath);
+	const configuredAgents = applyAgentOverrides(agentMap, parsedConfig.agents, configPath, knownAgentNames);
+	const result: PanelParseResult = {
+		panels: parsedConfig.panels,
+		ignoredPanels: parsedConfig.ignoredPanels,
+	};
 	// The judge resolves at user scope only, so its check has to see bundled and
 	// user agents even when the request's scope excluded the user dir: reading
 	// them here is not a scope widening, because the run-time lookup reads them
@@ -267,30 +302,137 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 	}
 	for (const ignored of result.ignoredPanels) reportDiagnostic(ignored.reason);
 
-	return { agents: Array.from(agentMap.values()), projectAgentsDir, configPath, configuredModels, ...result };
+	return { agents: Array.from(agentMap.values()), projectAgentsDir, configPath, configuredAgents, ...result };
+}
+
+type ConfigurationRead =
+	| { status: "missing" }
+	| { status: "ok"; raw: unknown }
+	| { status: "error"; reason: string };
+
+/**
+ * Per-agent overrides and panel presets from `<agentDir>/subagent.json`:
+ *
+ *     { "agents": { "scout": { "model": "baseten/zai-org/GLM-5.3-Flash", "thinking": "low" } } }
+ *
+ * Lets each bundled agent pin (or switch) its model and thinking level without
+ * duplicating the whole agent file into ~/.pi/agent/agents/. Overrides win over
+ * agent frontmatter; a user/project agent file with the same name replaces the
+ * bundled agent entirely and is still subject to overrides. Malformed config
+ * files are rejected as a whole with one diagnostic.
+ */
+function readConfiguration(configPath: string): ConfigurationRead {
+	try {
+		return { status: "ok", raw: JSON.parse(fs.readFileSync(configPath, "utf-8")) };
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+			return { status: "missing" };
+		}
+		return { status: "error", reason: `[subagent] could not read ${configPath}; configuration ignored` };
+	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unknownKeys(entry: Record<string, unknown>, allowed: readonly string[]): string[] {
+	return Object.keys(entry).filter((key) => !allowed.includes(key));
+}
+
+function parseConfigThinking(value: unknown): ThinkingLevel | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return isThinkingLevel(trimmed) ? trimmed : undefined;
 }
 
 /**
- * Per-agent model overrides from `<agentDir>/subagent.json`:
- *
- *     { "models": { "scout": "baseten/zai-org/GLM-5.3-Flash" } }
- *
- * Lets each bundled agent pin (or switch) its model without duplicating the
- * whole agent file into ~/.pi/agent/agents/. Overrides win over agent
- * frontmatter; a user/project agent file with the same name replaces the
- * bundled agent entirely and is still subject to overrides (its frontmatter
- * model loses to the override, which is the point of configuring it).
- * Malformed files and entries are warned about and ignored.
+ * Parse and strictly validate `subagent.json` without I/O or console side effects.
+ * Rejects the entire configuration (falling back to `{}` agent overrides and `[]`
+ * panels with one combined diagnostic) on any structural, key, or value error.
  */
-function readConfiguration(configPath: string): unknown {
-	try {
-		return JSON.parse(fs.readFileSync(configPath, "utf-8"));
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-			reportDiagnostic(`[subagent] could not read ${configPath}; configuration ignored`);
-		}
-		return undefined;
+export function parseConfiguration(raw: unknown, configPath = "subagent.json"): ParsedConfiguration {
+	const rejectAll = (errors: string[]): ParsedConfiguration => {
+		const reason = `[subagent] ${configPath}: configuration rejected (${errors.join("; ")})`;
+		return {
+			agents: {},
+			panels: [],
+			ignoredPanels: [{ name: "subagent.json", reason }],
+			error: reason,
+		};
+	};
+
+	if (!isPlainObject(raw)) {
+		return rejectAll(["configuration must be a JSON object"]);
 	}
+
+	const errors: string[] = [];
+	if (Object.hasOwn(raw, "$schema") && typeof raw.$schema !== "string") {
+		errors.push('"$schema" must be a string');
+	}
+	if (Object.hasOwn(raw, "models")) {
+		errors.push('"models" is no longer accepted; use "agents": { "<name>": { "model": "...", "thinking"?: "..." } }');
+	}
+	const extraRootKeys = unknownKeys(raw, ["$schema", "agents", "panels"]).filter((key) => key !== "models");
+	if (extraRootKeys.length > 0) {
+		errors.push(`unknown top-level key(s): ${extraRootKeys.map((k) => JSON.stringify(k)).join(", ")}`);
+	}
+
+	const agents: Record<string, AgentOverride> = {};
+	if (Object.hasOwn(raw, "agents")) {
+		if (!isPlainObject(raw.agents)) {
+			errors.push('"agents" should be an object of agent name -> {"model": ..., "thinking"?: ...}');
+		} else {
+			for (const [name, value] of Object.entries(raw.agents)) {
+				const prefix = `agents.${JSON.stringify(name)}`;
+				if (!isPlainObject(value)) {
+					errors.push(`${prefix} should be an object with "model" and optional "thinking"`);
+					continue;
+				}
+				const extraAgentKeys = unknownKeys(value, ["model", "thinking"]);
+				if (extraAgentKeys.length > 0) {
+					errors.push(`${prefix} has unknown key(s): ${extraAgentKeys.map((k) => JSON.stringify(k)).join(", ")}`);
+					continue;
+				}
+				if (typeof value.model !== "string" || !value.model.trim()) {
+					errors.push(`${prefix}.model should be a non-empty model string`);
+					continue;
+				}
+				let thinking: ThinkingLevel | undefined;
+				if (Object.hasOwn(value, "thinking")) {
+					thinking = parseConfigThinking(value.thinking);
+					if (thinking === undefined) {
+						errors.push(`${prefix}.thinking ${JSON.stringify(value.thinking)} should be one of: ${THINKING_LEVELS.join(", ")}`);
+						continue;
+					}
+				}
+				const override: AgentOverride = { model: value.model.trim() };
+				if (thinking !== undefined) override.thinking = thinking;
+				Object.defineProperty(agents, name, { value: override, enumerable: true, configurable: true, writable: true });
+			}
+		}
+	}
+
+	let panels: PanelConfig[] = [];
+	if (Object.hasOwn(raw, "panels")) {
+		if (raw.panels === undefined) {
+			errors.push('"panels" should be an object of preset name -> panel');
+		} else {
+			const panelResult = parsePanels(raw.panels);
+			if (panelResult.ignoredPanels.length > 0) {
+				for (const ignored of panelResult.ignoredPanels) {
+					errors.push(ignored.reason.replace(/^\[subagent\]\s*/, ""));
+				}
+			} else {
+				panels = panelResult.panels;
+			}
+		}
+	}
+
+	if (errors.length > 0) {
+		return rejectAll(errors);
+	}
+	return { agents, panels, ignoredPanels: [] };
 }
 
 /**
@@ -301,64 +443,92 @@ function readConfiguration(configPath: string): unknown {
  * from any directory, so an override for an agent outside the requested scope is
  * neither warned about nor dropped as unknown.
  */
-function applyModelOverrides(
+function applyAgentOverrides(
 	agentMap: Map<string, AgentConfig>,
-	raw: unknown,
+	overrides: Record<string, AgentOverride>,
 	configPath: string,
 	knownAgentNames: ReadonlySet<string>,
-): Record<string, string> {
-	const accepted: Record<string, string> = {};
-	const models = (raw as { models?: unknown } | null)?.models;
-	if (typeof models !== "object" || models === null) {
-		if (models !== undefined) {
-			reportDiagnostic(`[subagent] ${configPath}: "models" should be an object of agent name -> model`);
-		}
-		return accepted;
-	}
-
-	for (const [name, model] of Object.entries(models as Record<string, unknown>)) {
+): Record<string, AgentOverride> {
+	const accepted: Record<string, AgentOverride> = {};
+	for (const [name, override] of Object.entries(overrides)) {
 		const agent = agentMap.get(name);
 		if (!agent) {
-			if (!knownAgentNames.has(name)) reportDiagnostic(`[subagent] ${configPath}: no agent named "${name}"; model override ignored`);
+			if (!knownAgentNames.has(name)) {
+				reportDiagnostic(`[subagent] ${configPath}: no agent named "${name}"; agent override ignored`);
+			}
 			continue;
 		}
-		if (typeof model !== "string" || !model.trim()) {
-			reportDiagnostic(`[subagent] ${configPath}: models."${name}" should be a non-empty model string`);
-			continue;
-		}
-		agent.model = model.trim();
-		accepted[name] = model.trim();
+		agent.model = override.model;
+		agent.thinking = override.thinking;
+		const copy: AgentOverride = override.thinking !== undefined
+			? { model: override.model, thinking: override.thinking }
+			: { model: override.model };
+		Object.defineProperty(accepted, name, { value: copy, enumerable: true, configurable: true, writable: true });
 	}
 	return accepted;
 }
 
-/**
- * A panelist entry: a plain object whose `model` is a non-blank string and
- * whose optional `agent`, when written, is also a non-blank string. An
- * explicitly written `undefined` is not an omission, so it is rejected too.
- */
-function isPanelistEntry(value: unknown): boolean {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const entry = value as Record<string, unknown>;
-	if (typeof entry.model !== "string" || !entry.model.trim()) return false;
-	return !Object.hasOwn(entry, "agent") || (typeof entry.agent === "string" && !!entry.agent.trim());
+const PANELIST_KEYS = ["agent", "model", "thinking"] as const;
+const JUDGE_KEYS = ["agent", "model", "thinking"] as const;
+const PRESET_KEYS = ["panelists", "judge"] as const;
+
+function panelistEntryError(value: unknown): string | undefined {
+	if (!isPlainObject(value)) {
+		return '"panelists" should contain 1 to 4 entries of {"agent"?: non-empty string, "model": non-empty string, "thinking"?: thinking level}';
+	}
+	const extra = unknownKeys(value, PANELIST_KEYS);
+	if (extra.length > 0) {
+		return `panelist has unknown key(s): ${extra.map((k) => JSON.stringify(k)).join(", ")}`;
+	}
+	if (typeof value.model !== "string" || !value.model.trim()) {
+		return '"panelists" should contain 1 to 4 entries of {"agent"?: non-empty string, "model": non-empty string, "thinking"?: thinking level}';
+	}
+	if (Object.hasOwn(value, "agent") && (typeof value.agent !== "string" || !value.agent.trim())) {
+		return '"panelists" should contain 1 to 4 entries of {"agent"?: non-empty string, "model": non-empty string, "thinking"?: thinking level}';
+	}
+	if (Object.hasOwn(value, "thinking") && parseConfigThinking(value.thinking) === undefined) {
+		return `invalid panelist "thinking" ${JSON.stringify(value.thinking)}; expected one of: ${THINKING_LEVELS.join(", ")}`;
+	}
+	return undefined;
 }
 
-/** A judge value: `null` (skip the merge) or an object with optional non-blank `agent`/`model`. */
-function isJudgeEntry(value: unknown): boolean {
-	if (value === null) return true;
-	if (typeof value !== "object" || Array.isArray(value)) return false;
-	const entry = value as Record<string, unknown>;
-	if (Object.hasOwn(entry, "agent") && (typeof entry.agent !== "string" || !entry.agent.trim())) return false;
-	return !Object.hasOwn(entry, "model") || (typeof entry.model === "string" && !!entry.model.trim());
+function judgeEntryError(value: unknown): string | undefined {
+	if (value === null) return undefined;
+	if (!isPlainObject(value)) {
+		return '"judge" should be null or an object with optional non-empty "agent", "model", and "thinking" strings';
+	}
+	const extra = unknownKeys(value, JUDGE_KEYS);
+	if (extra.length > 0) {
+		return `judge has unknown key(s): ${extra.map((k) => JSON.stringify(k)).join(", ")}`;
+	}
+	if (Object.hasOwn(value, "agent") && (typeof value.agent !== "string" || !value.agent.trim())) {
+		return '"judge" should be null or an object with optional non-empty "agent", "model", and "thinking" strings';
+	}
+	if (Object.hasOwn(value, "model") && (typeof value.model !== "string" || !value.model.trim())) {
+		return '"judge" should be null or an object with optional non-empty "agent", "model", and "thinking" strings';
+	}
+	if (Object.hasOwn(value, "thinking")) {
+		if (parseConfigThinking(value.thinking) === undefined) {
+			return `invalid judge "thinking" ${JSON.stringify(value.thinking)}; expected one of: ${THINKING_LEVELS.join(", ")}`;
+		}
+		if (!Object.hasOwn(value, "model")) {
+			return '"judge.thinking" requires "judge.model" on the same judge object';
+		}
+	}
+	return undefined;
 }
 
 function normalizeJudge(value: unknown): JudgeConfig | null {
 	if (value === null) return null;
 	const entry = value as Record<string, unknown>;
 	const agent = Object.hasOwn(entry, "agent") ? (entry.agent as string).trim() : "judge";
-	if (!Object.hasOwn(entry, "model")) return { agent };
-	return { agent, model: (entry.model as string).trim() };
+	const model = Object.hasOwn(entry, "model") ? (entry.model as string).trim() : undefined;
+	const thinking = Object.hasOwn(entry, "thinking") ? parseConfigThinking(entry.thinking) : undefined;
+	return {
+		agent,
+		...(model !== undefined ? { model } : {}),
+		...(thinking !== undefined ? { thinking } : {}),
+	};
 }
 
 /**
@@ -385,14 +555,14 @@ export function reportDiagnostic(reason: string): void {
 }
 
 /**
- * The configured `models.<agent>` override for one agent, or undefined.
+ * The configured `agents.<agent>` override for one agent, or undefined.
  *
  * Own-property only: agent names come from user files, and a name matching an
  * `Object.prototype` member (`constructor`, `toString`) would otherwise resolve
  * to the inherited function instead of no override.
  */
-export function configuredModel(discovery: AgentDiscoveryResult, agentName: string): string | undefined {
-	return Object.hasOwn(discovery.configuredModels, agentName) ? discovery.configuredModels[agentName] : undefined;
+export function configuredAgent(discovery: AgentDiscoveryResult, agentName: string): AgentOverride | undefined {
+	return Object.hasOwn(discovery.configuredAgents, agentName) ? discovery.configuredAgents[agentName] : undefined;
 }
 
 /** Parse the panels value without I/O, availability checks, or input mutation. */
@@ -400,7 +570,7 @@ export function parsePanels(raw: unknown): PanelParseResult {
 	const panels: PanelConfig[] = [];
 	const ignoredPanels: IgnoredPanel[] = [];
 	if (raw === undefined) return { panels, ignoredPanels };
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+	if (!isPlainObject(raw)) {
 		ignoredPanels.push({ name: "panels", reason: '[subagent] "panels" should be an object of preset name -> panel' });
 		return { panels, ignoredPanels };
 	}
@@ -408,11 +578,11 @@ export function parsePanels(raw: unknown): PanelParseResult {
 	for (const [name, value] of Object.entries(raw)) {
 		const prefix = `[subagent] panels.${JSON.stringify(name)}:`;
 		const reject = (reason: string) => ignoredPanels.push({ name, reason: `${prefix} ${reason}` });
-		if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		if (!isPlainObject(value)) {
 			reject("preset should be an object");
 			continue;
 		}
-		const entry = value as Record<string, unknown>;
+		const entry = value;
 		// The flat form is refused outright rather than coerced: an upgrade would
 		// have to guess which panelist each model belonged to.
 		if (Object.hasOwn(entry, "agent") || Object.hasOwn(entry, "models") || (Object.hasOwn(entry, "judge") && typeof entry.judge === "string")) {
@@ -421,34 +591,56 @@ export function parsePanels(raw: unknown): PanelParseResult {
 			);
 			continue;
 		}
+		const extraPresetKeys = unknownKeys(entry, PRESET_KEYS);
+		if (extraPresetKeys.length > 0) {
+			reject(`unknown preset key(s): ${extraPresetKeys.map((k) => JSON.stringify(k)).join(", ")}`);
+			continue;
+		}
 		// `Array.from` first: `every` skips array holes, so a sparse `panelists`
 		// array would otherwise pass the shape check and reach normalization.
 		const rawPanelists = Array.isArray(entry.panelists) ? Array.from(entry.panelists as unknown[]) : undefined;
-		if (!rawPanelists || rawPanelists.length === 0 || !rawPanelists.every(isPanelistEntry)) {
-			reject('"panelists" should contain 1 to 4 entries of {"agent"?: non-empty string, "model": non-empty string}');
+		if (!rawPanelists || rawPanelists.length === 0) {
+			reject('"panelists" should contain 1 to 4 entries of {"agent"?: non-empty string, "model": non-empty string, "thinking"?: thinking level}');
 			continue;
 		}
 		if (rawPanelists.length > 4) {
 			reject('"panelists" exceeds the cap of 4 entries');
 			continue;
 		}
-		const judgeExplicit = Object.hasOwn(entry, "judge");
-		if (judgeExplicit && !isJudgeEntry(entry.judge)) {
-			reject('"judge" should be null or an object with optional non-empty "agent" and "model" strings');
+		let panelistProblem: string | undefined;
+		for (const rawPanelist of rawPanelists) {
+			panelistProblem = panelistEntryError(rawPanelist);
+			if (panelistProblem) break;
+		}
+		if (panelistProblem) {
+			reject(panelistProblem);
 			continue;
 		}
-		// One entry per (agent, model) pair: the same model under two different
-		// agents is two distinct panelists, so the pair is what identifies a seat.
+		const judgeExplicit = Object.hasOwn(entry, "judge");
+		if (judgeExplicit) {
+			const judgeProblem = judgeEntryError(entry.judge);
+			if (judgeProblem) {
+				reject(judgeProblem);
+				continue;
+			}
+		}
+		// One entry per (agent, model, thinking) tuple: the same model under two
+		// different agents or thinking levels is two distinct panelists.
 		const panelists: PanelistConfig[] = [];
 		const seen = new Set<string>();
-		for (const raw of rawPanelists) {
-			const item = raw as Record<string, unknown>;
+		for (const rawPanelist of rawPanelists) {
+			const item = rawPanelist as Record<string, unknown>;
 			const agent = Object.hasOwn(item, "agent") ? (item.agent as string).trim() : "panelist";
 			const model = (item.model as string).trim();
-			const key = `${agent}\u0000${model}`;
+			const thinking = Object.hasOwn(item, "thinking") ? parseConfigThinking(item.thinking) : undefined;
+			const key = `${agent}\u0000${model}\u0000${thinking ?? ""}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			panelists.push({ agent, model });
+			panelists.push({
+				agent,
+				model,
+				...(thinking !== undefined ? { thinking } : {}),
+			});
 		}
 		const diagnostics: string[] = [];
 		if (panelists.length < rawPanelists.length) {
@@ -494,8 +686,10 @@ export function formatPanelList(panels: PanelConfig[], maxItems = 100): { text: 
 							? "none"
 							: panel.judge === undefined
 								? "judge (inherit)"
-								: `${panel.judge.agent} (${panel.judge.model ?? "inherit"})`;
-					const panelists = panel.panelists.map((panelist) => `${panelist.agent} (${panelist.model})`).join(" + ");
+								: `${panel.judge.agent} (${panel.judge.model ?? "inherit"}${panel.judge.thinking !== undefined ? `, thinking: ${panel.judge.thinking}` : ""})`;
+					const panelists = panel.panelists
+						.map((panelist) => `${panelist.agent} (${panelist.model}${panelist.thinking !== undefined ? `, thinking: ${panelist.thinking}` : ""})`)
+						.join(" + ");
 					return `${panel.name}: ${panelists} | judge: ${judge}`;
 				})
 				.join("\n") || "none",
@@ -546,7 +740,7 @@ export function formatAgentList(agents: AgentConfig[], maxItems: number): { text
 		text: listed
 			.map(
 				(a) =>
-					`${a.name} (${a.source})${a.role === "internal" ? " [internal]" : ""}: ${a.description} | model: ${a.model ?? "inherit"} | tools: ${a.tools?.join(", ") ?? "default"}`,
+					`${a.name} (${a.source})${a.role === "internal" ? " [internal]" : ""}: ${a.description} | model: ${a.model ?? "inherit"} | thinking: ${a.thinking ?? "inherit"} | tools: ${a.tools?.join(", ") ?? "default"}`,
 			)
 			.join("\n"),
 		remaining,

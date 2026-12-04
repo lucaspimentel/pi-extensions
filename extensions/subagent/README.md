@@ -36,9 +36,17 @@ where this fork diverges.
   (`~/.pi/agent/agents/`) override bundled agents, on name collision. Drop a
   `scout.md` into `~/.pi/agent/agents/` to retune scout's prompt or tools
   without touching the repo.
-- **Model overrides**: all agents inherit the dispatching session's model. Pin
-  per-agent models in `~/.pi/agent/subagent.json` (see below) without
-  duplicating agent files.
+- **Model and thinking overrides**: by default, agents inherit the dispatching
+  session's model and thinking level. Pin per-agent `{ "model", "thinking"? }`
+  overrides in `~/.pi/agent/subagent.json` under `"agents"` (see below) without
+  duplicating agent files, or pass inline `model` / `thinking` in tool calls.
+  `thinking` is always paired with `model` on the same entry/parameter; setting
+  `model` on a higher layer without `thinking` resets lower-layer `thinking`
+  instead of inheriting it. Valid thinking values are `off`, `minimal`, `low`,
+  `medium`, `high`, `xhigh`, and `max`. Resolved thinking uses the winning
+  layer's `thinking`, then `settings.modelThinkingLevels[model]` when the winning
+  layer named a model, then the session's `thinkingLevel` (passed unconditionally
+  via `--thinking`, including for pinned agents).
 - **Per-task agent resolution**: each single, chain, or parallel child resolves
   its agents from its own `cwd` (a relative `cwd` resolves from the session
   cwd), and each panelist entry resolves its agent from the panel's `cwd`. The
@@ -117,14 +125,18 @@ where this fork diverges.
 
 Notes:
 
-- To pin an agent's model, add it to `~/.pi/agent/subagent.json`:
+- To pin an agent's model (and optional thinking level), add it to `~/.pi/agent/subagent.json`:
 
   ```json
-  { "models": { "scout": "baseten/zai-org/GLM-5.3-Flash" } }
+  { "agents": { "scout": { "model": "baseten/zai-org/GLM-5.3-Flash", "thinking": "low" } } }
   ```
 
-  Overrides win over agent frontmatter; unknown agent names and malformed
-  entries are warned about and ignored.
+  Overrides win over agent frontmatter. `subagent.json` is validated strictly
+  (allowing optional string `"$schema"` at root): JSON syntax errors, legacy
+  `"models"`, unknown keys, blank `model`, invalid `thinking`, `judge.thinking`
+  without `judge.model`, or any malformed panel preset rejects the entire file
+  with one combined diagnostic (falling back to no overrides and no panels).
+  Unknown agent names and duplicate panelists remain non-fatal warnings.
 - Reviewer and researcher are read-only by tool selection: no bash, so no
   builds, tests, or repo mutation. Their evidence tools (`git_read`,
   `gh_read`, `web_fetch`, `web_search`, `slack_search`,
@@ -179,14 +191,14 @@ The model is given the discovered agents without a separate call:
   is deliberately omitted here and available from `subagent_list`. Discovery
   runs synchronously per request; a throw, or no known cwd, leaves the static
   description in place and never breaks the request. Because discovery runs per
-  request, a malformed `subagent.json` or unknown model-override name is
+  request, a rejected `subagent.json` or unknown agent-override name is
   rediscovered on every request, but it is reported once per session: in a TUI
   session through `ui.notify(..., "warning")`, and on the console in the modes
   without a UI. Writing it to the console in a TUI session would put the text on
   the editor row, where the cursor sits, so it has to go through the UI.
 - **`subagent_list` tool**: lists the agents for a single optional parameter,
   `agentScope` (`"user"` default, `"project"`, `"both"`), with source, model,
-  and tools. It spawns nothing, asks for no confirmation, and never queries the
+  thinking, and tools. It spawns nothing, asks for no confirmation, and never queries the
   guard snapshot; project agents appear only when the scope includes them. It
   declares `outputSchema` (and matching `structuredContent`), so codemode gets
   structured data, and `readOnlyHint`, so it is allowed during planning.
@@ -202,34 +214,37 @@ panelists and merges the answers with a judge agent. Presets live in
   "panels": {
     "review": {
       "panelists": [
-        { "agent": "reviewer", "model": "anthropic/claude-opus-5-5" },
+        { "agent": "reviewer", "model": "anthropic/claude-opus-5-5", "thinking": "high" },
         { "agent": "reviewer", "model": "openai/openai/gpt-6.1-sol" }
       ],
-      "judge": { "agent": "judge-review", "model": "anthropic/claude-sonnet-5-5" }
+      "judge": { "agent": "judge-review", "model": "anthropic/claude-sonnet-5-5", "thinking": "medium" }
     },
     "ask": { "panelists": [{ "model": "google/gemini-4-argon" }, { "model": "baseten/kimi-k3" }] }
   }
 }
 ```
 
-- `panelists` takes 1 to 4 entries of `{agent?, model}`. A missing `agent`
-  defaults to the bundled `panelist`, and entries may name different read-only
-  agents, so one model can run as a reviewer and another as a researcher. Entries
-  dedupe by the `(agent, model)` pair with a warning; the same model under two
-  agents is a legitimate second panelist. A malformed preset is warned about and
-  ignored, and `subagent_list` reports the resolved `panels` config and the
-  `ignoredPanels` reasons.
-- `judge` is optional, `{agent?, model}`. `agent` defaults to the bundled
-  `judge`, and a judge given inline is merged field by field over the preset's,
-  so naming only the agent keeps the preset's judge model. `model` resolves in
-  this order: the inline `judge` model, the preset's `judge.model`, the per-agent
-  override keyed by the resolved judge agent name (`models.judge` for the default
-  agent, `models.judge-review` for a review preset), then the dispatching
-  session's model. That override comes from the same user-scope lookup that
-  resolves the agent, so a judge agent that exists only in the user agents dir
-  keeps its pin under any `agentScope`. `judge: null` skips the merge and returns
-  labeled per-model sections; omitting `judge` keeps the merge. A `model:` pin in
-  a judge agent override is not part of that chain.
+- `panelists` takes 1 to 4 entries of `{agent?, model, thinking?}`. A missing
+  `agent` defaults to the bundled `panelist`, and entries may name different
+  read-only agents, so one model can run as a reviewer and another as a
+  researcher. Entries dedupe by the `(agent, model, thinking)` tuple with a
+  warning; the same model under two agents or thinking levels is a legitimate
+  second panelist (`agents.<name>` overrides never apply to panelists). Any
+  malformed preset rejects `subagent.json` as a whole, and `subagent_list`
+  reports the resolved `panels` config and `ignoredPanels` reasons.
+- `judge` is optional, `{agent?, model?, thinking?}`. `agent` defaults to the
+  bundled `judge`, and an inline `judge: { agent }` preserves the preset's
+  `judge.model` and `judge.thinking`. `judge.thinking` requires `judge.model` on
+  the same object, and setting `model` on a higher layer without `thinking`
+  resets lower-layer `thinking`. `(model, thinking)` resolves from the highest
+  layer with a `model`: inline `judge`, the preset's `judge`, the per-agent
+  override keyed by the resolved judge agent name (`agents.judge` for the
+  default agent, `agents.judge-review` for a review preset), then the
+  dispatching session's model. That override comes from the same user-scope
+  lookup that resolves the agent, so a judge agent that exists only in the
+  user agents dir keeps its pin under any `agentScope`. `judge: null` skips the
+  merge and returns labeled per-model sections; omitting `judge` keeps the merge.
+  A `model:` pin in a judge agent override is not part of that chain.
 - A named judge agent must be `role: internal` and resolves from bundled and user
   agents only, so a project `judge.md` never shadows it. Pointing `judge.agent`
   at a delegate agent is refused with the fix in the error. The retired `models`
@@ -254,8 +269,9 @@ or lower-precedence definition available.
 What a call does:
 
 - Panelists spawn in parallel (4 concurrent) with their own `--model`, their
-  entry's resolved read-only tool list, the per-model thinking level from
-  settings or the session level, a common cwd, and a fresh guard snapshot each.
+  entry's resolved read-only tool list, resolved `--thinking` (`entry.thinking ??
+  settings.modelThinkingLevels?.[model] ?? ctx.thinkingLevel`), a common cwd, and a
+  fresh guard snapshot each.
   A panelist entry whose agent declares `write`/`edit`/`bash`, or declares no
   `tools:` line, is refused before any confirmation or spawn.
 - Each panel child has a fixed 10-minute wall-clock timeout behind an opt-in
@@ -270,9 +286,10 @@ What a call does:
   code-reading tool list (read, ffgrep, fffind, ls, git_read, gh_read; never
   `subagent`), the resolved judge model and thinking level, and the panelist
   blocks as its task: the exact `### PANELIST <model>` header, the panelist agent
-  that ran the seat, the repeated task, a bounded tool-use summary, the status,
-  and the answer (each answer capped at 50 KiB). A failed panelist keeps its
-  block with its error and its partial text under an explicit incomplete label.
+  that ran the seat, its resolved `thinking:` (`<level>` or `inherit`), the
+  repeated task, a bounded tool-use summary, the status, and the answer (each
+  answer capped at 50 KiB). A failed panelist keeps its block with its error and
+  its partial text under an explicit incomplete label.
 - A failed judge attempt (nonzero or error exit, captured spawn error, guard
   refusal, or a whitespace-only exit-zero answer) is retried exactly once with
   identical input, model, thinking level, and tools, each attempt taking its own
@@ -297,11 +314,12 @@ What a call does:
   when there is one, then a section per panelist (mark, tool calls, error line
   and answer, usage) and the judge with every attempt, then a `Total:`. A
   running panel shows progress from details instead, with `⏳` for pending
-  sections and no expand hint. Seats sharing a full model ID use `model (agent)`
-  labels in fallback answers, usage/failure lines, notices, and running/expanded
-  views; unique models keep their existing labels. Labels use all configured
-  seats, including pending and failed ones, so attribution does not change as
-  the run progresses.
+  sections and no expand hint. Seats sharing a full model ID disambiguate with
+  `model (agent)`, `model (thinking)`, `model (agent, thinking)`, or `#1`/`#2`
+  ordinal fallback when seats remain identical in fallback answers, usage/failure
+  lines, notices, and running/expanded views; unique models keep their existing
+  labels. Labels use all configured seats, including pending, failed, and refused
+  ones, so attribution does not change as the run progresses.
 
 Tool availability is a runtime property, not a declaration. `resolveAgentTools`
 drops every declared name the dispatching session did not register, and only

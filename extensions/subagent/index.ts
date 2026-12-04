@@ -50,12 +50,14 @@ import {
 	type AgentSource,
 	type JudgeConfig,
 	type PanelistConfig,
-	configuredModel,
+	THINKING_LEVELS,
+	configuredAgent,
 	discoverAgents,
 	formatAgentCatalog,
 	formatAgentList,
 	formatAgentNames,
 	formatPanelCatalog,
+	isThinkingLevel,
 	setDiagnosticSink,
 	sortAgentsByName,
 } from "./agents.ts";
@@ -225,6 +227,7 @@ interface SingleResult {
 	stderr: string;
 	usage: UsageStats;
 	model?: string;
+	thinkingLevel?: ThinkingLevel;
 	stopReason?: string;
 	errorMessage?: string;
 	step?: number;
@@ -253,6 +256,7 @@ interface JudgeAttempt extends Omit<SingleResult, "step"> {
 interface PanelJudgeResult {
 	agent: string;
 	model?: string;
+	thinkingLevel?: ThinkingLevel;
 	output: string;
 	usage: UsageTotals;
 	attempts: JudgeAttempt[];
@@ -452,8 +456,21 @@ function toJudgeAttempt(result: SingleResult): JudgeAttempt {
 	return { ...rest, output: getFinalOutput(result.messages) };
 }
 
-function buildJudgeResult(agent: string, output: string, model: string | undefined, attempts: JudgeAttempt[]): PanelJudgeResult {
-	return { agent, model, output, usage: aggregateUsage(attempts.map((attempt) => attempt.usage)), attempts };
+function buildJudgeResult(
+	agent: string,
+	output: string,
+	model: string | undefined,
+	attempts: JudgeAttempt[],
+	thinkingLevel?: ThinkingLevel,
+): PanelJudgeResult {
+	return {
+		agent,
+		model,
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		output,
+		usage: aggregateUsage(attempts.map((attempt) => attempt.usage)),
+		attempts,
+	};
 }
 
 /** The last judge attempt holds a usable merge. */
@@ -477,14 +494,16 @@ function buildPanelNotices(
 	running: boolean,
 ): PanelNotice[] {
 	if (running) return [];
-	const failed = results.filter(isFailedResult);
-	const survivors = results.filter((result) => !isFailedResult(result));
-	if (results.length > 0 && survivors.length === 0) {
+	const labels = panelistLabels(results);
+	const failed = results.flatMap((result, index) => (isFailedResult(result) ? [{ result, label: labels[index] }] : []));
+	const survivorIndex = results.findIndex((result) => !isFailedResult(result));
+	const survivorCount = results.length - failed.length;
+	if (results.length > 0 && survivorCount === 0) {
 		return [
 			{
 				kind: "no-survivors",
 				reason: boundedLine(
-					`all ${results.length} panelists failed: ${failed.map((result) => `${panelistLabel(result, results)} (${failureReason(result)})`).join("; ")}`,
+					`all ${results.length} panelists failed: ${failed.map(({ result, label }) => `${label} (${failureReason(result)})`).join("; ")}`,
 				),
 			},
 		];
@@ -505,34 +524,74 @@ function buildPanelNotices(
 			});
 		}
 	}
-	if (merged && survivors.length === 1) {
-		notices.push({ kind: "single-model-merge", reason: boundedLine(`only ${panelistLabel(survivors[0], results)} answered`) });
+	if (merged && survivorCount === 1 && survivorIndex >= 0) {
+		notices.push({ kind: "single-model-merge", reason: boundedLine(`only ${labels[survivorIndex]} answered`) });
 	}
 	if (merged && failed.length > 0) {
 		notices.push({
 			kind: "partial-merge",
 			reason: boundedLine(
-				`${failed.length} of ${results.length} panelists failed: ${failed.map((result) => `${panelistLabel(result, results)} (${failureReason(result)})`).join("; ")}`,
+				`${failed.length} of ${results.length} panelists failed: ${failed.map(({ result, label }) => `${label} (${failureReason(result)})`).join("; ")}`,
 			),
 		});
 	}
 	return notices;
 }
 
-/** Keep seat labels stable across pending, surviving, and failed panelists. */
-function panelistLabel(result: PanelistResult, results: readonly PanelistResult[]): string {
-	return results.some((other) => other.model === result.model && other.agent !== result.agent)
-		? `${result.model} (${result.agent})`
-		: result.model;
+/**
+ * Collision-aware seat labels in `results` order:
+ * unique model -> `model`; shared model disambiguates with `(agent)`,
+ * `(thinking)`, `(agent, thinking)`, and `#N` ordinal fallback when seats
+ * remain identical. Uses explicit indices and `??` so `"off"` is preserved.
+ */
+function panelistLabels(results: readonly PanelistResult[]): string[] {
+	const byModel = new Map<string, number[]>();
+	results.forEach((result, index) => {
+		const group = byModel.get(result.model);
+		if (group) group.push(index);
+		else byModel.set(result.model, [index]);
+	});
+
+	const baseLabels = results.map((result) => {
+		const peerIndices = byModel.get(result.model)!;
+		if (peerIndices.length === 1) return result.model;
+		const agents = new Set(peerIndices.map((idx) => results[idx].agent));
+		const thinkings = new Set(peerIndices.map((idx) => results[idx].thinkingLevel ?? "inherit"));
+		const agentsDiffer = agents.size > 1;
+		const thinkingDiffers = thinkings.size > 1;
+		if (agentsDiffer && thinkingDiffers) {
+			return `${result.model} (${result.agent}, ${result.thinkingLevel ?? "inherit"})`;
+		}
+		if (agentsDiffer) {
+			return `${result.model} (${result.agent})`;
+		}
+		if (thinkingDiffers) {
+			return `${result.model} (${result.thinkingLevel ?? "inherit"})`;
+		}
+		return result.model;
+	});
+
+	const counts = new Map<string, number>();
+	for (const label of baseLabels) {
+		counts.set(label, (counts.get(label) ?? 0) + 1);
+	}
+	const seen = new Map<string, number>();
+	return baseLabels.map((label) => {
+		if ((counts.get(label) ?? 0) <= 1) return label;
+		const ordinal = (seen.get(label) ?? 0) + 1;
+		seen.set(label, ordinal);
+		return `${label} #${ordinal}`;
+	});
 }
 
 /** Capped labeled sections, the fallback whenever there is no merged review. */
 function formatLabeledPanelReviews(results: readonly PanelistResult[]): string {
+	const labels = panelistLabels(results);
 	return results
-		.map((result) => {
+		.map((result, index) => {
 			const status = statusLabel(result);
 			const body = isFailedResult(result) ? getFailureEvidence(result) : result.output || "(no output)";
-			return `### [${panelistLabel(result, results)}] ${status}\n\n${truncateTaskOutput(body)}`;
+			return `### [${labels[index]}] ${status}\n\n${truncateTaskOutput(body)}`;
 		})
 		.join("\n\n---\n\n");
 }
@@ -553,15 +612,16 @@ function formatPanelContent(details: PanelDetails): string {
 	lines.push("");
 	lines.push(details.mergedOutput !== null ? truncateTaskOutput(details.mergedOutput) : formatLabeledPanelReviews(details.results));
 
+	const labels = panelistLabels(details.results);
 	const usageLines: string[] = [];
-	for (const result of details.results) {
-		if (!isFailedResult(result)) usageLines.push(`- ${panelistLabel(result, details.results)}: ${usageText(result.usage)}`);
-	}
-	for (const result of details.results) {
-		if (!isFailedResult(result)) continue;
-		usageLines.push(`- ${panelistLabel(result, details.results)} failed: ${failureReason(result)}`);
+	details.results.forEach((result, index) => {
+		if (!isFailedResult(result)) usageLines.push(`- ${labels[index]}: ${usageText(result.usage)}`);
+	});
+	details.results.forEach((result, index) => {
+		if (!isFailedResult(result)) return;
+		usageLines.push(`- ${labels[index]} failed: ${failureReason(result)}`);
 		if (hasNonzeroUsage(result.usage)) usageLines.push(`  usage: ${usageText(result.usage)}`);
-	}
+	});
 	if (judge) {
 		const retryNote = judge.attempts.length > 1 ? ` (${judge.attempts.length} attempts)` : "";
 		const lastAttempt = judge.attempts.at(-1);
@@ -811,6 +871,8 @@ function createUnstartedResult(
 	status: "failed" | "aborted",
 	errorMessage: string,
 	stderr = "",
+	model?: string,
+	thinkingLevel?: ThinkingLevel,
 ): SingleResult {
 	return {
 		agent: agentName,
@@ -821,12 +883,22 @@ function createUnstartedResult(
 		messages: [],
 		stderr,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+		...(model !== undefined ? { model } : {}),
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 		errorMessage,
 		step,
 	};
 }
 
-function refusedResult(agentName: string, agentSource: SingleResult["agentSource"], task: string, step: number | undefined, reason: string): SingleResult {
+function refusedResult(
+	agentName: string,
+	agentSource: SingleResult["agentSource"],
+	task: string,
+	step: number | undefined,
+	reason: string,
+	model?: string,
+	thinkingLevel?: ThinkingLevel,
+): SingleResult {
 	return createUnstartedResult(
 		agentName,
 		agentSource,
@@ -835,6 +907,8 @@ function refusedResult(agentName: string, agentSource: SingleResult["agentSource
 		"failed",
 		`guard refused subagent dispatch: ${reason}`,
 		`guard: ${reason}`,
+		model,
+		thinkingLevel,
 	);
 }
 
@@ -934,14 +1008,16 @@ async function runSingleAgent(
 			step,
 			"failed",
 			`Unknown agent: "${agentName}". Available agents: ${available}.`,
+			"",
+			child.model === null ? undefined : child.model,
+			child.thinkingLevel,
 		);
 	}
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
-	const inheritsDispatchConfig = !agent.model;
 	const model = child.model === null ? undefined : child.model ?? agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
-	const thinking = child.thinkingLevel ?? (inheritsDispatchConfig ? dispatchDefaults.thinkingLevel : undefined);
+	const thinking = child.thinkingLevel;
 	if (thinking) args.push("--thinking", thinking);
 	if (child.tools !== undefined) {
 		if (child.tools.length > 0) args.push("--tools", child.tools.join(","));
@@ -964,6 +1040,7 @@ async function runSingleAgent(
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 		model,
+		...(thinking !== undefined ? { thinkingLevel: thinking } : {}),
 		step,
 	};
 
@@ -1012,7 +1089,7 @@ async function runSingleAgent(
 		const snapshot = guard.snapshot(sessionCwd);
 		if (!snapshot.ok) {
 			if (snapshot.kind !== "absent") {
-				return refusedResult(agentName, agent.source, task, step, snapshot.reason);
+				return refusedResult(agentName, agent.source, task, step, snapshot.reason, model, thinking);
 			}
 			// Absence must be proven twice: the load-time presence ping answers
 			// even when the snapshot responder refuses, and a registered
@@ -1020,13 +1097,13 @@ async function runSingleAgent(
 			// non-synchronous handlers that ack after the emit returns.
 			const presence = guard.presence();
 			if (presence.present || hasGuardRegistration(guard.guardCommands())) {
-				return refusedResult(agentName, agent.source, task, step, GUARD_UNRESPONSIVE_REASON);
+				return refusedResult(agentName, agent.source, task, step, GUARD_UNRESPONSIVE_REASON, model, thinking);
 			}
 		}
 		let childEnv: NodeJS.ProcessEnv;
 		if (snapshot.ok) {
 			if (!fs.existsSync(bootstrapPath)) {
-				return refusedResult(agentName, agent.source, task, step, `child startup gate not found: ${bootstrapPath}`);
+				return refusedResult(agentName, agent.source, task, step, `child startup gate not found: ${bootstrapPath}`, model, thinking);
 			}
 			args.push("--extension", bootstrapPath);
 			// Only the profile is inherited. The child loads its own guard
@@ -1206,10 +1283,15 @@ async function runSingleAgent(
 	}
 }
 
+const ThinkingLevelSchema = stringEnum(THINKING_LEVELS, {
+	description: "Explicit thinking level paired with model",
+});
+
 const TaskItem = Type.Object({
 	agent: Type.String({ description: "Name of the agent to invoke" }),
 	task: Type.String({ description: "Task to delegate to the agent" }),
 	model: Type.Optional(Type.String({ description: "Explicit model ID (provider/id) for this child" })),
+	thinking: Type.Optional(ThinkingLevelSchema),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process; its project agents are discovered from there" })),
 });
 
@@ -1217,6 +1299,7 @@ const ChainItem = Type.Object({
 	agent: Type.String({ description: "Name of the agent to invoke" }),
 	task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
 	model: Type.Optional(Type.String({ description: "Explicit model ID (provider/id) for this child" })),
+	thinking: Type.Optional(ThinkingLevelSchema),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process; its project agents are discovered from there" })),
 });
 
@@ -1224,12 +1307,14 @@ const ChainItem = Type.Object({
 const PanelistItem = Type.Object({
 	agent: Type.Optional(Type.String({ description: 'Panelist agent name; defaults to the bundled "panelist"' })),
 	model: Type.String({ description: "Panelist model ID (provider/id)" }),
+	thinking: Type.Optional(ThinkingLevelSchema),
 });
 
 /** The inline judge override, mirroring a preset `judge` object. */
 const JudgeItem = Type.Object({
 	agent: Type.Optional(Type.String({ description: 'Merge agent name; defaults to the bundled "judge"' })),
 	model: Type.Optional(Type.String({ description: "Merge model ID; omit to inherit the judge model chain" })),
+	thinking: Type.Optional(ThinkingLevelSchema),
 });
 
 const AgentScopeSchema = stringEnum(["user", "project", "both"] as const, {
@@ -1241,6 +1326,7 @@ const SubagentParams = Type.Object({
 	agent: Type.Optional(Type.String({ description: "Name of the single agent" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate, shared by all panelists in panel mode" })),
 	model: Type.Optional(Type.String({ description: "Explicit single-mode model ID; use panelists for panels" })),
+	thinking: Type.Optional(ThinkingLevelSchema),
 	panel: Type.Optional(Type.String({ description: "Named panel preset" })),
 	panelists: Type.Optional(
 		Type.Array(PanelistItem, { description: "Panel panelist overrides (1 to 4 entries); replaces the preset's panelists" }),
@@ -1261,11 +1347,20 @@ const SubagentListAgentSchema = Type.Object({
 	source: stringEnum(["user", "project", "bundled"] as const),
 	description: Type.String(),
 	model: Type.Union([Type.String(), Type.Null()]),
+	thinking: Type.Union([Type.String(), Type.Null()]),
 	tools: Type.Array(Type.String()),
 });
 
-const PanelistSchema = Type.Object({ agent: Type.String(), model: Type.String() });
-const PanelJudgeSchema = Type.Object({ agent: Type.String(), model: Type.Union([Type.String(), Type.Null()]) });
+const PanelistSchema = Type.Object({
+	agent: Type.String(),
+	model: Type.String(),
+	thinking: Type.Union([Type.String(), Type.Null()]),
+});
+const PanelJudgeSchema = Type.Object({
+	agent: Type.String(),
+	model: Type.Union([Type.String(), Type.Null()]),
+	thinking: Type.Union([Type.String(), Type.Null()]),
+});
 const PanelSchema = Type.Object({
 	name: Type.String(),
 	panelists: Type.Array(PanelistSchema),
@@ -1289,14 +1384,52 @@ const SubagentListOutput = Type.Object({
 interface SubagentListDetails {
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
-	agents: Array<{ name: string; role: "delegate" | "internal"; source: AgentSource; description: string; model: string | null; tools: string[] }>;
+	agents: Array<{
+		name: string;
+		role: "delegate" | "internal";
+		source: AgentSource;
+		description: string;
+		model: string | null;
+		thinking: ThinkingLevel | null;
+		tools: string[];
+	}>;
 	panels: Array<{
 		name: string;
-		panelists: Array<{ agent: string; model: string }>;
-		judge: { agent: string; model: string | null } | null;
+		panelists: Array<{ agent: string; model: string; thinking: ThinkingLevel | null }>;
+		judge: { agent: string; model: string | null; thinking: ThinkingLevel | null } | null;
 		diagnostics: string[];
 	}>;
 	ignoredPanels: Array<{ name: string; reason: string }>;
+}
+
+function resolveThinking(
+	explicitThinking: ThinkingLevel | undefined,
+	winningLayerHasModel: boolean,
+	effectiveModel: string | undefined,
+	settings: { modelThinkingLevels?: Record<string, ThinkingLevel> },
+	fallbackThinking: ThinkingLevel | undefined,
+): ThinkingLevel | undefined {
+	return (
+		explicitThinking ??
+		(winningLayerHasModel && effectiveModel !== undefined ? settings.modelThinkingLevels?.[effectiveModel] : undefined) ??
+		fallbackThinking
+	);
+}
+
+function delegateThinking(
+	inlineModel: string | undefined,
+	inlineThinking: ThinkingLevel | undefined,
+	agent: AgentConfig | undefined,
+	settings: { modelThinkingLevels?: Record<string, ThinkingLevel> },
+	dispatchDefaults: DispatchDefaults,
+): ThinkingLevel | undefined {
+	if (inlineModel !== undefined) {
+		return resolveThinking(inlineThinking, true, inlineModel, settings, dispatchDefaults.thinkingLevel);
+	}
+	if (agent?.model !== undefined) {
+		return resolveThinking(agent.thinking, true, agent.model, settings, dispatchDefaults.thinkingLevel);
+	}
+	return resolveThinking(undefined, false, dispatchDefaults.model, settings, dispatchDefaults.thinkingLevel);
 }
 
 /** Agent cap and per-agent description cap for the per-request description catalog. */
@@ -1417,6 +1550,7 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
+			const settings = pi.getSettings();
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				thinkingLevel: ctx.thinkingLevel,
@@ -1436,6 +1570,7 @@ export default function (pi: ExtensionAPI) {
 			let panelTools: string[][] = [];
 			let resolvedPanelists: ResolvedAgent[] = [];
 			let judgeResolved: ResolvedAgent | undefined;
+			let judgeThinking: ThinkingLevel | undefined;
 			// Each task resolves its agents from its own effective cwd, before any
 			// validation, so an unknown name is reported against that cwd's agents.
 			// The cache keeps that per-directory discovery to one read per directory.
@@ -1491,6 +1626,7 @@ export default function (pi: ExtensionAPI) {
 			if (modeCount !== 1 || (hasPanel && (params.tasks !== undefined || params.chain !== undefined))) return invalid("Invalid parameters. Provide exactly one mode. Use agent + task, tasks, chain, or panel + task. Do not combine panel with tasks/chain or combine legacy modes.");
 			if (hasTasks && params.tasks!.length > MAX_PARALLEL_TASKS) return invalid(`Too many parallel tasks (${params.tasks!.length}). Max is ${MAX_PARALLEL_TASKS}.`);
 			if (params.model !== undefined && mode !== "single") return invalid(`Parameter model is only valid in single mode; use ${hasPanel ? "panelists for panel" : "per-item model in tasks/chain"}.`);
+			if (params.thinking !== undefined && mode !== "single") return invalid(`Parameter thinking is only valid in single mode; use ${hasPanel ? "panelists/judge for panel" : "per-item thinking in tasks/chain"}.`);
 			if (hasPanel && !params.task) return invalid("Parameter panel requires task. Use subagent({panel, task}).");
 
 			const agentError = (name: string, field: string, resolved: ResolvedAgent, internal = false): string | undefined => {
@@ -1503,6 +1639,14 @@ export default function (pi: ExtensionAPI) {
 				if (!model.trim()) return `Parameter ${field} must be a nonblank model ID.`;
 				if (usableModels.length && !usableModels.includes(model)) return `Unknown or unavailable model "${model}" in ${field}. Usable models: ${usableModels.join(", ")}.`;
 			};
+			const thinkingError = (thinking: unknown, hasModel: boolean, field: string): string | undefined => {
+				if (!isThinkingLevel(thinking)) {
+					return `Invalid thinking level ${JSON.stringify(thinking)} in ${field}. Valid values: ${THINKING_LEVELS.join(", ")}.`;
+				}
+				if (!hasModel) {
+					return `Parameter ${field} requires model on the same ${field === "single.thinking" ? "call" : field === "judge.thinking" ? "judge object" : "item"}.`;
+				}
+			};
 			if (hasPanel) {
 				const preset = discovery.panels.find((p) => p.name === params.panel);
 				if (!preset) {
@@ -1511,22 +1655,28 @@ export default function (pi: ExtensionAPI) {
 						return invalid(`Unknown panel "${params.panel}". Configured presets: ${configured.join(", ")} (from ${discovery.configPath}).`);
 					}
 					if (discovery.ignoredPanels.length > 0) {
+						if (discovery.ignoredPanels.length === 1 && discovery.ignoredPanels[0].name === "subagent.json") {
+							return invalid(
+								`No usable panel preset "${params.panel}" in ${discovery.configPath}; configuration was rejected: ${discovery.ignoredPanels[0].reason}`,
+							);
+						}
 						return invalid(
 							`No usable panel preset "${params.panel}" in ${discovery.configPath}. Every preset there was ignored: ${discovery.ignoredPanels.map((p) => p.reason).join("; ")}`,
 						);
 					}
 					return invalid(
-						`No panel presets are configured. Add a "panels" object to ${discovery.configPath} with a preset name, its "panelists" (1 to 4 entries of {"agent": ..., "model": ...}), and an optional "judge" ({"agent": ..., "model": ...} or null; see the subagent extension README).`,
+						`No panel presets are configured. Add a "panels" object to ${discovery.configPath} with a preset name, its "panelists" (1 to 4 entries of {"agent"?: ..., "model": ..., "thinking"?: ...}), and an optional "judge" ({"agent"?: ..., "model"?: ..., "thinking"?: ...} or null; see the subagent extension README).`,
 					);
 				}
 				const rawPanelists: unknown = params.panelists ?? preset.panelists;
 				if (!Array.isArray(rawPanelists) || rawPanelists.length === 0 || rawPanelists.length > 4) {
 					return invalid("Parameter panelists must contain 1 to 4 entries.");
 				}
-				// Inline entries collapse silently on a duplicate (agent, model) pair, the
-				// same way inline model overrides deduplicated before; the effective list
-				// is what `details.panel` reports. The original index travels with the
-				// entry so an error still names the position the caller wrote.
+				// Inline entries collapse silently on a duplicate (agent, model, thinking)
+				// tuple, the same way inline model overrides deduplicated before; the
+				// effective list is what `details.panel` reports. The original index
+				// travels with the entry so an error still names the position the caller
+				// wrote.
 				const requested: Array<PanelistConfig & { index: number }> = [];
 				const seen = new Set<string>();
 				for (let i = 0; i < rawPanelists.length; i++) {
@@ -1540,12 +1690,17 @@ export default function (pi: ExtensionAPI) {
 					if (Object.hasOwn(entry, "agent") && (typeof entry.agent !== "string" || !entry.agent.trim())) {
 						return invalid(`Parameter panelists[${i}].agent must be a nonblank agent name.`);
 					}
+					if (Object.hasOwn(entry, "thinking")) {
+						const thinkingProblem = thinkingError(entry.thinking, true, `panelists[${i}].thinking`);
+						if (thinkingProblem) return invalid(thinkingProblem);
+					}
 					const agent = typeof entry.agent === "string" ? entry.agent.trim() : "panelist";
 					const model = entry.model.trim();
-					const key = `${agent}\u0000${model}`;
+					const thinking = Object.hasOwn(entry, "thinking") ? (entry.thinking as ThinkingLevel) : undefined;
+					const key = `${agent}\u0000${model}\u0000${thinking ?? ""}`;
 					if (seen.has(key)) continue;
 					seen.add(key);
-					requested.push({ agent, model, index: i });
+					requested.push({ agent, model, ...(thinking !== undefined ? { thinking } : {}), index: i });
 				}
 				// Every panelist resolves its own agent, tools, and model: a panel may mix
 				// read-only agents, and each child keeps its own resolved tool list.
@@ -1565,7 +1720,11 @@ export default function (pi: ExtensionAPI) {
 					if (modelProblem) return invalid(modelProblem);
 					resolvedPanelists.push(resolved);
 					panelTools.push(resolveAgentTools(agent.tools.filter((t) => t !== "subagent"), availableTools) ?? []);
-					panelists.push({ agent: entry.agent, model: entry.model });
+					panelists.push({
+						agent: entry.agent,
+						model: entry.model,
+						...(entry.thinking !== undefined ? { thinking: entry.thinking } : {}),
+					});
 				}
 				const selectedJudge = params.judge !== undefined ? params.judge : preset.judge;
 				let judge: EffectivePanel["judge"] = null;
@@ -1573,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 				if (selectedJudge !== null) {
 					const entry = (selectedJudge ?? {}) as Record<string, unknown>;
 					if (typeof entry !== "object" || Array.isArray(entry)) {
-						return invalid("Parameter judge must be an object with optional agent and model, or null.");
+						return invalid("Parameter judge must be an object with optional agent, model, and thinking, or null.");
 					}
 					if (Object.hasOwn(entry, "agent") && (typeof entry.agent !== "string" || !entry.agent.trim())) {
 						return invalid("Parameter judge.agent must be a nonblank agent name.");
@@ -1581,9 +1740,14 @@ export default function (pi: ExtensionAPI) {
 					if (Object.hasOwn(entry, "model") && (typeof entry.model !== "string" || !entry.model.trim())) {
 						return invalid("Parameter judge.model must be a nonblank model ID.");
 					}
-					// An inline judge is merged field by field over the preset's, so naming a
-					// judge agent inline keeps the preset's judge model, and either field can
-					// stand alone.
+					if (Object.hasOwn(entry, "thinking")) {
+						const thinkingProblem = thinkingError(entry.thinking, Object.hasOwn(entry, "model"), "judge.thinking");
+						if (thinkingProblem) return invalid(thinkingProblem);
+					}
+					// An inline judge is merged field by field for `agent`, while `(model, thinking)`
+					// are paired: inline `judge: { agent }` preserves preset `judge.model` and
+					// `judge.thinking`, whereas setting `model` on a higher layer without
+					// `thinking` resets lower-layer `thinking`.
 					const presetJudge = preset.judge ?? undefined;
 					const judgeAgent = (typeof entry.agent === "string" ? entry.agent.trim() : undefined) ?? presetJudge?.agent ?? "judge";
 					// The judge is internal: it resolves from bundled and user scope only, so
@@ -1597,24 +1761,53 @@ export default function (pi: ExtensionAPI) {
 					// The override map comes from the resolution's own (user-scope)
 					// discovery, not the request's: a judge agent that exists only in the
 					// user dir has no entry in a project-scoped discovery.
-					const explicitModel = (typeof entry.model === "string" ? entry.model.trim() : undefined) ?? presetJudge?.model;
-					const model = explicitModel ?? configuredModel(judgeResolved.discovery, judgeAgent) ?? dispatchDefaults.model;
+					const configuredJudge = configuredAgent(judgeResolved.discovery, judgeAgent);
+					let model: string | undefined;
+					let configThinking: ThinkingLevel | undefined;
+					let judgeHasModel = false;
+					if (typeof entry.model === "string") {
+						model = entry.model.trim();
+						configThinking = Object.hasOwn(entry, "thinking") ? (entry.thinking as ThinkingLevel) : undefined;
+						judgeHasModel = true;
+					} else if (presetJudge?.model !== undefined) {
+						model = presetJudge.model;
+						configThinking = presetJudge.thinking;
+						judgeHasModel = true;
+					} else if (configuredJudge !== undefined) {
+						model = configuredJudge.model;
+						configThinking = configuredJudge.thinking;
+						judgeHasModel = true;
+					} else {
+						model = dispatchDefaults.model;
+						configThinking = undefined;
+						judgeHasModel = false;
+					}
 					if (model !== undefined) {
 						const modelProblem = modelError(model, "judge.model");
 						if (modelProblem) return invalid(modelProblem);
 					}
-					judge = { agent: judgeAgent, model };
+					judgeThinking = resolveThinking(configThinking, judgeHasModel, model, settings, dispatchDefaults.thinkingLevel);
+					judge = {
+						agent: judgeAgent,
+						model,
+						...(configThinking !== undefined ? { thinking: configThinking } : {}),
+					};
 				}
 				panel = { name: preset.name, panelists, judge };
 			} else {
-				const requests = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, model: params.model }];
+				const requests = hasChain
+					? params.chain!
+					: hasTasks
+						? params.tasks!
+						: [{ agent: params.agent!, model: params.model, thinking: params.thinking }];
 				const resolvedRequests = hasChain ? resolvedChain : hasTasks ? resolvedTasks : resolvedSingle ? [resolvedSingle] : [];
 				for (let i = 0; i < requests.length; i++) {
 					const request = requests[i];
 					const field = hasChain ? `chain[${i}]` : hasTasks ? `tasks[${i}]` : "single";
 					const error =
 						agentError(request.agent, `${field}.agent`, resolvedRequests[i]) ??
-						(request.model !== undefined ? modelError(request.model, `${field}.model`) : undefined);
+						(request.model !== undefined ? modelError(request.model, `${field}.model`) : undefined) ??
+						(request.thinking !== undefined ? thinkingError(request.thinking, request.model !== undefined, `${field}.thinking`) : undefined);
 					if (error) return invalid(error, namesOf(resolvedRequests[i].available));
 				}
 			}
@@ -1661,7 +1854,9 @@ export default function (pi: ExtensionAPI) {
 				// fresh guard snapshot per spawn. Their answers are always kept, whether or
 				// not the judge merges them.
 				const effective = panel;
-				const settings = pi.getSettings();
+				const panelistThinkings = effective.panelists.map((panelist) =>
+					resolveThinking(panelist.thinking, true, panelist.model, settings, dispatchDefaults.thinkingLevel),
+				);
 				const allResults: SingleResult[] = effective.panelists.map((panelist, index) => ({
 					agent: panelist.agent,
 					agentSource: resolvedPanelists[index].agent!.source,
@@ -1671,6 +1866,7 @@ export default function (pi: ExtensionAPI) {
 					messages: [],
 					stderr: "",
 					model: panelist.model,
+					...(panelistThinkings[index] !== undefined ? { thinkingLevel: panelistThinkings[index] } : {}),
 					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 				}));
 				const judgeAttempts: JudgeAttempt[] = [];
@@ -1736,7 +1932,7 @@ export default function (pi: ExtensionAPI) {
 						guardDispatch,
 						{
 							model: panelist.model,
-							thinkingLevel: settings.modelThinkingLevels?.[panelist.model] ?? ctx.thinkingLevel,
+							thinkingLevel: panelistThinkings[index],
 							tools: panelTools[index],
 							timeoutMs: PANEL_CHILD_TIMEOUT_MS,
 						},
@@ -1751,6 +1947,7 @@ export default function (pi: ExtensionAPI) {
 				const reviews: PanelReviewInput[] = panelists.map((result) => ({
 					model: result.model,
 					agent: result.agent,
+					thinking: result.thinkingLevel,
 					task: params.task!,
 					toolCallSummary: result.toolCallSummary,
 					status: isFailedResult(result) ? "failed" : "completed",
@@ -1769,8 +1966,6 @@ export default function (pi: ExtensionAPI) {
 					// The judge tool set is fixed here, never read from the override agent's
 					// declaration, so an override cannot widen it.
 					const judgeTools = resolveAgentTools(JUDGE_TOOL_NAMES, availableTools) ?? [];
-					const judgeThinking =
-						judgeModel !== undefined ? settings.modelThinkingLevels?.[judgeModel] ?? ctx.thinkingLevel : ctx.thinkingLevel;
 					const judgeInput = buildPanelJudgeInput(reviews);
 					const attemptJudge = async (): Promise<SingleResult> =>
 						runSingleAgent(
@@ -1785,13 +1980,25 @@ export default function (pi: ExtensionAPI) {
 							(partial) => {
 								const streamed = partial.details?.results[0];
 								if (!streamed) return;
-								currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(streamed.messages), judgeModel, [...judgeAttempts, toJudgeAttempt(streamed)]);
+								currentJudge = buildJudgeResult(
+									judgeAgent,
+									getFinalOutput(streamed.messages),
+									judgeModel,
+									[...judgeAttempts, toJudgeAttempt(streamed)],
+									judgeThinking,
+								);
 								emit();
 							},
 							(partialResults) => {
 								const streamed = partialResults[0];
 								const streamedJudge = streamed
-									? buildJudgeResult(judgeAgent, getFinalOutput(streamed.messages), judgeModel, [...judgeAttempts, toJudgeAttempt(streamed)])
+									? buildJudgeResult(
+											judgeAgent,
+											getFinalOutput(streamed.messages),
+											judgeModel,
+											[...judgeAttempts, toJudgeAttempt(streamed)],
+											judgeThinking,
+										)
 									: currentJudge;
 								return makePanelDetails(allResults, streamedJudge);
 							},
@@ -1807,7 +2014,7 @@ export default function (pi: ExtensionAPI) {
 
 					const first = await attemptJudge();
 					judgeAttempts.push(toJudgeAttempt(first));
-					currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(first.messages), judgeModel, judgeAttempts);
+					currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(first.messages), judgeModel, judgeAttempts, judgeThinking);
 					let finalAttempt: SingleResult | null = first;
 					// Exactly one retry after an ordinary failure. Timeout and abort are
 					// terminal, and an already-aborted signal skips the retry entirely.
@@ -1819,13 +2026,19 @@ export default function (pi: ExtensionAPI) {
 							emit();
 							const second = await attemptJudge();
 							judgeAttempts.push(toJudgeAttempt(second));
-							currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(second.messages), judgeModel, judgeAttempts);
+							currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(second.messages), judgeModel, judgeAttempts, judgeThinking);
 							finalAttempt = second;
 						}
 					}
 					if (judgeAttempts.some((attempt) => attempt.terminationReason === "aborted")) aborted = true;
 					if (finalAttempt && !judgeAttemptFailed(finalAttempt)) mergedOutput = getFinalOutput(finalAttempt.messages);
-					judge = buildJudgeResult(judgeAgent, finalAttempt ? getFinalOutput(finalAttempt.messages) : "", judgeModel, judgeAttempts);
+					judge = buildJudgeResult(
+						judgeAgent,
+						finalAttempt ? getFinalOutput(finalAttempt.messages) : "",
+						judgeModel,
+						judgeAttempts,
+						judgeThinking,
+					);
 					judgePhaseDone = true;
 				}
 
@@ -1869,6 +2082,13 @@ export default function (pi: ExtensionAPI) {
 							}
 						: undefined;
 
+					const stepThinking = delegateThinking(
+						step.model,
+						step.thinking,
+						resolvedChain[i].agent,
+						settings,
+						dispatchDefaults,
+					);
 					const result = await runSingleAgent(
 						ctx.cwd,
 						dispatchDefaults,
@@ -1881,7 +2101,7 @@ export default function (pi: ExtensionAPI) {
 						chainUpdate,
 						makeDetails("chain"),
 						guardDispatch,
-						{ model: step.model },
+						{ model: step.model, thinkingLevel: stepThinking },
 					);
 					results.push(result);
 
@@ -1911,18 +2131,23 @@ export default function (pi: ExtensionAPI) {
 				// Track all results for streaming updates
 				const allResults: SingleResult[] = new Array(params.tasks.length);
 
+				const taskThinkings = params.tasks.map((t, index) =>
+					delegateThinking(t.model, t.thinking, resolvedTasks[index].agent, settings, dispatchDefaults),
+				);
+
 				// Initialize placeholder results
 				for (let i = 0; i < params.tasks.length; i++) {
 					allResults[i] = {
 						agent: params.tasks[i].agent,
 						agentSource: "unknown",
 						task: params.tasks[i].task,
-								status: "pending",
-								exitCode: null,
-								messages: [],
-								stderr: "",
-								usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-						};
+						status: "pending",
+						exitCode: null,
+						messages: [],
+						stderr: "",
+						...(taskThinkings[i] !== undefined ? { thinkingLevel: taskThinkings[i] } : {}),
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+					};
 				}
 
 				const emitParallelUpdate = () => {
@@ -1961,7 +2186,7 @@ export default function (pi: ExtensionAPI) {
 						},
 						makeDetails("parallel"),
 						guardDispatch,
-						{ model: t.model },
+						{ model: t.model, thinkingLevel: taskThinkings[index] },
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -1986,6 +2211,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (params.agent && params.task && resolvedSingle) {
+				const singleThinking = delegateThinking(
+					params.model,
+					params.thinking,
+					resolvedSingle.agent,
+					settings,
+					dispatchDefaults,
+				);
 				const result = await runSingleAgent(
 					ctx.cwd,
 					dispatchDefaults,
@@ -1998,7 +2230,7 @@ export default function (pi: ExtensionAPI) {
 					onUpdate,
 					makeDetails("single"),
 					guardDispatch,
-					{ model: params.model },
+					{ model: params.model, thinkingLevel: singleThinking },
 				);
 				const isError = isFailedResult(result);
 				if (isError) {
@@ -2147,11 +2379,14 @@ export default function (pi: ExtensionAPI) {
 							? theme.fg("error", "✗")
 							: theme.fg("warning", "◐");
 
+				const labels = panelistLabels(details.results);
 				if (!expanded) {
 					// Running: derived from details, never from the model-facing content.
 					if (running) {
 						let text = `${theme.fg("warning", "⏳")} ${header}${theme.fg("accent", ` ${settledCount}/${modelCount} done, ${runningCount} running, ${pendingCount} pending`)}`;
-						for (const result of details.results) text += `\n${resultIcon(result)} ${theme.fg("accent", panelistLabel(result, details.results))}`;
+						details.results.forEach((result, index) => {
+							text += `\n${resultIcon(result)} ${theme.fg("accent", labels[index])}`;
+						});
 						if (judge) {
 							const attempt = judge.attempts.length > 1 ? theme.fg("dim", ` (attempt ${judge.attempts.length})`) : "";
 							text += `\n${theme.fg("warning", "⏳")} ${theme.fg("accent", `judge ${judgeLabel}`)}${theme.fg("dim", " merging…")}${attempt}`;
@@ -2197,12 +2432,12 @@ export default function (pi: ExtensionAPI) {
 					container.addChild(new Markdown(details.mergedOutput!.trim(), 0, 0, mdTheme));
 				}
 
-				for (const result of details.results) {
+				details.results.forEach((result, index) => {
 					const unsettled = isUnsettled(result);
 					const failed = !unsettled && isFailedResult(result);
 					container.addChild(new Spacer(1));
 					container.addChild(
-						new Text(`${theme.fg("muted", "─── ")}${theme.fg("accent", panelistLabel(result, details.results))} ${resultIcon(result)}`, 0, 0),
+						new Text(`${theme.fg("muted", "─── ")}${theme.fg("accent", labels[index])} ${resultIcon(result)}`, 0, 0),
 					);
 					for (const item of getDisplayItems(result.messages)) {
 						if (item.type === "toolCall")
@@ -2219,7 +2454,7 @@ export default function (pi: ExtensionAPI) {
 					// An unsettled panelist has no usage to report yet; "no usage" would be a
 					// statement about a run that has not finished.
 					if (!unsettled) container.addChild(new Text(theme.fg("dim", usageText(result.usage)), 0, 0));
-				}
+				});
 
 				if (judge) {
 					const attempts = judge.attempts.length;
@@ -2527,6 +2762,7 @@ export default function (pi: ExtensionAPI) {
 				source: a.source,
 				description: a.description,
 				model: a.model ?? null,
+				thinking: a.thinking ?? null,
 				tools: a.tools ?? [],
 			}));
 			const lines = [
@@ -2538,8 +2774,19 @@ export default function (pi: ExtensionAPI) {
 			if (remaining > 0) lines.push(`(+${remaining} more)`);
 			const panels = discovery.panels.map((p) => ({
 				name: p.name,
-				panelists: p.panelists.map((panelist) => ({ agent: panelist.agent, model: panelist.model })),
-				judge: p.judge === null ? null : { agent: p.judge?.agent ?? "judge", model: p.judge?.model ?? null },
+				panelists: p.panelists.map((panelist) => ({
+					agent: panelist.agent,
+					model: panelist.model,
+					thinking: panelist.thinking ?? null,
+				})),
+				judge:
+					p.judge === null
+						? null
+						: {
+								agent: p.judge?.agent ?? "judge",
+								model: p.judge?.model ?? null,
+								thinking: p.judge?.thinking ?? null,
+							},
 				diagnostics: [...p.diagnostics],
 			}));
 			const ignoredPanels = discovery.ignoredPanels.map((p) => ({ ...p }));

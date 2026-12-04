@@ -38,7 +38,7 @@ node --test --test-name-pattern="<substring>" tests/<name>.test.mts   # single t
 
 - **guard** (`extensions/guard/`): sandbox-first permission system. Registers `bash`, `host_bash`, `python`, `node`; sandboxed execution uses bubblewrap + seccomp (`sandbox/`), while `host_bash` runs on the host. Policy decision logic in `policy/` (profiles, rules, classifier, protected paths, inheritance) and tool implementations in `tools/`. Subagents inherit the parent profile via the `PI_GUARD_INHERIT` env var. See `extensions/guard/README.md` and `docs/guard-design.md`.
 - **gh-read / git-read**: model-facing read-only tools that run an allowlisted subcommand as an argv-array child process, never through a shell. Each has `validate.ts` (allowlists and argument validation), `spawn.ts` (bounded execution), and `index.ts` (tool schema, description, `promptGuidelines`). gh-read adds `api.ts`/`api-spawn.ts`/`jq.ts`/`log-spawn.ts` for structured API operations with bounded paging and output caps. Adding an operation touches validation, schema, dispatch, prompt guidance, tests, README, and the design doc together (TODO.md lists the exact anchors).
-- **subagent**: delegates to agents defined in `extensions/subagent/agents/` with isolated context; per-agent model pins come from `subagent.json` in pi's agent directory (default `~/.pi/agent/`).
+- **subagent**: delegates to agents defined in `extensions/subagent/agents/` with isolated context; per-agent model and thinking pins (`agents`) and panel presets (`panels`) come from `subagent.json` in pi's agent directory (default `~/.pi/agent/`).
 - Several extensions read per-user config from `~/.pi/agent/` (model pins, state files); they are resolved at runtime, not stored here.
 
 ## Conventions

@@ -280,18 +280,25 @@ test("panel and per-child schemas, listing arrays, and panel guideline are decla
 	const h = makeHarness();
 	const subagent = h.tools.get("subagent")!;
 	const schema = subagent.parameters as any;
-	for (const key of ["panel", "panelists", "judge", "model"]) assert.ok(schema.properties[key], key);
-	for (const key of ["tasks", "chain"]) assert.ok(schema.properties[key].items.properties.model, key);
+	for (const key of ["panel", "panelists", "judge", "model", "thinking"]) assert.ok(schema.properties[key], key);
+	for (const key of ["tasks", "chain"]) {
+		assert.ok(schema.properties[key].items.properties.model, key);
+		assert.ok(schema.properties[key].items.properties.thinking, key);
+	}
 	assert.equal(schema.properties.panelists.items.required.includes("model"), true);
 	assert.ok(schema.properties.panelists.items.properties.agent);
+	assert.ok(schema.properties.panelists.items.properties.thinking);
 	assert.ok(schema.properties.judge.anyOf.some((s: any) => s.type === "null"));
 	assert.ok(schema.properties.judge.anyOf.some((s: any) => s.properties?.model));
+	assert.ok(schema.properties.judge.anyOf.some((s: any) => s.properties?.thinking));
 	assert.equal("outputSchema" in subagent, false);
 	assert.ok(subagent.promptGuidelines?.some((s) => s.includes("panel") && s.includes("tasks[]") && s.includes("model")));
 	const output = h.tools.get("subagent_list")!.outputSchema as any;
 	for (const key of ["panels", "ignoredPanels"]) assert.ok(output.required.includes(key));
 	assert.deepEqual(output.properties.agents.items.properties.role.enum, ["delegate", "internal"]);
+	assert.ok(output.properties.agents.items.properties.thinking);
 	assert.ok(output.properties.panels.items.properties.panelists.items.properties.model);
+	assert.ok(output.properties.panels.items.properties.panelists.items.properties.thinking);
 	assert.deepEqual(output.properties.panels.items.properties.judge.anyOf.length, 2);
 });
 
@@ -324,9 +331,22 @@ test("mode, model, and agent preflight errors are actionable and spawn nothing w
 				[{ panel: "pair", task: "x", panelists: ["a", "b", "c", "d", "e"].map((model) => ({ model })) }, /panelists must contain 1 to 4 entries/, "panel"],
 				[{ panel: "pair", task: "x", panelists: [{ model: "p/a" }, { agent: "absent", model: "p/a" }] }, /Unknown agent: "absent" in panelists\[1\]\.agent/, "panel"],
 				[{ panel: "pair", task: "x", panelists: [{ model: "p/a" }, { model: "p/unknown" }] }, /panelists\[1\]\.model.*Usable models: p\/a, p\/judge, p\/org\/b/, "panel"],
-				[{ panel: "pair", task: "x", judge: "p/none" }, /judge must be an object with optional agent and model, or null/, "panel"],
+				[{ panel: "pair", task: "x", judge: "p/none" }, /judge must be an object with optional agent, model, and thinking, or null/, "panel"],
 				[{ panel: "pair", task: "x", judge: { agent: "" } }, /judge\.agent must be a nonblank agent name/, "panel"],
 				[{ panel: "pair", task: "x", judge: { model: " " } }, /judge\.model must be a nonblank model ID/, "panel"],
+				[{ panel: "pair", task: "x", judge: { thinking: "low" } }, /judge\.thinking requires model/, "panel"],
+				[{ panel: "pair", task: "x", judge: { agent: "judge-review", thinking: "low" } }, /judge\.thinking requires model/, "panel"],
+				[{ panel: "pair", task: "x", judge: { model: "p/judge", thinking: "bogus" } }, /Invalid thinking level.*judge\.thinking/, "panel"],
+				[{ panel: "pair", task: "x", panelists: [{ model: "p/a", thinking: "bogus" }] }, /Invalid thinking level.*panelists\[0\]\.thinking/, "panel"],
+				[{ panel: "pair", task: "x", thinking: "high" }, /Parameter thinking is only valid in single mode/, "panel"],
+				[{ tasks: [{ agent: "scout", task: "x" }], thinking: "high" }, /Parameter thinking is only valid in single mode/, "parallel"],
+				[{ chain: [{ agent: "scout", task: "x" }], thinking: "high" }, /Parameter thinking is only valid in single mode/, "chain"],
+				[{ agent: "scout", task: "x", thinking: "high" }, /single\.thinking requires model/, "single"],
+				[{ agent: "scout", task: "x", model: "p/a", thinking: "bogus" }, /Invalid thinking level.*single\.thinking/, "single"],
+				[{ tasks: [{ agent: "scout", task: "x", thinking: "high" }] }, /tasks\[0\]\.thinking requires model/, "parallel"],
+				[{ tasks: [{ agent: "scout", task: "x", model: "p/a", thinking: "bogus" }] }, /Invalid thinking level.*tasks\[0\]\.thinking/, "parallel"],
+				[{ chain: [{ agent: "scout", task: "x", thinking: "high" }] }, /chain\[0\]\.thinking requires model/, "chain"],
+				[{ chain: [{ agent: "scout", task: "x", model: "p/a", thinking: "bogus" }] }, /Invalid thinking level.*chain\[0\]\.thinking/, "chain"],
 				[{ panel: "pair", task: "x", judge: { agent: "absent" } }, /Unknown agent: "absent" in judge\.agent/, "panel"],
 				[{ panel: "pair", task: "x", judge: { agent: "worker" } }, /"worker" in judge\.agent is not internal/, "panel"],
 				[{ panel: "pair", task: "x", judge: { model: "p/unknown" } }, /judge\.model.*Usable models:/, "panel"],
@@ -405,10 +425,10 @@ test("session start routes every panel diagnostic to the UI once, never to the c
 test("a judge agent outside the request scope keeps its override and reports no missing-agent warning", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
 		// The judge always resolves at user scope, so a project-scoped request must
-		// still see the user-scope agent and its `models` override.
+		// still see the user-scope agent and its `agents` override.
 		declaredAgent(path.join(agentDir, "agents"), "judge-review", "read", "role: internal\n");
 		configure(agentDir, {
-			models: { "judge-review": "review/id" },
+			agents: { "judge-review": { model: "review/id" } },
 			panels: { pair: { panelists: [{ model: "p/a" }], judge: { agent: "judge-review" } } },
 		});
 		const notified: string[] = [];
@@ -547,7 +567,7 @@ async function runAnsweredPanel(
 
 test("panel spawns N panelists then the judge with effective models, fixed tools, cwd, guard snapshots, and full results", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
-		configure(agentDir, { models: { judge: "p/judge" }, panels: { pair: { panelists: [{ model: "p/a" }, { model: "p/org/b" }] } } });
+		configure(agentDir, { agents: { judge: { model: "p/judge" } }, panels: { pair: { panelists: [{ model: "p/a" }, { model: "p/org/b" }] } } });
 		declaredAgent(path.join(agentDir, "agents"), "panelist", "read, ffgrep, fffind, subagent", "model: legacy/pin\n");
 		const h = makeHarness({ guard: true, tools: ["read", "grep", "find", "subagent"], settings: { modelThinkingLevels: { "p/a": "low" } } });
 		const longOutput = "A".repeat(60 * 1024);
@@ -639,8 +659,8 @@ test("inline panel overrides normalize without mutating config and zero resolved
 			assert.deepEqual((await runList(h, cwd)).structuredContent?.panels, [
 				{
 					name: "pair",
-					panelists: [{ agent: "panelist", model: "p/a" }],
-					judge: { agent: "judge", model: "p/judge" },
+					panelists: [{ agent: "panelist", model: "p/a", thinking: null }],
+					judge: { agent: "judge", model: "p/judge", thinking: null },
 					diagnostics: [],
 				},
 			]);
@@ -655,10 +675,10 @@ test("judge metadata precedence is inline, preset, configured override, session 
 			if (isJudgeSpawn(spawn)) spawn.child.stdout.emit("data", assistantLine("judge answer"));
 		});
 		try {
-			for (const [models, presetJudge, inline, expectedAgent, expectedModel] of [
-				[{ judge: "pin/id" }, { agent: "judge", model: "preset/id" }, { model: "inline/id" }, "judge", "inline/id"],
-				[{ judge: "pin/id" }, { agent: "judge", model: "preset/id" }, undefined, "judge", "preset/id"],
-				[{ judge: "pin/id" }, undefined, undefined, "judge", "pin/id"],
+			for (const [agents, presetJudge, inline, expectedAgent, expectedModel] of [
+				[{ judge: { model: "pin/id" } }, { agent: "judge", model: "preset/id" }, { model: "inline/id" }, "judge", "inline/id"],
+				[{ judge: { model: "pin/id" } }, { agent: "judge", model: "preset/id" }, undefined, "judge", "preset/id"],
+				[{ judge: { model: "pin/id" } }, undefined, undefined, "judge", "pin/id"],
 				[{}, undefined, undefined, "judge", "session/id"],
 				// An inline judge merges field by field over the preset's, so naming only
 				// the agent keeps the preset's judge model and vice versa.
@@ -666,7 +686,7 @@ test("judge metadata precedence is inline, preset, configured override, session 
 				[{}, { agent: "judge", model: "preset/id" }, { agent: "judge-review" }, "judge-review", "preset/id"],
 			] as const) {
 				configure(agentDir, {
-					models,
+					agents,
 					panels: { pair: { panelists: [{ model: "p/a" }], ...(presetJudge === undefined ? {} : { judge: presetJudge }) } },
 				});
 				const before = recording.spawns.length;
@@ -679,9 +699,9 @@ test("judge metadata precedence is inline, preset, configured override, session 
 			}
 			assert.equal(recording.spawns.length, 12, "one panelist plus one judge attempt per case");
 			// A named judge agent carries its own override key, exactly as the default
-			// `judge` agent is pinned through `models.judge`.
+			// `judge` agent is pinned through `agents.judge`.
 			configure(agentDir, {
-				models: { "judge-review": "review/id" },
+				agents: { "judge-review": { model: "review/id" } },
 				panels: { pair: { panelists: [{ model: "p/a" }], judge: { agent: "judge-review" } } },
 			});
 			const reviewBefore = recording.spawns.length;
@@ -874,22 +894,24 @@ test("project panel participants respect scope, trust, UI, opt-out, and per-cwd 
 	});
 });
 
-test("listing reports resolved panelists and judges, unresolved agents, roles, and discovery ignored reasons", async () => {
+test("listing reports resolved panelists and judges, unresolved agents, roles, thinking, and whole-file rejection", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
-		configure(agentDir, { panels: {
-			z: { panelists: [{ agent: " missing ", model: " p/a " }, { agent: " missing ", model: " p/a " }] },
-			a: { panelists: [{ model: "p/a" }], judge: null },
-			reviewish: { panelists: [{ agent: "judge-review", model: "p/a" }], judge: { agent: "judge-review", model: "p/judge" } },
-			bad: false,
-		} });
+		configure(agentDir, {
+			agents: { scout: { model: "p/scout", thinking: "off" } },
+			panels: {
+				z: { panelists: [{ agent: " missing ", model: " p/a " }, { agent: " missing ", model: " p/a " }] },
+				a: { panelists: [{ model: "p/a", thinking: "high" }], judge: null },
+				reviewish: { panelists: [{ agent: "judge-review", model: "p/a" }], judge: { agent: "judge-review", model: "p/judge", thinking: "low" } },
+			},
+		});
 		const h = makeHarness();
 		const result = await runList(h, cwd);
 		const sc = result.structuredContent!;
 		assert.deepEqual(sc.panels, [
 			{
 				name: "z",
-				panelists: [{ agent: "missing", model: "p/a" }],
-				judge: { agent: "judge", model: null },
+				panelists: [{ agent: "missing", model: "p/a", thinking: null }],
+				judge: { agent: "judge", model: null, thinking: null },
 				// The discovery reasons travel with the panel: they are the same strings
 				// the session reports, so the warning and this payload cannot drift.
 				diagnostics: [
@@ -897,24 +919,44 @@ test("listing reports resolved panelists and judges, unresolved agents, roles, a
 					'[subagent] panels."z": no agent named "missing"; preset retained',
 				],
 			},
-			{ name: "a", panelists: [{ agent: "panelist", model: "p/a" }], judge: null, diagnostics: [] },
+			{ name: "a", panelists: [{ agent: "panelist", model: "p/a", thinking: "high" }], judge: null, diagnostics: [] },
 			{
 				name: "reviewish",
-				panelists: [{ agent: "judge-review", model: "p/a" }],
-				judge: { agent: "judge-review", model: "p/judge" },
+				panelists: [{ agent: "judge-review", model: "p/a", thinking: null }],
+				judge: { agent: "judge-review", model: "p/judge", thinking: "low" },
 				diagnostics: [],
 			},
 		]);
-		assert.deepEqual(sc.ignoredPanels, [{ name: "bad", reason: '[subagent] panels."bad": preset should be an object' }]);
+		assert.deepEqual(sc.ignoredPanels, []);
 		assert.deepEqual(result.details, sc);
 		const text = result.content[0].text;
 		assert.match(text, /judge \(bundled\) \[internal\]/);
-		assert.match(text, /scout \(bundled\):/);
+		assert.match(text, /scout \(bundled\): .* \| model: p\/scout \| thinking: off \| tools:/);
 		assert.equal(sc.agents.find((a) => a.name === "judge")?.role, "internal");
+		assert.equal(sc.agents.find((a) => a.name === "judge")?.thinking, null);
 		assert.equal(sc.agents.find((a) => a.name === "scout")?.role, "delegate");
+		assert.equal(sc.agents.find((a) => a.name === "scout")?.thinking, "off");
 		assertSortedAppearance(text, ['{"name":"a"', '{"name":"reviewish"', '{"name":"z"']);
 		for (const entry of sc.panels) assert.ok(text.includes(JSON.stringify(entry)));
-		assert.ok(text.includes(sc.ignoredPanels[0].reason.replaceAll('"', '\\"')));
+
+		// A malformed preset rejects the whole subagent.json (falling back to {} overrides and [] panels).
+		configure(agentDir, {
+			agents: { scout: { model: "p/scout", thinking: "off" } },
+			panels: {
+				a: { panelists: [{ model: "p/a" }] },
+				bad: false,
+			},
+		});
+		const rejected = await runList(h, cwd);
+		const rejectedSc = rejected.structuredContent!;
+		assert.deepEqual(rejectedSc.panels, []);
+		assert.equal(rejectedSc.agents.find((a) => a.name === "scout")?.model, null);
+		assert.equal(rejectedSc.agents.find((a) => a.name === "scout")?.thinking, null);
+		assert.equal(rejectedSc.ignoredPanels.length, 1);
+		assert.equal(rejectedSc.ignoredPanels[0].name, "subagent.json");
+		assert.match(rejectedSc.ignoredPanels[0].reason, /panels\."bad": preset should be an object/);
+		assert.ok(rejected.content[0].text.includes(rejectedSc.ignoredPanels[0].reason.replaceAll('"', '\\"')));
+
 		configure(agentDir, {});
 		const empty = await runList(h, cwd);
 		assert.deepEqual(empty.structuredContent?.panels, []);
@@ -929,19 +971,17 @@ test("each listing has its own deterministic text cap while structured arrays st
 		for (let i = 104; i >= 0; i--) {
 			const n = i.toString().padStart(3, "0");
 			panels[`valid${n}`] = { panelists: [{ model: "p/a" }] };
-			panels[`invalid${n}`] = false;
 			writeAgent(path.join(agentDir, "agents"), `agent${n}`, "Test");
 		}
 		configure(agentDir, { panels });
 		const result = await runList(makeHarness(), cwd);
 		assert.equal(result.structuredContent?.agents.length, 105 + BUNDLED.length);
 		assert.equal(result.structuredContent?.panels.length, 105);
-		assert.equal(result.structuredContent?.ignoredPanels.length, 105);
+		assert.equal(result.structuredContent?.ignoredPanels.length, 0);
 		const text = result.content[0].text;
-		assert.equal(text.split("(+5 more)").length - 1, 2);
+		assert.equal(text.split("(+5 more)").length - 1, 1);
 		assert.ok(text.includes(`(+${5 + BUNDLED.length} more)`));
 		assert.equal(text.includes('"name":"valid100"'), false);
-		assert.equal(text.includes('"name":"invalid100"'), false);
 		assertSortedAppearance(text, ["agent000", "agent001", "agent099"]);
 	});
 });
@@ -972,7 +1012,7 @@ test("description catalog is conditional, dispatchable-only, ordered, and absent
 	});
 });
 
-test("legacy modes retain model/thinking inheritance and support explicit child model overrides without validating inherited pins", async () => {
+test("legacy modes pass resolved thinking for pinned and unpinned agents and support explicit child model overrides without validating inherited pins", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
 		declaredAgent(path.join(agentDir, "agents"), "pinned", "read", "model: legacy/pin\n");
 		declaredAgent(path.join(agentDir, "agents"), "unpinned", "read");
@@ -988,7 +1028,7 @@ test("legacy modes retain model/thinking inheritance and support explicit child 
 						assert.notEqual(result.isError, true);
 						const spawn = recording.spawns.at(-1)!;
 						assert.equal(flag(spawn.args, "--model"), model ?? (agent === "pinned" ? "legacy/pin" : "session/inherited"));
-						assert.equal(flag(spawn.args, "--thinking"), agent === "pinned" ? undefined : "high");
+						assert.equal(flag(spawn.args, "--thinking"), "high");
 						assert.equal(flag(spawn.args, "--tools"), "read");
 					}
 				}
@@ -1027,6 +1067,7 @@ test("the judge prompt is the verbatim panelist blocks, inspected during spawn b
 				[
 					"### PANELIST p/a",
 					"agent: panelist",
+					"thinking: inherit",
 					"task: Shared task",
 					"tools: (none)",
 					"status: completed",
@@ -1035,6 +1076,7 @@ test("the judge prompt is the verbatim panelist blocks, inspected during spawn b
 					"",
 					"### PANELIST p/org/b",
 					"agent: panelist",
+					"thinking: inherit",
 					"task: Shared task",
 					"tools: (none)",
 					"status: completed",
@@ -2103,11 +2145,12 @@ test("panel validation names the config file when no preset is usable", async ()
 			assert.match(missing.content[0].text, /"panels" object/);
 			assert.match(missing.content[0].text, /1 to 4 entries/);
 
-			// Presets configured but all rejected: name the file and the reasons.
+			// Presets configured but rejected: name the file and the reasons.
 			configure(agentDir, { panels: { broken: { panelists: [] } } });
 			const ignored = await runSubagent(h, cwd, { panel: "broken", task: "x" }, { scopedModels });
 			assert.equal(ignored.isError, true);
 			assert.match(ignored.content[0].text, /No usable panel preset "broken"/);
+			assert.match(ignored.content[0].text, /configuration was rejected/);
 			assert.ok(ignored.content[0].text.includes(configPath), "names the config file that holds the ignored preset");
 			assert.match(ignored.content[0].text, /"panelists" should contain 1 to 4 entries/);
 
@@ -2410,6 +2453,278 @@ test("the result row reports failure diagnostics and bounds stderr", () => {
 		{ expanded: true },
 	);
 	assert.ok(abortedLines[0].includes("[error][aborted]"), abortedLines[0]);
+});
+
+test("model-thinking pairing resets lower-layer thinking when model is set, preserves off, and skips modelThinkingLevels on session fallback", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		declaredAgent(path.join(agentDir, "agents"), "fm-pinned", "read", "model: p/fm\n");
+		declaredAgent(path.join(agentDir, "agents"), "unpinned", "read");
+		configure(agentDir, {
+			agents: {
+				scout: { model: "p/scout", thinking: "high" },
+				"fm-pinned": { model: "p/cfg", thinking: "low" },
+			},
+		});
+		const h = makeHarness({
+			guard: true,
+			tools: ["read"],
+			settings: { modelThinkingLevels: { "p/session": "minimal", "p/inline": "medium", "p/fm": "low" } },
+		});
+		const recording = installRecordingSpawn();
+		try {
+			for (const mode of ["single", "tasks", "chain"] as const) {
+				const dispatch = (item: Record<string, unknown>) =>
+					runSubagent(h, cwd, mode === "single" ? item : { [mode]: [item] }, {
+						model: { provider: "p", id: "session" },
+						thinkingLevel: "xhigh",
+					});
+
+				// 1. agents.<name> supplies both model and thinking.
+				const fromConfig = await dispatch({ agent: "scout", task: "x" });
+				assert.notEqual(fromConfig.isError, true);
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/scout");
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "high");
+				assert.equal((fromConfig.details as any).results[0].thinkingLevel, "high");
+
+				// 2. Inline model without thinking resets agents.<name>.thinking -> falls back to modelThinkingLevels[inlineModel].
+				const resetToSettings = await dispatch({ agent: "scout", task: "x", model: "p/inline" });
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/inline");
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "medium");
+
+				// 3. Inline model without thinking and no modelThinkingLevels entry -> falls back to ctx.thinkingLevel (not agents.<name>.thinking).
+				const resetToSession = await dispatch({ agent: "scout", task: "x", model: "p/other" });
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/other");
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "xhigh");
+
+				// 4. Explicit thinking "off" overrides everything and is not dropped or replaced by "xhigh".
+				const explicitOff = await dispatch({ agent: "scout", task: "x", model: "p/inline", thinking: "off" });
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "off");
+				assert.equal((explicitOff.details as any).results[0].thinkingLevel, "off");
+
+				// 5. Session fallback (unpinned, no subagent.json, no inline model) does NOT read settings.modelThinkingLevels["p/session"].
+				const sessionFallback = await dispatch({ agent: "unpinned", task: "x" });
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/session");
+				assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "xhigh");
+				assert.equal((sessionFallback.details as any).results[0].thinkingLevel, "xhigh");
+			}
+
+			// 6. Frontmatter model without subagent.json entry reads modelThinkingLevels[frontmatterModel].
+			configure(agentDir, {});
+			const fm = await runSubagent(h, cwd, { agent: "fm-pinned", task: "x" }, { thinkingLevel: "xhigh" });
+			assert.notEqual(fm.isError, true);
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/fm");
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "low");
+		} finally { recording.restore(); }
+	});
+});
+
+test("panelist and judge thinking precedence across inline, preset, agents, modelThinkingLevels, and session fallback", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		const h = makeHarness({
+			guard: true,
+			tools: ["read"],
+			settings: {
+				modelThinkingLevels: {
+					"p/inline-j": "minimal",
+					"p/session": "low",
+					"p/panelist-only": "medium",
+				},
+			},
+		});
+		const recording = installRecordingSpawn((spawn) => {
+			if (isJudgeSpawn(spawn)) spawn.child.stdout.emit("data", assistantLine("merged"));
+		});
+		try {
+			// agents.panelist never applies to panelists; preset/inline entry wins; inline judge:{agent} preserves preset judge model+thinking.
+			configure(agentDir, {
+				agents: {
+					panelist: { model: "p/ignored", thinking: "off" },
+					judge: { model: "p/cfg-j", thinking: "low" },
+					"judge-review": { model: "p/review-j", thinking: "max" },
+				},
+				panels: {
+					pair: {
+						panelists: [{ model: "p/a", thinking: "off" }, { model: "p/panelist-only" }],
+						judge: { agent: "judge", model: "p/preset-j", thinking: "high" },
+					},
+				},
+			});
+
+			// A. Preset panelist thinking ("off" and settings "medium"), inline judge: { agent: "judge-review" } preserves preset judge model + thinking.
+			const runA = await runSubagent(
+				h,
+				cwd,
+				{ panel: "pair", task: "x", judge: { agent: "judge-review" } },
+				{ model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" },
+			);
+			assert.equal(runA.isError, false);
+			const spawnsA = recording.spawns.slice(-3);
+			const pA1 = spawnsA.find((s) => !isJudgeSpawn(s) && flag(s.args, "--model") === "p/a")!;
+			const pA2 = spawnsA.find((s) => !isJudgeSpawn(s) && flag(s.args, "--model") === "p/panelist-only")!;
+			const jA = spawnsA.find(isJudgeSpawn)!;
+			assert.equal(flag(pA1.args, "--thinking"), "off");
+			assert.equal(flag(pA2.args, "--thinking"), "medium");
+			assert.equal(flag(jA.args, "--model"), "p/preset-j");
+			assert.equal(flag(jA.args, "--thinking"), "high");
+			assert.deepEqual((runA.details?.panel as any).judge, { agent: "judge-review", model: "p/preset-j", thinking: "high" });
+
+			// B. Inline judge: { model: "p/inline-j" } without thinking resets preset judge.thinking -> reads modelThinkingLevels["p/inline-j"] ("minimal").
+			const runB = await runSubagent(
+				h,
+				cwd,
+				{ panel: "pair", task: "x", panelists: [{ model: "p/a" }], judge: { model: "p/inline-j" } },
+				{ model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" },
+			);
+			assert.equal(runB.isError, false);
+			const spawnsB = recording.spawns.slice(-2);
+			assert.equal(flag(spawnsB[0].args, "--thinking"), "xhigh", "inline panelist without thinking resets preset thinking");
+			assert.equal(flag(spawnsB[1].args, "--model"), "p/inline-j");
+			assert.equal(flag(spawnsB[1].args, "--thinking"), "minimal");
+
+			// C. Preset judge: { model: "p/preset-j" } without thinking resets agents.judge.thinking ("low") -> falls back to ctx.thinkingLevel ("xhigh").
+			configure(agentDir, {
+				agents: { judge: { model: "p/cfg-j", thinking: "low" } },
+				panels: { pair: { panelists: [{ model: "p/a" }], judge: { model: "p/preset-j" } } },
+			});
+			const runC = await runSubagent(h, cwd, { panel: "pair", task: "x" }, { model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" });
+			assert.equal(runC.isError, false);
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "xhigh");
+
+			// D. Omitted judge model falls back to agents.judge ("p/cfg-j", "low").
+			configure(agentDir, {
+				agents: { judge: { model: "p/cfg-j", thinking: "low" } },
+				panels: { pair: { panelists: [{ model: "p/a" }] } },
+			});
+			const runD = await runSubagent(h, cwd, { panel: "pair", task: "x" }, { model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" });
+			assert.equal(runD.isError, false);
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/cfg-j");
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "low");
+
+			// E. Session fallback for judge does NOT read modelThinkingLevels["p/session"] ("low").
+			configure(agentDir, { panels: { pair: { panelists: [{ model: "p/a" }] } } });
+			const runE = await runSubagent(h, cwd, { panel: "pair", task: "x" }, { model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" });
+			assert.equal(runE.isError, false);
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--model"), "p/session");
+			assert.equal(flag(recording.spawns.at(-1)!.args, "--thinking"), "xhigh");
+		} finally { recording.restore(); }
+	});
+});
+
+test("thinking-distinct panel seats disambiguate in judge input, content, notices, and UI, including off and refused seats", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		configure(agentDir, {
+			panels: {
+				pair: {
+					panelists: [
+						{ agent: "reviewer", model: "p/shared", thinking: "off" },
+						{ agent: "reviewer", model: "p/shared", thinking: "high" },
+						{ agent: "researcher", model: "p/shared" },
+					],
+					judge: { model: "p/judge" },
+				},
+			},
+		});
+		const h = makeHarness({ guard: true, tools: ["read"] });
+		const updates: any[] = [];
+		const recording = installControlledSpawn();
+		try {
+			const promise = h.tools.get("subagent")!.execute(
+				"id",
+				{ panel: "pair", task: "shared task" },
+				undefined,
+				(partial: any) => updates.push(partial),
+				toolCtx(cwd, { thinkingLevel: "medium" }),
+			) as Promise<any>;
+			await waitFor(() => recording.spawns.length === 3);
+			const sOff = recording.spawns.find((s) => flag(s.args, "--thinking") === "off")!;
+			const sHigh = recording.spawns.find((s) => flag(s.args, "--thinking") === "high")!;
+			const sResearcher = recording.spawns.find((s) => flag(s.args, "--thinking") === "medium")!;
+			assert.ok(sOff && sHigh && sResearcher);
+			emitAnswer(sOff, "answer off");
+			failAnswer(sHigh, "high boom");
+			emitAnswer(sResearcher, "answer researcher");
+			await waitFor(() => recording.spawns.length === 4);
+			const judgePrompt = judgePromptOf(recording.spawns[3])!;
+			assert.ok(judgePrompt.includes("thinking: off"));
+			assert.ok(judgePrompt.includes("thinking: high"));
+			assert.ok(judgePrompt.includes("thinking: medium"));
+			failAnswer(recording.spawns[3], "j1");
+			await waitFor(() => recording.spawns.length === 5);
+			failAnswer(recording.spawns[4], "j2");
+			const result = await promise;
+			const text = result.content[0].text;
+			for (const expectedLabel of [
+				"p/shared (reviewer, off)",
+				"p/shared (reviewer, high)",
+				"p/shared (researcher, medium)",
+			]) {
+				assert.ok(text.includes(expectedLabel), `content contains ${expectedLabel}\n${text}`);
+				assert.ok(text.includes(`[${expectedLabel}]`), `fallback heading contains ${expectedLabel}`);
+			}
+			const runningCollapsed = renderPanel(h, updates[0], { expanded: false, isPartial: true }).join("\n");
+			assert.ok(runningCollapsed.includes("p/shared (reviewer, off)"), runningCollapsed);
+			assert.ok(runningCollapsed.includes("p/shared (reviewer, high)"), runningCollapsed);
+			assert.ok(runningCollapsed.includes("p/shared (researcher, medium)"), runningCollapsed);
+
+			// Guard refusal preserves thinkingLevel on unstarted results so labels stay stable.
+			configure(agentDir, {
+				panels: {
+					pair: {
+						panelists: [
+							{ agent: "reviewer", model: "p/shared", thinking: "off" },
+							{ agent: "reviewer", model: "p/shared", thinking: "high" },
+						],
+						judge: null,
+					},
+				},
+			});
+			setBootstrapPathOverride(path.join(agentDir, "missing-bootstrap.ts"));
+			try {
+				const refused = (await runSubagent(h, cwd, { panel: "pair", task: "x" })) as any;
+				assert.equal(refused.isError, true);
+				assert.equal(refused.details.results[0].thinkingLevel, "off");
+				assert.equal(refused.details.results[1].thinkingLevel, "high");
+				assert.ok(refused.content[0].text.includes("p/shared (off)"));
+				assert.ok(refused.content[0].text.includes("p/shared (high)"));
+			} finally {
+				setBootstrapPathOverride(null);
+			}
+		} finally { recording.restore(); }
+	});
+});
+
+test("panelistLabels falls back to #1/#2 ordinals when rendered seats collide identically", () => {
+	const h = makeHarness();
+	const seat = (thinkingLevel?: string) => ({
+		agent: "reviewer",
+		agentSource: "bundled",
+		task: "t",
+		status: "completed",
+		exitCode: 0,
+		messages: [],
+		stderr: "",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+		model: "p/shared",
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		output: "ok",
+		toolCallSummary: "(none)",
+	});
+	const result = {
+		content: [{ type: "text", text: "ignored" }],
+		details: {
+			mode: "panel",
+			agentScope: "user",
+			projectAgentsDir: null,
+			panel: { name: "pair", panelists: [{ agent: "reviewer", model: "p/shared" }, { agent: "reviewer", model: "p/shared" }], judge: null },
+			results: [seat("high"), seat("high")],
+			judge: null,
+			notices: [],
+			mergedOutput: null,
+		},
+	};
+	const expanded = renderPanel(h, result, { expanded: true }).join("\n");
+	assert.ok(expanded.includes("[accent]p/shared #1"), expanded);
+	assert.ok(expanded.includes("[accent]p/shared #2"), expanded);
 });
 
 // ── Cleanup ───────────────────────────────────────────────────────────────────

@@ -21,11 +21,19 @@ export interface ToolResult {
 	structuredContent?: {
 		agentScope: string;
 		projectAgentsDir: string | null;
-		agents: Array<{ name: string; role: string; source: string; description: string; model: string | null; tools: string[] }>;
+		agents: Array<{
+			name: string;
+			role: string;
+			source: string;
+			description: string;
+			model: string | null;
+			thinking: string | null;
+			tools: string[];
+		}>;
 		panels: Array<{
 			name: string;
-			panelists: Array<{ agent: string; model: string }>;
-			judge: { agent: string; model: string | null } | null;
+			panelists: Array<{ agent: string; model: string; thinking: string | null }>;
+			judge: { agent: string; model: string | null; thinking: string | null } | null;
 			diagnostics: string[];
 		}>;
 		ignoredPanels: Array<{ name: string; reason: string }>;

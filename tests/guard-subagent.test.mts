@@ -325,6 +325,7 @@ function makeSubagentHarness(options: { guardCommand?: "cli" | "package" | "pack
 		getCommands: () => commands,
 		getActiveTools: () => [],
 		getAllTools: () => [],
+		getSettings: () => ({}),
 		events: {
 			on(channel: string, handler: (data: unknown) => void) {
 				(h.eventListeners[channel] ??= []).push(handler);

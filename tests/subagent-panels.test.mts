@@ -5,12 +5,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import {
-	configuredModel,
+	configuredAgent,
 	discoverAgents,
+	formatAgentList,
 	formatPanelCatalog,
 	formatPanelList,
+	isThinkingLevel,
+	parseConfiguration,
 	parsePanels,
 	setDiagnosticSink,
+	THINKING_LEVELS,
 } from "../extensions/subagent/agents.ts";
 import type { AgentScope } from "../extensions/subagent/agents.ts";
 import {
@@ -120,6 +124,16 @@ const invalidPresets = [
 	{ panelists: [{ model: "x" }], judge: 1 },
 	{ panelists: [{ model: "x" }], judge: { agent: "" } },
 	{ panelists: [{ model: "x" }], judge: { agent: 1 } }, { panelists: [{ model: "x" }], judge: { model: " " } },
+	{ panelists: [{ model: "x", extra: 1 }] },
+	{ panelists: [{ model: "x", thinking: "bogus" }] },
+	{ panelists: [{ model: "x", thinking: "" }] },
+	{ panelists: [{ model: "x", thinking: null }] },
+	{ panelists: [{ model: "x", thinking: 1 }] },
+	{ panelists: [{ model: "x" }], extra: true },
+	{ panelists: [{ model: "x" }], judge: { model: "p/j", extra: 1 } },
+	{ panelists: [{ model: "x" }], judge: { thinking: "high" } },
+	{ panelists: [{ model: "x" }], judge: { agent: "judge-review", thinking: "high" } },
+	{ panelists: [{ model: "x" }], judge: { model: "p/j", thinking: "bogus" } },
 ];
 for (const [index, value] of invalidPresets.entries()) {
 	test(`reject malformed preset independently: ${index}`, () => {
@@ -178,10 +192,37 @@ test("normalization trims every field, keeps first occurrence order, and never m
 	assert.deepEqual(raw, { review: { panelists } });
 });
 
-test("the same model under two different agents is two panelists", () => {
-	const panel = parsePanels({ ask: { panelists: [{ agent: "reviewer", model: "x" }, { agent: "researcher", model: "x" }] } }).panels[0];
-	assert.deepEqual(panel.panelists, [{ agent: "reviewer", model: "x" }, { agent: "researcher", model: "x" }]);
-	assert.deepEqual(panel.diagnostics, []);
+test("the same model under two different agents or thinking levels is two panelists", () => {
+	const panelAgents = parsePanels({ ask: { panelists: [{ agent: "reviewer", model: "x" }, { agent: "researcher", model: "x" }] } }).panels[0];
+	assert.deepEqual(panelAgents.panelists, [{ agent: "reviewer", model: "x" }, { agent: "researcher", model: "x" }]);
+	assert.deepEqual(panelAgents.diagnostics, []);
+
+	const panelThinking = parsePanels({
+		ask: {
+			panelists: [
+				{ agent: "reviewer", model: "x", thinking: " off " },
+				{ agent: "reviewer", model: "x", thinking: "high" },
+				{ agent: "reviewer", model: "x" },
+			],
+		},
+	}).panels[0];
+	assert.deepEqual(panelThinking.panelists, [
+		{ agent: "reviewer", model: "x", thinking: "off" },
+		{ agent: "reviewer", model: "x", thinking: "high" },
+		{ agent: "reviewer", model: "x" },
+	]);
+	assert.deepEqual(panelThinking.diagnostics, []);
+
+	const deduped = parsePanels({
+		ask: {
+			panelists: [
+				{ agent: "reviewer", model: "x", thinking: " off " },
+				{ agent: "reviewer", model: "x", thinking: "off" },
+			],
+		},
+	}).panels[0];
+	assert.deepEqual(deduped.panelists, [{ agent: "reviewer", model: "x", thinking: "off" }]);
+	assert.deepEqual(deduped.diagnostics, ['[subagent] panels."ask": duplicate panelists removed; preset retained']);
 });
 
 for (const [judge, expected] of [
@@ -189,6 +230,7 @@ for (const [judge, expected] of [
 	[{ agent: "judge-review" }, { agent: "judge-review" }],
 	[{ model: "p/judge" }, { agent: "judge", model: "p/judge" }],
 	[{ agent: " judge-review ", model: " p/judge " }, { agent: "judge-review", model: "p/judge" }],
+	[{ agent: " judge-review ", model: " p/judge ", thinking: " off " }, { agent: "judge-review", model: "p/judge", thinking: "off" }],
 	[null, null],
 ] as const) {
 	test(`explicit judge: ${JSON.stringify(judge)}`, () => {
@@ -204,27 +246,29 @@ test("an omitted judge resolves to undefined, which inherits the judge model cha
 test("sparse and explicitly undefined panelist fields are invalid", () => {
 	// An explicit `undefined` cannot arrive from the JSON config file, only from the
 	// tool's inline panelists, so these cases are parsed directly.
-	for (const panelists of [new Array(1), [{ model: "x", agent: undefined }], [{ model: undefined }]]) {
+	for (const panelists of [new Array(1), [{ model: "x", agent: undefined }], [{ model: "x", thinking: undefined }], [{ model: undefined }]]) {
 		assert.equal(parsePanels({ ask: { panelists } }).ignoredPanels.length, 1);
 	}
 });
 
 test("explicit undefined optional fields are invalid, not omitted", () => {
 	assert.equal(parsePanels({ ask: { panelists: [{ model: "x" }], judge: undefined } }).ignoredPanels.length, 1);
+	assert.equal(parsePanels({ ask: { panelists: [{ model: "x" }], judge: { model: "p/j", thinking: undefined } } }).ignoredPanels.length, 1);
 });
 
-test("discovery without config or panels preserves models and emits no panel metadata or warnings", { concurrency: false }, () => fixture((f) => {
+test("discovery without config or panels preserves agents and emits no panel metadata or warnings", { concurrency: false }, () => fixture((f) => {
 	assert.deepEqual(f.discover().panels, []);
 	assert.deepEqual(f.discover().ignoredPanels, []);
-	f.config({ models: { scout: " pinned/model " } });
+	f.config({ $schema: "https://example.com/subagent.schema.json", agents: { scout: { model: " pinned/model ", thinking: " low " } } });
 	const result = f.discover();
 	assert.equal(result.agents.find((a) => a.name === "scout")?.model, "pinned/model");
+	assert.equal(result.agents.find((a) => a.name === "scout")?.thinking, "low");
 	assert.deepEqual(result.panels, []);
 	assert.deepEqual(f.warnings, []);
 }));
 
 test("an installed diagnostic sink replaces the console for every discovery reason", { concurrency: false }, () => fixture((f) => {
-	f.config({ panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "worker" } }, bad: false } });
+	f.config({ panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "worker" } } } });
 	const seen: string[] = [];
 	setDiagnosticSink((reason) => seen.push(reason));
 	let result: ReturnType<typeof discoverAgents>;
@@ -307,25 +351,25 @@ test("a preset that omits judge still has its effective judge agent checked", { 
 
 test("an override for an agent outside the requested scope is not reported as ignored", { concurrency: false }, () => fixture((f) => {
 	agent(f.user, "my-judge", "role: internal\n");
-	f.config({ models: { "my-judge": "review/id" }, panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "my-judge" } } } });
+	f.config({ agents: { "my-judge": { model: "review/id", thinking: "low" } }, panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "my-judge" } } } });
 	const result = f.discover("project");
 	assert.deepEqual(f.warnings, [], "the judge resolves at user scope, so the override is not ignored");
 	assert.deepEqual(result.panels[0].diagnostics, [], "and the user-scope judge agent is not reported as missing");
 	f.warnings.length = 0;
-	f.config({ models: { absent: "x" }, panels: { ask: { panelists: [{ model: "x" }] } } });
+	f.config({ agents: { absent: { model: "x" } }, panels: { ask: { panelists: [{ model: "x" }] } } });
 	f.discover("project");
 	assert.equal(f.warnings.length, 1, "a name no directory defines still warns");
-	assert.match(f.warnings[0][0] as string, /no agent named "absent"; model override ignored/);
+	assert.match(f.warnings[0][0] as string, /no agent named "absent"; agent override ignored/);
 }));
 
 test("an override lookup for a name matching an Object.prototype member stays undefined", { concurrency: false }, () => fixture((f) => {
 	agent(f.user, "constructor", "role: internal\n");
 	f.config({ panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "constructor" } } } });
 	const discovery = f.discover("user");
-	assert.equal(configuredModel(discovery, "constructor"), undefined, "no inherited prototype member is returned");
+	assert.equal(configuredAgent(discovery, "constructor"), undefined, "no inherited prototype member is returned");
 	assert.deepEqual(discovery.panels[0].diagnostics, [], "the agent itself is found and internal");
-	f.config({ models: { constructor: "pinned/model" }, panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "constructor" } } } });
-	assert.equal(configuredModel(f.discover("user"), "constructor"), "pinned/model", "a configured override still applies");
+	f.config({ agents: { constructor: { model: "pinned/model", thinking: "off" } }, panels: { ask: { panelists: [{ model: "x" }], judge: { agent: "constructor" } } } });
+	assert.deepEqual(configuredAgent(f.discover("user"), "constructor"), { model: "pinned/model", thinking: "off" }, "a configured override still applies");
 }));
 
 test("discovery defers model availability, internal-agent suitability, and read-only checks", { concurrency: false }, () => fixture((f) => {
@@ -378,6 +422,13 @@ test("bundled panel agents have exact tools, resolved roles, and no model pin", 
 	}
 	for (const severity of ["🔴 CRITICAL", "🟠 HIGH", "🟡 MEDIUM", "🟢 LOW"]) {
 		assert.ok(body.includes(severity), `judge-review body names ${severity}`);
+	}
+	for (const disambig of ["thinking:", "(thinking)", "(agent, thinking)", "#1", "#2"]) {
+		assert.ok(body.includes(disambig), `judge-review body mentions ${disambig}`);
+	}
+	const judgeBody = judge.systemPrompt;
+	for (const disambig of ["thinking:", "(thinking)", "(agent, thinking)", "#1", "#2"]) {
+		assert.ok(judgeBody.includes(disambig), `judge body mentions ${disambig}`);
 	}
 }));
 
@@ -443,45 +494,113 @@ test("scope exclusions cannot contribute roles or resolve panel agents", { concu
 	]);
 }));
 
-test("model overrides retain precedence while panels are processed independently", { concurrency: false }, () => fixture((f) => {
+test("agent overrides retain precedence while strict subagent.json rejects malformed files as a whole", { concurrency: false }, () => fixture((f) => {
 	agent(f.user, "scout", "model: user/model\n");
 	agent(f.project, "scout", "model: project/model\n");
 	assert.equal(f.discover().agents.find((a) => a.name === "scout")?.model, "project/model");
-	f.config({ models: { scout: " override/model ", judge: "judge/model", absent: "x", worker: " " }, panels: { ask: { panelists: [{ model: "x" }] } } });
+	f.config({
+		$schema: "https://example.com/subagent.schema.json",
+		agents: {
+			scout: { model: " override/model ", thinking: " off " },
+			judge: { model: "judge/model" },
+			absent: { model: "x" },
+		},
+		panels: { ask: { panelists: [{ model: "x" }] } },
+	});
 	const result = f.discover();
 	assert.equal(result.agents.find((a) => a.name === "scout")?.model, "override/model");
+	assert.equal(result.agents.find((a) => a.name === "scout")?.thinking, "off");
 	assert.equal(result.agents.find((a) => a.name === "judge")?.model, "judge/model");
+	assert.equal(result.agents.find((a) => a.name === "judge")?.thinking, undefined);
 	assert.equal(result.panels.length, 1);
 	assert.deepEqual(f.warnings, [
-		[`[subagent] ${f.configPath}: no agent named "absent"; model override ignored`],
-		[`[subagent] ${f.configPath}: models."worker" should be a non-empty model string`],
+		[`[subagent] ${f.configPath}: no agent named "absent"; agent override ignored`],
 	]);
-	for (const models of [null, "bad", [], ["x"]]) {
+
+	// Any structural/validation error rejects the entire file, falling back to {} overrides and [] panels.
+	const invalidConfigs: unknown[] = [
+		null,
+		[],
+		"bad",
+		42,
+		{ $schema: 123, agents: { scout: { model: "x" } } },
+		{ models: { scout: "x" }, panels: { ask: { panelists: [{ model: "x" }] } } },
+		{ unknownKey: true, agents: { scout: { model: "x" } } },
+		{ agents: null, panels: { ask: { panelists: [{ model: "x" }] } } },
+		{ agents: "bad" },
+		{ agents: { scout: "x" } },
+		{ agents: { scout: { model: "x", extra: 1 } } },
+		{ agents: { scout: {} } },
+		{ agents: { scout: { model: " " } } },
+		{ agents: { scout: { model: "x", thinking: "bogus" } } },
+		{ agents: { scout: { model: "x" } }, panels: null },
+		{ agents: { scout: { model: "x" } }, panels: { ok: { panelists: [{ model: "x" }] }, bad: false } },
+	];
+	for (const badConfig of invalidConfigs) {
 		f.warnings.length = 0;
-		f.config({ models, panels: { ask: { panelists: [{ model: "x" }] } } });
-		assert.equal(f.discover().panels.length, 1);
-		assert.deepEqual(f.warnings, models === null || models === "bad"
-			? [[`[subagent] ${f.configPath}: "models" should be an object of agent name -> model`]]
-			: models.length === 0 ? [] : [[`[subagent] ${f.configPath}: no agent named "0"; model override ignored`]]);
+		f.config(badConfig);
+		const bad = f.discover();
+		assert.deepEqual(bad.configuredAgents, {}, JSON.stringify(badConfig));
+		assert.deepEqual(bad.panels, [], JSON.stringify(badConfig));
+		assert.equal(bad.agents.find((a) => a.name === "scout")?.model, "project/model", "falls back to frontmatter");
+		assert.equal(bad.agents.find((a) => a.name === "scout")?.thinking, undefined);
+		assert.equal(bad.ignoredPanels.length, 1);
+		assert.equal(bad.ignoredPanels[0].name, "subagent.json");
+		assert.deepEqual(f.warnings, [[bad.ignoredPanels[0].reason]]);
 	}
-	f.config({ models: { scout: "still/model" }, panels: null });
-	assert.equal(f.discover().agents.find((a) => a.name === "scout")?.model, "still/model");
 }));
 
 test("configuration is reread on every discovery including edits, removal, and malformed JSON", { concurrency: false }, () => fixture((f) => {
-	f.config({ models: { scout: "first" }, panels: { first: { panelists: [{ model: "a" }] } } });
+	f.config({ agents: { scout: { model: "first", thinking: "low" } }, panels: { first: { panelists: [{ model: "a" }] } } });
 	assert.equal(f.discover().panels[0].name, "first");
-	f.config({ models: { scout: "second" }, panels: { second: { panelists: [{ model: "b" }] } } });
+	f.config({ agents: { scout: { model: "second" } }, panels: { second: { panelists: [{ model: "b" }] } } });
 	const second = f.discover();
 	assert.equal(second.panels[0].name, "second");
 	assert.equal(second.agents.find((a) => a.name === "scout")?.model, "second");
+	assert.equal(second.agents.find((a) => a.name === "scout")?.thinking, undefined);
 	fs.writeFileSync(f.configPath, "{");
-	assert.deepEqual(f.discover().panels, []);
+	const broken = f.discover();
+	assert.deepEqual(broken.panels, []);
+	assert.deepEqual(broken.configuredAgents, {});
+	assert.deepEqual(broken.ignoredPanels, [{ name: "subagent.json", reason: `[subagent] could not read ${f.configPath}; configuration ignored` }]);
 	assert.deepEqual(f.warnings, [[`[subagent] could not read ${f.configPath}; configuration ignored`]]);
 	fs.unlinkSync(f.configPath);
 	f.warnings.length = 0;
-	assert.deepEqual(f.discover().panels, []);
+	const missing = f.discover();
+	assert.deepEqual(missing.panels, []);
+	assert.deepEqual(missing.ignoredPanels, []);
 	assert.deepEqual(f.warnings, []);
+}));
+
+test("THINKING_LEVELS and isThinkingLevel validate exact levels, and parseConfiguration combines errors", () => {
+	assert.deepEqual(THINKING_LEVELS, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+	for (const level of THINKING_LEVELS) assert.equal(isThinkingLevel(level), true);
+	for (const bad of [" off ", "", "OFF", "none", null, undefined, 1]) assert.equal(isThinkingLevel(bad), false);
+
+	const combined = parseConfiguration(
+		{
+			$schema: 42,
+			models: { scout: "x" },
+			extra: 1,
+			agents: { scout: { model: " " } },
+			panels: { bad: { panelists: [{ model: "x" }], judge: { thinking: "high" } } },
+		},
+		"/tmp/subagent.json",
+	);
+	assert.equal(combined.ignoredPanels.length, 1);
+	assert.equal(combined.ignoredPanels[0].name, "subagent.json");
+	assert.ok(combined.error);
+	for (const part of ['"$schema"', '"models" is no longer accepted', '"extra"', 'agents."scout".model', '"judge.thinking" requires "judge.model"']) {
+		assert.ok(combined.error.includes(part), `combined diagnostic includes ${part}`);
+	}
+});
+
+test("formatAgentList includes thinking level and preserves off", { concurrency: false }, () => fixture((f) => {
+	f.config({ agents: { scout: { model: "p/scout", thinking: "off" } } });
+	const agents = f.discover().agents.filter((a) => a.name === "scout" || a.name === "planner");
+	const { text } = formatAgentList(agents, 10);
+	assert.match(text, /scout \(bundled\): .* \| model: p\/scout \| thinking: off \| tools:/);
+	assert.match(text, /planner \(bundled\): .* \| model: inherit \| thinking: inherit \| tools:/);
 }));
 
 test("empty formatters follow their respective catalog and detailed-list conventions", () => {
@@ -549,9 +668,9 @@ function toolResultMessage(id: string, isError = false): any {
 
 test("judge input blocks have the settled structure, repeat the task, and keep configured order", () => {
 	const reviews: PanelReviewInput[] = [
-		{ model: "p/a", agent: "reviewer", task: "Do the thing", toolCallSummary: "read src/a.ts", status: "completed", output: "Answer A" },
+		{ model: "p/a", agent: "reviewer", thinking: "off", task: "Do the thing", toolCallSummary: "read src/a.ts", status: "completed", output: "Answer A" },
 		{ model: "p/b", agent: "panelist", task: "Do the thing", toolCallSummary: "(none)", status: "failed", output: "Partial B", error: "provider boom" },
-		{ model: "p/c", agent: "researcher", task: "Do the thing", toolCallSummary: "ffgrep BuildSampleRate", status: "completed", output: "Answer C" },
+		{ model: "p/c", agent: "researcher", thinking: "high", task: "Do the thing", toolCallSummary: "ffgrep BuildSampleRate", status: "completed", output: "Answer C" },
 	];
 	const input = buildPanelJudgeInput(reviews);
 	assert.equal(
@@ -559,6 +678,7 @@ test("judge input blocks have the settled structure, repeat the task, and keep c
 		[
 			"### PANELIST p/a",
 			"agent: reviewer",
+			"thinking: off",
 			"task: Do the thing",
 			"tools: read src/a.ts",
 			"status: completed",
@@ -567,6 +687,7 @@ test("judge input blocks have the settled structure, repeat the task, and keep c
 			"",
 			"### PANELIST p/b",
 			"agent: panelist",
+			"thinking: inherit",
 			"task: Do the thing",
 			"tools: (none)",
 			"status: failed",
@@ -576,6 +697,7 @@ test("judge input blocks have the settled structure, repeat the task, and keep c
 			"",
 			"### PANELIST p/c",
 			"agent: researcher",
+			"thinking: high",
 			"task: Do the thing",
 			"tools: ffgrep BuildSampleRate",
 			"status: completed",
@@ -591,12 +713,17 @@ test("judge input blocks have the settled structure, repeat the task, and keep c
 	assert.equal(buildPanelJudgeInput([]), "");
 });
 
-test("two seats sharing one model stay distinguishable in the judge input", () => {
+test("two seats sharing one model stay distinguishable in the judge input by agent or thinking", () => {
 	const seat = { task: "t", toolCallSummary: "(none)", status: "completed", output: "same answer" } as const;
 	const reviewer = buildPanelistBlock({ ...seat, model: "p/a", agent: "reviewer" });
 	const researcher = buildPanelistBlock({ ...seat, model: "p/a", agent: "researcher" });
 	assert.notEqual(reviewer, researcher, "the blocks differ, so attribution stays unambiguous");
 	assert.ok(reviewer.includes("agent: reviewer") && researcher.includes("agent: researcher"));
+
+	const lowSeat = buildPanelistBlock({ ...seat, model: "p/a", agent: "reviewer", thinking: "low" });
+	const highSeat = buildPanelistBlock({ ...seat, model: "p/a", agent: "reviewer", thinking: "high" });
+	assert.notEqual(lowSeat, highSeat, "same (agent, model) at different thinking levels stay distinguishable");
+	assert.ok(lowSeat.includes("thinking: low") && highSeat.includes("thinking: high"));
 });
 
 test("the block header uses the effective requested label and a failed block labels its partial answer", () => {
@@ -610,7 +737,7 @@ test("the block header uses the effective requested label and a failed block lab
 		error: "timed out after 10 minutes",
 	};
 	const block = buildPanelistBlock(review);
-	assert.ok(block.startsWith("### PANELIST effective/model\nagent: panelist\ntask: t\ntools: (none)\nstatus: failed\nerror: timed out after 10 minutes\n"));
+	assert.ok(block.startsWith("### PANELIST effective/model\nagent: panelist\nthinking: inherit\ntask: t\ntools: (none)\nstatus: failed\nerror: timed out after 10 minutes\n"));
 	assert.ok(block.includes("[Incomplete partial answer:]\nhalf an answer"));
 	const empty: PanelReviewInput = { ...review, output: "" };
 	assert.ok(buildPanelistBlock(empty).endsWith("[Incomplete partial answer:]\n"));
@@ -802,13 +929,17 @@ test("summaries are never built from tool-result bodies or a whole transcript", 
 	assert.equal(summary.includes("SECRET"), false);
 });
 
-test("configuredModels exposes accepted configuration overrides only, never frontmatter pins", { concurrency: false }, () => fixture((f) => {
+test("configuredAgents exposes accepted configuration overrides only, never frontmatter pins", { concurrency: false }, () => fixture((f) => {
 	agent(f.user, "judge", "model: frontmatter/judge\n");
 	agent(f.user, "scout", "model: frontmatter/scout\n");
-	assert.deepEqual(f.discover().configuredModels, {}, "a frontmatter pin is not a configured override");
-	f.config({ models: { judge: " configured/judge ", scout: "configured/scout", absent: "x", worker: " " } });
+	assert.deepEqual(f.discover().configuredAgents, {}, "a frontmatter pin is not a configured override");
+	f.config({ agents: { judge: { model: " configured/judge ", thinking: "medium" }, scout: { model: "configured/scout" }, absent: { model: "x" } } });
 	const result = f.discover();
-	assert.deepEqual(result.configuredModels, { judge: "configured/judge", scout: "configured/scout" });
+	assert.deepEqual(result.configuredAgents, {
+		judge: { model: "configured/judge", thinking: "medium" },
+		scout: { model: "configured/scout" },
+	});
 	assert.equal(result.agents.find((a) => a.name === "judge")?.model, "configured/judge");
+	assert.equal(result.agents.find((a) => a.name === "judge")?.thinking, "medium");
 	assert.equal(result.agents.find((a) => a.name === "worker")?.model, undefined);
 }));
