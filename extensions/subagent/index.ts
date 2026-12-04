@@ -543,26 +543,23 @@ function buildPanelNotices(
  * Seat labels in `results` order:
  * `model (thinking)` by default; shared models with differing agents qualify as
  * `model (agent, thinking)`, and `#N` ordinal fallback disambiguates seats that
- * remain identical. Uses explicit indices and `??` so `"off"` is preserved.
+ * remain identical. Uses `??` so `"off"` is preserved.
  */
 function panelistLabels(results: readonly PanelistResult[]): string[] {
-	const byModel = new Map<string, number[]>();
-	results.forEach((result, index) => {
-		const group = byModel.get(result.model);
-		if (group) group.push(index);
-		else byModel.set(result.model, [index]);
-	});
+	const agentsByModel = new Map<string, Set<string>>();
+	for (const result of results) {
+		let agents = agentsByModel.get(result.model);
+		if (!agents) {
+			agents = new Set();
+			agentsByModel.set(result.model, agents);
+		}
+		agents.add(result.agent);
+	}
 
 	const baseLabels = results.map((result) => {
 		const thinking = result.thinkingLevel ?? "inherit";
-		const peerIndices = byModel.get(result.model)!;
-		if (peerIndices.length > 1) {
-			const agents = new Set(peerIndices.map((idx) => results[idx].agent));
-			if (agents.size > 1) {
-				return `${result.model} (${result.agent}, ${thinking})`;
-			}
-		}
-		return `${result.model} (${thinking})`;
+		const qualifyAgent = (agentsByModel.get(result.model)?.size ?? 0) > 1;
+		return qualifyAgent ? `${result.model} (${result.agent}, ${thinking})` : `${result.model} (${thinking})`;
 	});
 
 	const counts = new Map<string, number>();
@@ -2359,7 +2356,7 @@ export default function (pi: ExtensionAPI) {
 				const panel = details.panel;
 				const judge = details.judge;
 				const modelCount = details.results.length;
-				const judgeLabel = judge ? formatJudgeLabel(judge) : formatJudgeLabel(panel?.judge);
+				const judgeLabel = formatJudgeLabel(judge ?? panel?.judge);
 				const plural = modelCount === 1 ? "" : "s";
 				const name = panel?.name ?? "(unknown)";
 				const header = `${theme.fg("toolTitle", theme.bold(`Panel ${name}`))}${theme.fg("muted", ` (${modelCount} model${plural}; judge: ${judgeLabel})`)}`;
