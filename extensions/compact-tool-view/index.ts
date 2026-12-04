@@ -151,14 +151,15 @@ const formatCallFallback = (title: string, args: unknown, theme: Theme, expanded
 	return `${header} ${theme.fg("muted", preview)}`;
 };
 
+const SGR_REGEX = /\x1b\[([0-9;]*)m/g;
+
 /**
  * True when an SGR sequence in `line` sets a background color (`40..47`, `48`,
  * `100..107`). Skips extended color parameters after `38` / `58` (`5;n` or
  * `2;r;g;b`) so truecolor foregrounds do not false-positive.
  */
 const hasBackgroundAnsi = (line: string): boolean => {
-	const sgr = /\x1b\[([0-9;]*)m/g;
-	for (const match of line.matchAll(sgr)) {
+	for (const match of line.matchAll(SGR_REGEX)) {
 		const raw = match[1];
 		if (!raw) continue;
 		const params = raw.split(";").map((part) => (part === "" ? 0 : Number(part)));
@@ -274,18 +275,16 @@ export default function compactToolViewExtension(pi: ExtensionAPI): void {
 				}
 				const body = fallbackBodyText(result.content, options.expanded, theme, view);
 				if (body !== "") return new Text(body, 0, 0);
-				// Empty body while expanded or partial: fall through without inlining.
-				const isError = Boolean(view.isError || result.isError);
-				if (mode === "hide" && !isError) return new Text(hideText(theme, view), 0, 0);
-				const gistResult = isError === Boolean(result.isError) ? result : { ...result, isError };
-				return new Text(gistText(gistFor(toolName, gistResult, view.args), theme), 0, 0);
 			}
 			// pi forwards only { content, details } to a result renderer; the error flag
 			// is on the context, so seed it into the result shape the gist reads.
 			const isError = Boolean(view.isError || result.isError);
 			const gistResult = isError === Boolean(result.isError) ? result : { ...result, isError };
-			// Failures always surface below the call, ignoring hide and never inlined.
-			if (isFailureResult(toolName, gistResult)) {
+			const isFailure = isFailureResult(toolName, gistResult);
+			// Empty body while expanded or partial, or any failure: never inline, and
+			// failures always surface below the call ignoring hide.
+			if (options.expanded || options.isPartial || isFailure) {
+				if (mode === "hide" && !isFailure) return new Text(hideText(theme, view), 0, 0);
 				return new Text(gistText(gistFor(toolName, gistResult, view.args), theme), 0, 0);
 			}
 			if (mode === "hide") {

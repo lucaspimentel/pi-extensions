@@ -844,9 +844,7 @@ test("codemode result lines render in the normal output role", () => {
 function renderRow(wrapped: any, args: unknown, result: unknown, options: { expanded: boolean; isPartial: boolean }, context: any, width = WIDTH) {
 	const callComp = wrapped.renderCall(args, theme, context);
 	const resultComp = wrapped.renderResult(result, options, theme, context);
-	const callLines = (callComp.render(width) as string[]).map((l) => l.replace(/\s+$/, ""));
-	const resultLines = (resultComp.render(width) as string[]).map((l) => l.replace(/\s+$/, ""));
-	return { callComp, resultComp, callLines, resultLines };
+	return { callComp, resultComp, callLines: renderLines(callComp, width), resultLines: renderLines(resultComp, width) };
 }
 
 test("inline: single-line success gist appends to call header and clears result", () => {
@@ -895,8 +893,8 @@ test("inline: falls back to result line when width is too narrow and updates on 
 	assert.deepEqual(resultComp.render(80), []);
 
 	// Narrow width: cannot fit "gh_read pr list --limit 20" + mock suffix, falls back below without mutating innerCall cache.
-	assert.deepEqual((callComp.render(32) as string[]).map((l) => l.replace(/\s+$/, "")), ["gh_read pr list --limit 20"]);
-	assert.deepEqual((resultComp.render(32) as string[]).map((l) => l.replace(/\s+$/, "")), ["\u27e8toolOutput\u27e92 lines\u27e8/role\u27e9"]);
+	assert.deepEqual(renderLines(callComp, 32), ["gh_read pr list --limit 20"]);
+	assert.deepEqual(renderLines(resultComp, 32), ["\u27e8toolOutput\u27e92 lines\u27e8/role\u27e9"]);
 
 	// Wide again: re-inlines cleanly.
 	assert.equal((callComp.render(80)[0] as string).includes("2 lines"), true);
@@ -978,9 +976,9 @@ test("inline: primary gist inlines while extraLines stay below, or both fall bac
 	assert.deepEqual(resultLines, ["\u27e8muted\u27e9guard warning\u27e8/role\u27e9"]);
 
 	// Narrow width: primary cannot inline, so both primary and extra render below.
-	assert.deepEqual((callComp.render(36) as string[]).map((l) => l.replace(/\s+$/, "")), ["bash long-command-name"]);
+	assert.deepEqual(renderLines(callComp, 36), ["bash long-command-name"]);
 	assert.deepEqual(
-		(resultComp.render(36) as string[]).map((l) => l.replace(/\s+$/, "")),
+		renderLines(resultComp, 36),
 		["\u27e8toolOutput\u27e9done (2 lines)\u27e8/role\u27e9", "\u27e8muted\u27e9guard warning\u27e8/role\u27e9"],
 	);
 });
