@@ -26,5 +26,25 @@ jobs:
       - name: Install libseccomp headers (guard sandbox launcher compile)
         run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
       - run: npm ci
+      - name: Verify sandbox with optional Cargo caches
+        if: matrix.node-version == 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/guard-cargo.XXXXXX")
+          trap 'rm -rf "$fixture_dir"' EXIT
+          mkdir -p "$fixture_dir/empty" "$fixture_dir/partial/.cargo/registry/src" "$fixture_dir/tagged/.cargo/registry"
+          printf 'fixture cache tag\n' > "$fixture_dir/tagged/.cargo/registry/CACHEDIR.TAG"
+          for scenario in empty partial tagged; do
+            log="$fixture_dir/$scenario.log"
+            env -u CARGO_HOME -u RUSTUP_HOME HOME="$fixture_dir/$scenario" node tests/guard-sandbox-integration.test.mts | tee "$log"
+            grep -Fq 'ok home secrets are not mounted' "$log"
+            grep -Fq 'SKIP cargo happy path: Cargo or cached itoa dependency unavailable' "$log"
+            if [ "$scenario" = tagged ]; then
+              grep -Fq 'ok a cache overlay lets lock files and extraction happen without persisting' "$log"
+            else
+              grep -Fq 'SKIP cargo cache overlay: no Cargo registry cache tag' "$log"
+            fi
+          done
       - run: npx tsc --noEmit
       - run: npm run test:ci
