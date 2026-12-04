@@ -448,7 +448,7 @@ function relPaths(ws: string, paths: string[]): string[] {
 
 if (hasFd) {
 	test("fd and find scans return the same classification", (skip) => {
-	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
+		if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const f = makeScanFixture();
 		const fd = scanRawEntries(f.ws, { scanner: "fd", fdPath: findFdScanner().path });
 		const find = scanRawEntries(f.ws, { scanner: "find" });
@@ -541,7 +541,7 @@ test("workspace root whose basename is a prune name is still scanned (find)", (s
 
 if (hasFd) {
 	test("workspace root whose basename is a prune name is still scanned (fd)", (skip) => {
-	if (process.platform === "win32") return skip("requires POSIX scanner path semantics");
+		if (process.platform === "win32") return skip("requires POSIX scanner path semantics");
 		const ws = makeRootPruneFixture();
 		const { entries } = scanRawEntries(ws, { scanner: "fd", fdPath: findFdScanner().path });
 		const cls = classifyEntries(ws, entries);
@@ -551,7 +551,7 @@ if (hasFd) {
 	});
 
 	test("fd and find agree on nested prune basenames under a glob-metachar workspace", (skip) => {
-	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
+		if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const base = makeTempDir("guard-unit-prune-parity-");
 		const ws = path.join(base, "ws[1]");
 		const write = (rel: string, content = "x") => {
@@ -581,7 +581,7 @@ if (hasFd) {
 	});
 
 	test("an extra prune name drops matching files and directories for both scanners", (skip) => {
-	if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
+		if (process.platform === "win32") return skip("requires POSIX find and scanner path semantics");
 		const base = makeTempDir("guard-unit-extra-prune-");
 		const ws = path.join(base, "burst");
 		const write = (rel: string, content = "x") => {
