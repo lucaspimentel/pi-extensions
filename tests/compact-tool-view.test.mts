@@ -1,7 +1,8 @@
 // compact-tool-view tests: pure gist derivation, the config loader, and the
-// registerToolRenderer resolver (collapsed gist replacement, expanded/streaming
-// delegation, the synthesized fallback body for a tool with no result renderer,
-// hide mode, failure surfacing, and name pass-through).
+// registerToolRenderer resolver (inline call-header gists, suppressed low-value
+// gists, collapsed gist replacement, expanded/streaming delegation, the
+// synthesized fallback body for a tool with no result renderer, hide mode,
+// failure surfacing, and name pass-through).
 //
 // Run: node --test tests/compact-tool-view.test.mts
 import { test } from "node:test";
@@ -10,11 +11,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Text } from "@earendil-works/pi-tui";
+import { Box, Text } from "@earendil-works/pi-tui";
 
 import compactToolView from "../extensions/compact-tool-view/index.ts";
 import { DEFAULT_MODES, loadModes, resolveMode } from "../extensions/compact-tool-view/config.ts";
-import { gistFor } from "../extensions/compact-tool-view/gist.ts";
+import { gistFor, isFailureResult } from "../extensions/compact-tool-view/gist.ts";
 
 // ── Mock scaffolding ──────────────────────────────────────────────────────────
 
@@ -25,6 +26,9 @@ const WIDTH = 1000; // large enough that no wrapping occurs
 const theme: any = {
 	fg(role: string, text: string) {
 		return `\u27e8${role}\u27e9${text}\u27e8/role\u27e9`;
+	},
+	bold(text: string) {
+		return text;
 	},
 };
 
@@ -66,14 +70,14 @@ function makeBase() {
 	};
 }
 
-function renderLines(component: any): string[] {
-	return (component.render(WIDTH) as string[]).map((line) => line.replace(/\s+$/, ""));
+function renderLines(component: any, width = WIDTH): string[] {
+	return (component.render(width) as string[]).map((line) => line.replace(/\s+$/, ""));
 }
 
 const emptyDir = () => mkdtempSync(join(tmpdir(), "ctv-empty-"));
 
-/** The wrapped resolver for `write`, a tool whose base has no result renderer. */
-const noBaseWrite = (agentDir = emptyDir()) => loadExtension(agentDir).resolver("write", () => undefined);
+/** The wrapped resolver for `web_fetch`, a non-suppressed tool whose base has no result renderer. */
+const noBaseFetch = (agentDir = emptyDir()) => loadExtension(agentDir).resolver("web_fetch", () => undefined);
 
 /** Asserts the streaming preview of a 7-line body: five lines, then the count and hint. */
 function assertStreamingPreview(lines: string[]): void {
@@ -101,11 +105,19 @@ const dimmed = (text: string) => ({ text, dim: true });
 
 // ── Gist derivation ───────────────────────────────────────────────────────────
 
-test("read gists line count, truncation, and image reads", () => {
-	assert.deepEqual(gistFor("read", textResult("a\nb\nc"), {}), normal("3 lines"));
+test("read suppresses plain line counts and keeps truncation, image, and error gists", () => {
+	assert.deepEqual(gistFor("read", textResult("a\nb\nc"), {}), []);
+	assert.deepEqual(
+		gistFor("read", { content: [{ type: "text", text: "a\nb" }], details: { truncation: { truncated: false, totalLines: 10 } } }, {}),
+		[],
+	);
 	assert.deepEqual(
 		gistFor("read", { content: [{ type: "text", text: "a\nb" }], details: { truncation: { truncated: true, totalLines: 412 } } }, {}),
 		normal("412 lines, truncated"),
+	);
+	assert.deepEqual(
+		gistFor("read", { content: [{ type: "text", text: "a\nb" }], details: { truncation: { truncated: true } } }, {}),
+		normal("2 lines, truncated"),
 	);
 	assert.deepEqual(
 		gistFor(
@@ -115,6 +127,7 @@ test("read gists line count, truncation, and image reads", () => {
 		),
 		normal("image"),
 	);
+	assert.deepEqual(gistFor("read", { content: [{ type: "text", text: "ENOENT" }], isError: true }, {}), normal("error: ENOENT"));
 });
 
 test("bash, host_bash, and powershell gist the structured output line count", () => {
@@ -143,13 +156,23 @@ test("ffgrep and fffind gist their typed totals", () => {
 	assert.deepEqual(gistFor("fffind", { content: [], details: { totalMatched: 23, totalFiles: 40 } }, {}), normal("23 files"));
 });
 
-test("python and node gist the worker status", () => {
-	assert.deepEqual(gistFor("python", { content: [], details: { status: "ok" } }, {}), normal("ok"));
+test("python and node suppress ok and gist non-ok worker statuses", () => {
+	assert.deepEqual(gistFor("python", { content: [], details: { status: "ok" } }, {}), []);
+	assert.deepEqual(gistFor("node", { content: [], details: { status: "ok" } }, {}), []);
 	assert.deepEqual(gistFor("node", { content: [], details: { status: "runtime_error" } }, {}), normal("runtime_error"));
+	assert.deepEqual(gistFor("python", textResult("a\nb"), {}), normal("2 lines"));
 });
 
-test("write gists the line count from the call arguments", () => {
-	assert.deepEqual(gistFor("write", textResult("Successfully wrote to /x"), { content: "a\nb\nc" }), normal("3 lines written"));
+test("write and action tools suppress success gists and keep errors and extra lines", () => {
+	assert.deepEqual(gistFor("write", textResult("Successfully wrote to /x"), { content: "a\nb\nc" }), []);
+	assert.deepEqual(gistFor("write", { content: [{ type: "text", text: "EACCES" }], isError: true }, {}), normal("error: EACCES"));
+	assert.deepEqual(
+		gistFor("write", { content: [{ type: "text", text: "ok" }, { type: "text", text: "guard: note" }] }, {}),
+		[dimmed("guard: note")],
+	);
+	assert.deepEqual(gistFor("jira_update", textResult("Updated PROJ-1"), {}), []);
+	assert.deepEqual(gistFor("request_read_access", textResult("Granted"), {}), []);
+	assert.deepEqual(gistFor("jira_update", { content: [{ type: "text", text: "403" }], isError: true }, {}), normal("error: 403"));
 });
 
 test("memory_write gists the target and mode, not the file preview", () => {
@@ -393,7 +416,8 @@ test("tools without a typed gist fall back to the line count or image", () => {
 test("an unexpected details shape falls through to the generic fallback", () => {
 	// A bash-shaped details object on an unknown tool must not be read.
 	assert.deepEqual(gistFor("unknown_tool", { content: [{ type: "text", text: "a\nb" }], details: { diff: "+x" } }, {}), normal("2 lines"));
-	assert.deepEqual(gistFor("read", { content: [{ type: "text", text: "a\nb" }], details: { truncation: "nope" } }, {}), normal("2 lines"));
+	assert.deepEqual(gistFor("read", { content: [{ type: "text", text: "a\nb" }], details: { truncation: "nope" } }, {}), []);
+	assert.deepEqual(gistFor("edit", { content: [{ type: "text", text: "a\nb" }], details: { diff: 123 } }, {}), normal("2 lines"));
 });
 
 test("failures surface exit codes and the first error line", () => {
@@ -413,8 +437,20 @@ test("failures surface exit codes and the first error line", () => {
 test("content blocks beyond the first render as extra dimmed lines", () => {
 	assert.deepEqual(
 		gistFor("read", { content: [{ type: "text", text: "a\nb\nc" }, { type: "text", text: "guard: rule saved" }] }, {}),
-		[...normal("3 lines"), dimmed("guard: rule saved")],
+		[dimmed("guard: rule saved")],
 	);
+	assert.deepEqual(
+		gistFor("grep", { content: [{ type: "text", text: "a:1\nb:2" }, { type: "text", text: "guard: rule saved" }] }, {}),
+		[...normal("2 matches"), dimmed("guard: rule saved")],
+	);
+});
+
+test("isFailureResult detects context errors and gitlab_read failures", () => {
+	assert.equal(isFailureResult("bash", { content: [], isError: true }), true);
+	assert.equal(isFailureResult("bash", { content: [], isError: false }), false);
+	assert.equal(isFailureResult("gitlab_read", { content: [], details: { timedOut: true } }), true);
+	assert.equal(isFailureResult("gitlab_read", { content: [], details: { exitCode: 128 } }), true);
+	assert.equal(isFailureResult("gitlab_read", { content: [], details: { exitCode: 0 } }), false);
 });
 
 // codemode's result header, exactly as pi writes it (renderer.js SCRIPT_HEADER).
@@ -630,11 +666,11 @@ test("config: a misplaced * is an invalid key and folds into the one warning", (
 
 test("resolver replaces the collapsed base result with the gist", () => {
 	const loaded = loadExtension(emptyDir());
-	const wrapped = loaded.resolver("read", () => makeBase());
+	const wrapped = loaded.resolver("bash", () => makeBase());
 	const lines = renderLines(
 		wrapped.renderResult(textResult("a\nb\nc"), { expanded: false, isPartial: false }, theme, makeContext()),
 	);
-	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e93 lines")), JSON.stringify(lines));
+	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9done (3 lines)")), JSON.stringify(lines));
 	assert.ok(!lines.some((line) => line.includes("base body")), JSON.stringify(lines));
 });
 
@@ -693,22 +729,29 @@ test("a failure carried on the render context overrides hide mode", () => {
 });
 
 test("a tool with no base renderer still gists when collapsed", () => {
-	const wrapped = noBaseWrite();
-	const result = textResult("Successfully wrote to /x");
-	const collapsed = renderLines(wrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext({ content: "a\nb\nc" })));
-	assert.ok(collapsed.some((line) => line.includes("3 lines written")), JSON.stringify(collapsed));
+	const wrapped = noBaseFetch();
+	const result = textResult("line 1\nline 2\nline 3");
+	const collapsed = renderLines(wrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext({ url: "https://x" })));
+	assert.ok(collapsed.some((line) => line.includes("3 lines")), JSON.stringify(collapsed));
 	// An empty result has no fallback body to synthesize, so the gist stands in.
-	const empty = renderLines(wrapped.renderResult({ content: [] }, { expanded: true, isPartial: false }, theme, makeContext({ content: "a" })));
-	assert.ok(empty.some((line) => line.includes("1 lines written")), JSON.stringify(empty));
+	const empty = renderLines(wrapped.renderResult({ content: [] }, { expanded: true, isPartial: false }, theme, makeContext({ url: "https://x" })));
+	assert.ok(empty.some((line) => line.includes("1 lines")), JSON.stringify(empty));
+
+	// Suppressed tools with no base renderer produce 0 lines when collapsed.
+	const writeWrapped = loadExtension(emptyDir()).resolver("write", () => undefined);
+	assert.deepEqual(
+		renderLines(writeWrapped.renderResult(textResult("Successfully wrote to /x"), { expanded: false, isPartial: false }, theme, makeContext({ content: "a\nb" }))),
+		[],
+	);
 });
 
 test("expanded renders the synthesized fallback body when the base has no result renderer", () => {
-	const wrapped = noBaseWrite();
+	const wrapped = noBaseFetch();
 	const result = textResult("line one\nline two");
-	const lines = renderLines(wrapped.renderResult(result, { expanded: true, isPartial: false }, theme, makeContext({ content: "a\nb" })));
+	const lines = renderLines(wrapped.renderResult(result, { expanded: true, isPartial: false }, theme, makeContext({ url: "https://x" })));
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9line one")), JSON.stringify(lines));
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9line two")), JSON.stringify(lines));
-	assert.ok(!lines.some((line) => line.includes("lines written")), JSON.stringify(lines));
+	assert.ok(!lines.some((line) => line.includes("2 lines")), JSON.stringify(lines));
 	assert.ok(!lines.some((line) => line.includes("app.tools.expand")), JSON.stringify(lines));
 	// An error result is styled the same way: pi's fallback body never switches role.
 	const failed = renderLines(
@@ -718,7 +761,7 @@ test("expanded renders the synthesized fallback body when the base has no result
 });
 
 test("streaming previews five lines plus the expand hint when the base has no result renderer", () => {
-	const wrapped = noBaseWrite();
+	const wrapped = noBaseFetch();
 	const lines = renderLines(
 		wrapped.renderResult(textResult("1\n2\n3\n4\n5\n6\n7"), { expanded: false, isPartial: true }, theme, makeContext()),
 	);
@@ -726,17 +769,17 @@ test("streaming previews five lines plus the expand hint when the base has no re
 });
 
 test("hide mode with no base renderer still shows the body when expanded", () => {
-	const wrapped = noBaseWrite(configDir({ write: "hide" }));
+	const wrapped = noBaseFetch(configDir({ web_fetch: "hide" }));
 	const result = textResult("body line");
-	const collapsed = renderLines(wrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext({ content: "a" })));
+	const collapsed = renderLines(wrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext({ url: "https://x" })));
 	assert.ok(collapsed.some((line) => line.includes("\u27e8muted\u27e9[app.tools.expand: to expand]")), JSON.stringify(collapsed));
 	assert.ok(!collapsed.some((line) => line.includes("body line")), JSON.stringify(collapsed));
-	const expanded = renderLines(wrapped.renderResult(result, { expanded: true, isPartial: false }, theme, makeContext({ content: "a" })));
+	const expanded = renderLines(wrapped.renderResult(result, { expanded: true, isPartial: false }, theme, makeContext({ url: "https://x" })));
 	assert.ok(expanded.some((line) => line.includes("\u27e8toolOutput\u27e9body line")), JSON.stringify(expanded));
 });
 
 test("hide mode with no base renderer streams the synthesized body", () => {
-	const wrapped = noBaseWrite(configDir({ write: "hide" }));
+	const wrapped = noBaseFetch(configDir({ web_fetch: "hide" }));
 	const lines = renderLines(
 		wrapped.renderResult(textResult("1\n2\n3\n4\n5\n6\n7"), { expanded: false, isPartial: true }, theme, makeContext()),
 	);
@@ -749,7 +792,7 @@ test("hide mode with no base renderer streams the synthesized body", () => {
 });
 
 test("the synthesized body keeps tabs and strips escapes and control characters", () => {
-	const wrapped = noBaseWrite();
+	const wrapped = noBaseFetch();
 	const result = textResult("col1\tcol2\n\u001b[31mred\u001b[0m\nx\u0001y");
 	const lines = renderLines(wrapped.renderResult(result, { expanded: true, isPartial: false }, theme, makeContext()));
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9col1   col2")), JSON.stringify(lines));
@@ -761,11 +804,16 @@ test("the synthesized body keeps tabs and strips escapes and control characters"
 
 test("extra content blocks render as a second dimmed line under the gist", () => {
 	const loaded = loadExtension(emptyDir());
-	const wrapped = loaded.resolver("read", () => makeBase());
+	const wrapped = loaded.resolver("bash", () => makeBase());
 	const result = { content: [{ type: "text", text: "a\nb" }, { type: "text", text: "guard warning" }] };
 	const lines = renderLines(wrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext()));
-	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e92 lines")), JSON.stringify(lines));
+	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9done (2 lines)")), JSON.stringify(lines));
 	assert.ok(lines.some((line) => line.includes("\u27e8muted\u27e9guard warning")), JSON.stringify(lines));
+
+	// Suppressed read with an extra block renders only the dimmed line.
+	const readWrapped = loaded.resolver("read", () => makeBase());
+	const readLines = renderLines(readWrapped.renderResult(result, { expanded: false, isPartial: false }, theme, makeContext()));
+	assert.deepEqual(readLines, ["\u27e8muted\u27e9guard warning\u27e8/role\u27e9"]);
 });
 
 test("codemode result lines render in the normal output role", () => {
@@ -788,4 +836,237 @@ test("codemode result lines render in the normal output role", () => {
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9Script failed, 0 calls")), JSON.stringify(lines));
 	assert.ok(lines.some((line) => line.includes("\u27e8toolOutput\u27e9boom")), JSON.stringify(lines));
 	assert.ok(!lines.some((line) => line.includes("\u27e8muted\u27e9")), JSON.stringify(lines));
+});
+
+// ── Inline call-header rendering ──────────────────────────────────────────────
+
+/** Simulates ToolExecutionComponent's updateDisplay + Box.render(width) pass. */
+function renderRow(wrapped: any, args: unknown, result: unknown, options: { expanded: boolean; isPartial: boolean }, context: any, width = WIDTH) {
+	const callComp = wrapped.renderCall(args, theme, context);
+	const resultComp = wrapped.renderResult(result, options, theme, context);
+	const callLines = (callComp.render(width) as string[]).map((l) => l.replace(/\s+$/, ""));
+	const resultLines = (resultComp.render(width) as string[]).map((l) => l.replace(/\s+$/, ""));
+	return { callComp, resultComp, callLines, resultLines };
+}
+
+test("inline: single-line success gist appends to call header and clears result", () => {
+	const loaded = loadExtension(emptyDir());
+	const wrapped = loaded.resolver("bash", () => ({
+		renderCall: () => new Text("bash\n$ ls", 0, 0),
+		renderResult: () => new Text("base"),
+	}));
+	const { callLines, resultLines } = renderRow(
+		wrapped,
+		{ command: "ls" },
+		textResult("a\nb\nc"),
+		{ expanded: false, isPartial: false },
+		makeContext({ command: "ls" }),
+	);
+	assert.deepEqual(callLines, ["bash\u27e8muted\u27e9 \u00b7 done (3 lines)\u27e8/role\u27e9", "$ ls"]);
+	assert.deepEqual(resultLines, []);
+});
+
+test("inline: hide mode inlines expand hint onto call header when it fits", () => {
+	const loaded = loadExtension(configDir({ read: "hide" }));
+	const wrapped = loaded.resolver("read", () => ({
+		renderCall: () => new Text("read foo.ts", 0, 0),
+		renderResult: () => new Text("base"),
+	}));
+	const { callLines, resultLines } = renderRow(
+		wrapped,
+		{ path: "foo.ts" },
+		textResult("secret"),
+		{ expanded: false, isPartial: false },
+		makeContext({ path: "foo.ts" }),
+	);
+	assert.deepEqual(callLines, ["read foo.ts\u27e8muted\u27e9 \u00b7 [app.tools.expand: to expand]\u27e8/role\u27e9"]);
+	assert.deepEqual(resultLines, []);
+});
+
+test("inline: falls back to result line when width is too narrow and updates on resize", () => {
+	const loaded = loadExtension(emptyDir());
+	const innerCall = new Text("gh_read pr list --limit 20", 0, 0);
+	const wrapped = loaded.resolver("gh_read", () => ({
+		renderCall: () => innerCall,
+	}));
+	const ctx = makeContext({ subcommand: "pr list" });
+	const { callComp, resultComp } = renderRow(wrapped, { subcommand: "pr list" }, textResult("a\nb"), { expanded: false, isPartial: false }, ctx, 80);
+	assert.equal((callComp.render(80)[0] as string).includes("2 lines"), true);
+	assert.deepEqual(resultComp.render(80), []);
+
+	// Narrow width: cannot fit "gh_read pr list --limit 20" + mock suffix, falls back below without mutating innerCall cache.
+	assert.deepEqual((callComp.render(32) as string[]).map((l) => l.replace(/\s+$/, "")), ["gh_read pr list --limit 20"]);
+	assert.deepEqual((resultComp.render(32) as string[]).map((l) => l.replace(/\s+$/, "")), ["\u27e8toolOutput\u27e92 lines\u27e8/role\u27e9"]);
+
+	// Wide again: re-inlines cleanly.
+	assert.equal((callComp.render(80)[0] as string).includes("2 lines"), true);
+	assert.deepEqual(resultComp.render(80), []);
+});
+
+test("inline: truecolor foreground ANSI does not trigger background detection", () => {
+	const loaded = loadExtension(emptyDir());
+	const header = "\x1b[38;2;45;100;200mgh_read\x1b[39m pr view";
+	const wrapped = loaded.resolver("gh_read", () => ({
+		renderCall: () => new Text(header, 0, 0),
+	}));
+	const { callLines, resultLines } = renderRow(
+		wrapped,
+		{},
+		textResult("a\nb"),
+		{ expanded: false, isPartial: false },
+		makeContext(),
+	);
+	assert.equal(callLines[0].includes("2 lines"), true, JSON.stringify(callLines));
+	assert.deepEqual(resultLines, []);
+});
+
+test("inline: skips Box with paddingY and lines with background ANSI, falling back below", () => {
+	const loaded = loadExtension(emptyDir());
+	const boxWrapped = loaded.resolver("edit", () => ({
+		renderCall: () => {
+			const box = new Box(1, 1);
+			box.addChild(new Text("edit foo.ts", 0, 0));
+			return box;
+		},
+		renderResult: () => new Text("base"),
+	}));
+	const boxRow = renderRow(
+		boxWrapped,
+		{},
+		{ content: [], details: { diff: "+a\n-b" } },
+		{ expanded: false, isPartial: false },
+		makeContext(),
+	);
+	assert.ok(!boxRow.callLines.some((l) => l.includes("+1 / -1")), JSON.stringify(boxRow.callLines));
+	assert.deepEqual(boxRow.resultLines, ["\u27e8toolOutput\u27e9+1 / -1\u27e8/role\u27e9"]);
+
+	const bgWrapped = loaded.resolver("grep", () => ({
+		renderCall: () => new Text("\x1b[48;2;30;30;30mgrep foo\x1b[49m", 0, 0),
+	}));
+	const bgRow = renderRow(bgWrapped, {}, textResult("x:1"), { expanded: false, isPartial: false }, makeContext());
+	assert.ok(!bgRow.callLines[0].includes("1 matches"), JSON.stringify(bgRow.callLines));
+	assert.deepEqual(bgRow.resultLines, ["\u27e8toolOutput\u27e91 matches\u27e8/role\u27e9"]);
+});
+
+test("inline: suppressed tools leave call unmodified and render 0 result lines", () => {
+	const loaded = loadExtension(emptyDir());
+	for (const [name, result, args] of [
+		["read", textResult("a\nb"), { path: "a.ts" }],
+		["write", textResult("ok"), { path: "a.ts", content: "x" }],
+		["python", { content: [], details: { status: "ok" } }, { code: "1" }],
+		["jira_update", textResult("done"), { ticketKey: "P-1" }],
+		["request_read_access", textResult("granted"), { path: "/x" }],
+	] as const) {
+		const wrapped = loaded.resolver(name, () => ({
+			renderCall: () => new Text(`${name} call`, 0, 0),
+		}));
+		const { callLines, resultLines } = renderRow(wrapped, args, result, { expanded: false, isPartial: false }, makeContext(args));
+		assert.deepEqual(callLines, [`${name} call`], name);
+		assert.deepEqual(resultLines, [], name);
+	}
+});
+
+test("inline: primary gist inlines while extraLines stay below, or both fall back when narrow", () => {
+	const loaded = loadExtension(emptyDir());
+	const wrapped = loaded.resolver("bash", () => ({
+		renderCall: () => new Text("bash long-command-name", 0, 0),
+	}));
+	const result = { content: [{ type: "text", text: "a\nb" }, { type: "text", text: "guard warning" }] };
+	const ctx = makeContext();
+	const { callComp, resultComp, callLines, resultLines } = renderRow(wrapped, {}, result, { expanded: false, isPartial: false }, ctx);
+	assert.deepEqual(callLines, ["bash long-command-name\u27e8muted\u27e9 \u00b7 done (2 lines)\u27e8/role\u27e9"]);
+	assert.deepEqual(resultLines, ["\u27e8muted\u27e9guard warning\u27e8/role\u27e9"]);
+
+	// Narrow width: primary cannot inline, so both primary and extra render below.
+	assert.deepEqual((callComp.render(36) as string[]).map((l) => l.replace(/\s+$/, "")), ["bash long-command-name"]);
+	assert.deepEqual(
+		(resultComp.render(36) as string[]).map((l) => l.replace(/\s+$/, "")),
+		["\u27e8toolOutput\u27e9done (2 lines)\u27e8/role\u27e9", "\u27e8muted\u27e9guard warning\u27e8/role\u27e9"],
+	);
+});
+
+test("inline: failures never inline and ignore hide, including gitlab_read", () => {
+	const loaded = loadExtension(configDir({ gh_read: "hide", gitlab_read: "hide" }));
+	const ghWrapped = loaded.resolver("gh_read", () => ({ renderCall: () => new Text("gh_read", 0, 0) }));
+	const ghRow = renderRow(ghWrapped, {}, textResult("boom"), { expanded: false, isPartial: false }, makeContext({}, true));
+	assert.deepEqual(ghRow.callLines, ["gh_read"]);
+	assert.deepEqual(ghRow.resultLines, ["\u27e8toolOutput\u27e9error: boom\u27e8/role\u27e9"]);
+
+	const glWrapped = loaded.resolver("gitlab_read", () => ({ renderCall: () => new Text("gitlab_read", 0, 0) }));
+	const glRow = renderRow(
+		glWrapped,
+		{},
+		{ content: [], details: { timedOut: true } },
+		{ expanded: false, isPartial: false },
+		makeContext({}, false),
+	);
+	assert.deepEqual(glRow.callLines, ["gitlab_read"]);
+	assert.deepEqual(glRow.resultLines, ["\u27e8toolOutput\u27e9timed out\u27e8/role\u27e9"]);
+});
+
+test("inline: expanded, streaming, and pending calls do not retain stale inline suffixes", () => {
+	const loaded = loadExtension(emptyDir());
+	const wrapped = loaded.resolver("gh_read", () => ({
+		renderCall: () => new Text("gh_read", 0, 0),
+	}));
+	const ctx = makeContext();
+	// First: collapsed final result sets inlineSuffix.
+	const first = renderRow(wrapped, {}, textResult("a\nb"), { expanded: false, isPartial: false }, ctx);
+	assert.equal(first.callLines[0].includes("2 lines"), true);
+	// Pending call on same context (renderCall without renderResult) clears stale suffix.
+	const pendingCall = wrapped.renderCall({}, theme, ctx);
+	assert.deepEqual(renderLines(pendingCall), ["gh_read"]);
+	// Streaming and expanded clear stale suffix too.
+	const streaming = renderRow(wrapped, {}, textResult("a\nb"), { expanded: false, isPartial: true }, ctx);
+	assert.deepEqual(streaming.callLines, ["gh_read"]);
+	const expanded = renderRow(wrapped, {}, textResult("a\nb"), { expanded: true, isPartial: false }, ctx);
+	assert.deepEqual(expanded.callLines, ["gh_read"]);
+});
+
+test("resolver forwards inner lastComponent and preserves renderShell", () => {
+	const loaded = loadExtension(emptyDir());
+	const seenCallLast: unknown[] = [];
+	const seenResultLast: unknown[] = [];
+	const innerCall = new Text("inner call", 0, 0);
+	const innerResult = new Text("inner result", 0, 0);
+	const wrapped = loaded.resolver("read", () => ({
+		renderShell: "self",
+		renderCall(_args: unknown, _t: unknown, ctx: any) {
+			seenCallLast.push(ctx.lastComponent);
+			return innerCall;
+		},
+		renderResult(_res: unknown, _opts: unknown, _t: unknown, ctx: any) {
+			seenResultLast.push(ctx.lastComponent);
+			return innerResult;
+		},
+	}));
+	assert.equal(wrapped.renderShell, "self");
+	const ctx = makeContext();
+	const callWrapper1 = wrapped.renderCall({}, theme, { ...ctx, lastComponent: "outer-sentinel" });
+	wrapped.renderCall({}, theme, { ...ctx, lastComponent: callWrapper1 });
+	assert.deepEqual(seenCallLast, [undefined, innerCall]);
+
+	const resWrapper1 = wrapped.renderResult({}, { expanded: true, isPartial: false }, theme, { ...ctx, lastComponent: "outer-res" });
+	wrapped.renderResult({}, { expanded: true, isPartial: false }, theme, { ...ctx, lastComponent: resWrapper1 });
+	assert.deepEqual(seenResultLast, [undefined, innerResult]);
+});
+
+test("fallback renderCall formats args and supports inline gists", () => {
+	const wrapped = noBaseFetch();
+	const ctx = makeContext({ url: "https://example.com" });
+	const { callLines, resultLines } = renderRow(
+		wrapped,
+		{ url: "https://example.com" },
+		textResult("a\nb\nc"),
+		{ expanded: false, isPartial: false },
+		ctx,
+	);
+	assert.deepEqual(callLines, [
+		"\u27e8toolTitle\u27e9web_fetch\u27e8/role\u27e9 \u27e8muted\u27e9url=\"https://example.com\"\u27e8/role\u27e9\u27e8muted\u27e9 \u00b7 3 lines\u27e8/role\u27e9",
+	]);
+	assert.deepEqual(resultLines, []);
+
+	// Expanded fallback call formats key: value lines without inlining.
+	const expComp = wrapped.renderCall({ url: "https://example.com" }, theme, { ...ctx, expanded: true });
+	assert.deepEqual(renderLines(expComp), ["\u27e8toolTitle\u27e9web_fetch\u27e8/role\u27e9", "\u27e8muted\u27e9  url: https://example.com\u27e8/role\u27e9"]);
 });

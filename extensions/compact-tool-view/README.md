@@ -1,23 +1,27 @@
 # compact-tool-view
 
-Replace the collapsed body of tool result rows with a synthesized gist (usually
-one line, two for a failed `codemode` script), or hide the body entirely.
-Display-only.
+Replace or inline the collapsed body of tool result rows with a synthesized gist
+(usually one line, two for a failed `codemode` script), suppress low-value
+success gists, or hide the body entirely. Display-only.
 
 ## Modes
 
 Per tool name, in `~/.pi/agent/compact-tool-view.json` (a flat JSON map of tool
 name or prefix pattern to mode):
 
-- `"gist"` (the default for every table entry below): the collapsed body is a
-  synthesized summary line set (one line for every tool except `codemode`, whose
-  failure is two normal lines), for example `412 lines` for `read` or
-  `7 matches in 3 files` for `ffgrep`. Extra content blocks that pi or guard
-  appended (for example guard's warning block) still show, one dimmed line
-  each.
-- `"hide"`: no body; the call row plus a dimmed expand hint. Expanding
-  (`Ctrl+O`, or a left-click in fullscreen mode) delegates to the stock body
-  when the tool has one.
+- `"gist"` (the default for every table entry below): low-value success gists
+  (`read` plain text, `write`, `python`/`node` `ok`, `jira_update`,
+  `request_read_access`) are suppressed to zero result lines; other single-line
+  success gists (for example `412 lines, truncated` for `read`, `done (12 lines)`
+  for `bash`, or `7 matches in 3 files` for `ffgrep`) inline onto line 1 of the
+  call header as ` · <gist>` in `muted` when they fit within the terminal width
+  and the header is plain (falling back to the result slot when too wide or
+  box-framed like `edit`). Extra content blocks that pi or guard appended (for
+  example guard's warning block) still render below, one dimmed line each.
+- `"hide"`: no body; the dimmed expand hint (`ctrl+o to expand`) inlines onto
+  line 1 of the call header as ` · <hint>` when it fits, falling back below when
+  it does not. Expanding (`Ctrl+O`, or a left-click in fullscreen mode) delegates
+  to the stock body when the tool has one.
 - `"stock"`: leaves pi's rendering untouched, and removes a name from the
   defaults.
 
@@ -77,10 +81,11 @@ warning. The file is re-read when extensions reload (`/reload`).
 ## Mechanism
 
 One `pi.registerToolRenderer` resolver, never a tool re-registration: it
-returns a copy of the base renderers with only `renderResult` replaced, so
-`renderShell` and `renderCall` (including guard's shell call header) are
-preserved. The gist is collapsed-only; expanded and streaming views delegate to
-the base renderer, or to a synthesized fallback body when the base has none.
+returns a copy of the base renderers with `renderCall` and `renderResult`
+wrapped, preserving `renderShell` and forwarding inner `lastComponent`s. The
+gist is collapsed-only; expanded and streaming views render the call unmodified
+and delegate the result to the base renderer, or to a synthesized fallback body
+when the base has none.
 
 `host_bash`, `ffgrep`, and `fffind` are deliberate overrides of renderers those
 extensions register, and `codemode` is a deliberate collapsed-only override of

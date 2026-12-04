@@ -5,11 +5,13 @@ Status: design settled; extension, config loader, gist derivation, tests,
 
 ## Goal
 
-Replace the collapsed body of a tool result row with a one-line synthesized
-summary (a "gist"), or show no body at all, configurable per tool name. Strictly
-display-only: the model-facing `content` and `structuredContent`, the call row,
-guard policy, and the session file are untouched. The gist is synthesized, not a
-truncated preview, so pi's hard-coded per-tool preview caps are irrelevant here.
+Keep collapsed tool rows compact by suppressing low-value success gists,
+inlining single-line collapsed gists and `hide` expand hints onto line 1 of the
+call header (` · <text>` in `muted`) when they fit, and falling back to the
+result row below when they do not. Strictly display-only: the model-facing
+`content` and `structuredContent`, guard policy, and the session file are
+untouched. The gist is synthesized, not a truncated preview, so pi's hard-coded
+per-tool preview caps are irrelevant here.
 
 ## Mechanism: one `registerToolRenderer` resolver
 
@@ -32,22 +34,30 @@ ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderRe
 - For a name not in the effective table, or marked `stock`, the resolver returns
   `next()` unchanged. That is the same pass-through pi gets from `undefined`, and
   it also propagates `undefined` for a name with no renderer at all.
-- Otherwise the resolver returns `{ ...base, renderResult }`. The spread keeps
-  `renderShell` and `renderCall`; only `renderResult` is replaced.
+- Otherwise the resolver returns `{ ...base, renderCall, renderResult }`,
+  preserving `renderShell` and forwarding each renderer's own inner
+  `lastComponent` via `context.state`. When `base.renderCall` is absent, a local
+  equivalent of pi's `formatToolCallWithArgs` renders the call header.
 - `registerToolRenderer` shipped in pi 1.0.1 (see `CHANGELOG.md` in the pi
   install), below this repo's declared `^1.7.0` floor in `package.json`, so no
   minimum-version bump is needed.
 
-Output is a `@earendil-works/pi-tui` `Text`, as the repo's other renderers use.
+Output is a `@earendil-works/pi-tui` `Text` (or a thin `Component` wrapper around
+the inner call/result components), as the repo's other renderers use.
 
 ## Modes
 
 Configured per tool name:
 
-- `gist`: the collapsed body is a gist line set: one normal line plus extra
-  dimmed lines, and two normal lines for a failed `codemode` script.
-- `hide`: no body; the call row plus a dimmed hint built from
-  `context.keyHint("app.tools.expand", "to expand")`.
+- `gist`: low-value success gists (`read` non-truncated text, `write`,
+  `python`/`node` `ok`, `jira_update`, `request_read_access`) are suppressed to
+  0 result lines; other single-line success gists inline onto line 1 of the call
+  header (` · <gist>` in `muted`) when they fit and the header is plain, falling
+  back below when they do not; extra dimmed lines (`extraLines`) always stay
+  below; `codemode` failures are two normal lines below.
+- `hide`: no body; the dimmed hint built from
+  `context.keyHint("app.tools.expand", "to expand")` inlines onto line 1 of the
+  call header (` · <hint>`) when it fits, falling back below when it does not.
 - `stock`: leave pi's rendering, and remove a name from the defaults.
 
 All default entries are `gist`; nothing hides by default. Presence of a name in
@@ -58,11 +68,25 @@ renderers, because only their collapsed result body is replaced.
 
 ## Resolver behavior
 
-- Collapsed, final result (`!expanded && !isPartial`): render the gist (or, in
-  `hide` mode, the hint).
-- Expanded or streaming result: delegate to the base renderer
-  (`base.renderResult(...)`) when one exists. The wrap is collapsed-only; the
-  gist renders on the final result.
+- Collapsed, final result (`!expanded && !isPartial`):
+  - Failures (`isError`, `gitlab_read` timeout/non-zero exit) always render below
+    in `renderResult`, ignoring `hide` and never inlined.
+  - Suppressed success gists return `[]` for the primary line and render 0 lines
+    (or only `extraLines` below when present).
+  - Non-suppressed single-line success gists and `hide` expand hints are stored
+    on `context.state` (`Symbol` key) for the `renderCall` wrapper. During
+    `Box.render(width)`, if `lines[0]` is non-empty, has no background ANSI
+    (skipping `38`/`58` truecolor/256-color foreground parameters), and
+    `visibleWidth(trimmed) + visibleWidth(" · " + suffix) <= width`, the call
+    wrapper returns a new line array with ` · <suffix>` in `muted` (never
+    mutating the inner component's cached lines) and marks `inlined = true`;
+    `renderResult` then renders `[]` (or only `extraLines`). If it cannot
+    inline (too wide, `Box` padding line, or background ANSI such as `edit`),
+    `renderResult` renders the fallback line below.
+- Expanded or streaming result: `renderCall` renders unmodified (stale inline
+  state is cleared on every `renderCall` and `renderResult` call), and
+  `renderResult` delegates to `base.renderResult(...)` when one exists. The wrap
+  is collapsed-only; the gist renders on the final result.
 - No base renderer and the view is expanded or partial: synthesize the body pi's
   own fallback would have drawn (see "The synthesized fallback body" below).
   Rendering the gist here instead would repeat the collapsed line and make
@@ -185,7 +209,7 @@ Every entry below is `gist`.
 
 | Tool | Gist |
 | --- | --- |
-| `read` | `N lines`; `N lines, truncated` when `details.truncation.truncated` (N is `truncation.totalLines` when present); `image` when the result carries an image block |
+| `read` | suppressed (`[]`) for plain text; `N lines, truncated` when `details.truncation.truncated` (N is `truncation.totalLines` when present); `image` when the result carries an image block |
 | `bash`, `host_bash`, `powershell` | `done (N lines)` from the first text block (`structuredContent.output` when a caller forwards it) |
 | `edit` | `+A / -R` counting `+`/`-` lines in `details.diff` |
 | `grep` | `N matches`; `N+ matches` when `details.matchLimitReached` (N is that limit) |
@@ -193,10 +217,11 @@ Every entry below is `gist`.
 | `ls` | `N entries`; `N+ entries` when `details.entryLimitReached` |
 | `ffgrep` | `N matches in M files` from `details.{totalMatched,totalFiles}` |
 | `fffind` | `N files` from `details.totalMatched` |
-| `python`, `node` | the worker status from `details.status` (`ok`, `runtime_error`, ...) |
-| `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `jira_update`, `subagent_list`, `request_read_access` | generic `N lines` |
+| `python`, `node` | suppressed (`[]`) when `details.status === "ok"`; otherwise `details.status` (`runtime_error`, ...) |
+| `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `subagent_list` | generic `N lines` |
+| `jira_update`, `request_read_access` | suppressed (`[]`) on success |
 | `gh_read`, `git_read` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (both tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
-| `write` | `N lines written` from `context.args.content` (see the assumption below) |
+| `write` | suppressed (`[]`) on success (`write`'s call block already previews the written content) |
 | `codemode` | see the `codemode` section below |
 | `tool_search` | `N tools loaded` from `details.loaded`, or `no matches` when the array is empty; without a `loaded` array the generic line count applies |
 | `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource` | generic `N lines`. They define no renderer of their own, and their item counts live in `structuredContent`, which a result renderer never receives |
@@ -330,17 +355,6 @@ Matching is case-sensitive, like the plain name lookup it replaced.
 No command, no keybinding, no runtime toggle. The config is read at factory time,
 and `/reload` re-runs the factory, so `/reload` picks up edits.
 
-## The `write` assumption
-
-`write`'s gist is `N lines written`, derived from `context.args.content`. Its
-result carries only `Successfully wrote to <path>` and its `details` is
-`undefined` (`dist/core/tools/write.d.ts` types details as `undefined`), so the
-result alone cannot produce the count. `writeSchema` has a `content` string
-field, so `context.args.content` is available at render time. This is an
-assumption about the renderer context, stated as such: if a future pi stops
-passing `content` in the render context, the gist falls back to the generic
-`N lines`.
-
 ## Out of scope
 
 - `!`/`!!` user-bash output (unreachable: `BashExecutionComponent` is constructed
@@ -354,18 +368,15 @@ passing `content` in the render context, the gist falls back to the generic
 
 ## Tests
 
-`tests/compact-tool-view.test.mts` covers the pure gist table, the config loader
+`tests/compact-tool-view.test.mts` covers the pure gist table (including
+suppressed low-value success gists and `isFailureResult`), the config loader
 (defaults, overrides, `stock`, unknown names, invalid values, bad top level,
 prefix patterns, pattern precedence, and invalid keys), and the resolver wiring
-(collapsed gist replacement, expanded/streaming delegation, the synthesized
-fallback body for a tool with no base renderer: expanded lines, the 5-line
-streaming preview plus hint, a `hide` row streaming that body, an empty-result
-fallback to the gist, a body holding a tab, an ANSI escape, and a control
-character (the tab is kept for `Text` to expand, the escape is removed, the
-control character is blanked), and `hide` expanded to the body, `hide`,
-failure-over-`hide`, extra dimmed lines, pattern wrapping, and unknown/`stock`
-pass-through). It also covers the line-set shape
-(per-line `dim` flags), the `codemode` success, failure, truncated, image-only,
-and no-error-block cases, `tool_search` with and without matches, the MCP
-resource tool fallback, and the five new shipped defaults. The file is listed in
-the explicit `test:ci` script in `package.json`; an unlisted file never runs.
+(inline call-header gists and `hide` hints, width overflow and resize fallback,
+truecolor SGR safety, `Box`/background-ANSI fallback, suppressed tools,
+`extraLines` below inlined primaries, expanded/streaming/pending state clearing,
+`lastComponent` forwarding, `renderCall` fallback formatting, the synthesized
+fallback body for a tool with no base renderer, `hide` expanded to the body,
+failure-over-`hide`, pattern wrapping, and unknown/`stock` pass-through). The
+file is listed in the explicit `test:ci` script in `package.json`; an unlisted
+file never runs.

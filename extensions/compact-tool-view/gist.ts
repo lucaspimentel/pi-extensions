@@ -4,10 +4,12 @@
  * stripping, matching the ../shared/model-pin.ts convention.
  *
  * `gistFor` returns a line set: each line carries its own `dim` flag and the
- * renderer styles it from that flag, never by position. Only `codemode` ever
- * returns more than one line, because its failure is two normal lines. Every
- * other tool returns one normal line, then the content blocks beyond the first
- * as verbatim dimmed lines (so guard's appended warning blocks stay visible).
+ * renderer styles it from that flag, never by position. `detailGist` can return
+ * `[]` to suppress a low-value success gist (in which case only `extraLines`,
+ * if any, are returned). Only `codemode` ever returns more than one primary
+ * line, because its failure is two normal lines. Every other non-suppressed
+ * tool returns one normal line, then the content blocks beyond the first as
+ * verbatim dimmed lines (so guard's appended warning blocks stay visible).
  */
 
 /** Minimal shape of the tool result fields the gist reads. */
@@ -116,6 +118,21 @@ const codemodeFailureGist = (result: GistResult): GistLine[] | undefined => {
 };
 
 /**
+ * True when the tool result represents a failure that must surface below the
+ * call row (ignoring `hide` and never inlined). `gitlab_read` never sets
+ * `isError`, so its timeout and non-zero exit are checked here as well.
+ */
+export function isFailureResult(toolName: string, result: GistResult): boolean {
+	if (result.isError) return true;
+	if (toolName === "gitlab_read") {
+		const details = asObject(result.details);
+		if (details?.timedOut === true) return true;
+		if (typeof details?.exitCode === "number" && details.exitCode !== 0) return true;
+	}
+	return false;
+}
+
+/**
  * Failures always surface, ignoring gist/hide: `codemode` gets its own two-line
  * pair when pi's error block is present, then `timed out` for a killed or
  * timed-out exec, `exit N` when an exit code is available, else the first error
@@ -209,8 +226,9 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 		case "read": {
 			if (hasImageBlock(result.content)) return one("image");
 			const truncation = asObject(details?.truncation);
-			const total = typeof truncation?.totalLines === "number" ? truncation.totalLines : lineCount(firstText(result.content));
-			return one(`${total} lines${truncation?.truncated ? ", truncated" : ""}`);
+			if (!truncation?.truncated) return [];
+			const total = typeof truncation.totalLines === "number" ? truncation.totalLines : lineCount(firstText(result.content));
+			return one(`${total} lines, truncated`);
 		}
 		case "bash":
 		case "host_bash":
@@ -260,11 +278,13 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 		case "python":
 		case "node": {
 			const status = details?.status;
+			if (status === "ok") return [];
 			return typeof status === "string" ? one(status) : undefined;
 		}
-		case "write": {
-			const content = asObject(args)?.content;
-			return typeof content === "string" ? one(`${lineCount(content)} lines written`) : undefined;
+		case "write":
+		case "jira_update":
+		case "request_read_access": {
+			return [];
 		}
 		case "codemode": {
 			// The gist owns the content blocks for this tool (see gistFor), so the
