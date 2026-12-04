@@ -842,7 +842,7 @@ test("project panel participants respect scope, trust, UI, opt-out, and per-cwd 
 		const ui = {
 			confirm: async (_title: string, message: string) => {
 				confirmations++;
-				assert.match(message, /^Sources:\n- local: .*\.pi\/agents\/local\.md\n\nProject agents are repo-controlled/);
+				assert.equal(message, `Sources:\n- local: ${path.join(cwd, ".pi", "agents", "local.md")}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`);
 				assert.equal(message.includes("judge"), false, "the internal judge is never part of the confirmation");
 				return false;
 			},
