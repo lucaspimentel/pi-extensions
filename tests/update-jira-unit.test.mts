@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import {
@@ -45,7 +46,7 @@ import {
 } from "../extensions/update-jira/context.ts";
 import { classifyOutcome, extractServerData, parseNestedOutcome } from "../extensions/update-jira/mcp.ts";
 
-const fixturesDir = path.join(path.dirname(new URL(import.meta.url).pathname), "fixtures", "update-jira");
+const fixturesDir = fileURLToPath(new URL("./fixtures/update-jira/", import.meta.url));
 function readFixture(name: string): unknown {
 	return JSON.parse(fs.readFileSync(path.join(fixturesDir, name), "utf8"));
 }
