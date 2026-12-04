@@ -893,6 +893,13 @@ if [ "$1 $2" = "tab get" ]; then echo '{"result":{"tab":{"pane_count":1}}}'; fi
 );
 
 const tabMod = await import("../extensions/herdr-tab-name.ts");
+const windowsCalls: string[][] = [];
+const windowsRunner = process.platform === "win32" ? {
+	run: async (args: string[]) => {
+		windowsCalls.push([...args]);
+		return args[0] === "tab" && args[1] === "get" ? '{"result":{"tab":{"pane_count":1}}}' : "";
+	},
+} : undefined;
 assert.equal(tabMod.cleanLabel("  a \n b  "), "a b");
 
 const tabHandlers: Record<string, (event: any, ctx: any) => unknown> = {};
@@ -922,11 +929,12 @@ try {
 	process.env.HERDR_ENV = "1";
 	process.env.HERDR_TAB_ID = "w1:t9";
 	process.env.HERDR_PANE_ID = "p1";
-	process.env.PATH = `${binDir}:${process.env.PATH}`;
-	assert.equal(tabMod.default(makeTabPi() as any), undefined);
+	if (!windowsRunner) process.env.PATH = `${binDir}:${process.env.PATH}`;
+	assert.equal(tabMod.default(makeTabPi() as any, windowsRunner), undefined);
 	assert.ok(tabHandlers.session_info_changed && tabHandlers.session_start);
 
 	const readLog = () => {
+		if (windowsRunner) return windowsCalls.map((args) => args.join(" "));
 		// The fake herdr binary creates the log on its first invocation, so an
 		// early poll can race the exec: a missing file means no calls yet.
 		let content: string;
@@ -954,6 +962,9 @@ try {
 		"tab rename to 'my title'",
 	);
 	assert.ok(lines.includes("pane rename p1 my title"), `unexpected log: ${lines.join(" | ")}`);
+	if (windowsRunner) assert.deepEqual(windowsCalls.slice(0, 3), [
+		["pane", "rename", "p1", "my title"], ["tab", "get", "w1:t9"], ["tab", "rename", "w1:t9", "my title"],
+	]);
 
 	// Cleared/empty names reset both labels: the pane is cleared and the tab
 	// gets the placeholder label. One reset per event.
@@ -968,6 +979,7 @@ try {
 		2,
 		"pane labels cleared twice",
 	);
+	if (windowsRunner) assert.equal(windowsCalls.filter((args) => JSON.stringify(args) === JSON.stringify(["pane", "rename", "p1", "--clear"])).length, 2);
 
 	// A second rename queues after the first; last label wins server-side.
 	await tabHandlers.session_info_changed({ name: "renamed again" }, {});
@@ -995,7 +1007,7 @@ try {
 			subHandlers[event] = handler;
 		},
 		getSessionName: () => "general#123455AB",
-	} as any);
+	} as any, windowsRunner);
 
 	// Header stamped with parentSession: skipped regardless of the name.
 	const stampedCtx = { sessionManager: { getHeader: () => ({ parentSession: "/x/session.jsonl" }) } };
@@ -1032,7 +1044,7 @@ try {
 			mainHandlers[event] = handler;
 		},
 		getSessionName: () => "fresh session",
-	} as any);
+	} as any, windowsRunner);
 	await mainHandlers.session_start({}, undefined);
 	const lines5 = await waitForLog((ls) => ls.length >= seen + 3, "session_start rename");
 	assert.equal(lines5[seen + 2], "tab rename w1:t9 fresh session");

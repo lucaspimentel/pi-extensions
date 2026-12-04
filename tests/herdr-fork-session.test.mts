@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const mod = await import("../extensions/herdr-fork-session/index.ts");
 const {
@@ -61,7 +61,7 @@ assert.equal(sanitizeBranch("a//b"), "a-b");
 assert.equal(sanitizeBranch("plain"), "plain");
 
 // Worktree path: a sibling of the main clone.
-assert.equal(worktreePath("/src/repo", "feature/foo"), "/src/repo--feature-foo");
+assert.equal(worktreePath("/src/repo", "feature/foo"), join("/src", "repo--feature-foo"));
 assert.equal(basename(worktreePath("/src/repo", "a/b")), "repo--a-b");
 
 // Agent names: lowercase, leading letter, cap, fallback.
@@ -88,8 +88,8 @@ assert.ok(uniqueAgentName(longBase, new Set([longBase])).length <= AGENT_NAME_MA
 
 // ── Integration harness ──────────────────────────────────────────────────────
 
-const MAIN = "/home/u/src/datadog/repo";
-const LINKED = "/home/u/src/datadog/repo--existing-worktree";
+const MAIN = resolve("/home/u/src/datadog/repo");
+const LINKED = resolve("/home/u/src/datadog/repo--existing-worktree");
 const SHA = "1".repeat(40);
 const MAIN_SHA = "2".repeat(40);
 const SHORT = "1111111";
@@ -267,11 +267,12 @@ assert.deepEqual(await resolveMainClone(stubRunner({ [GIT_COMMON(MAIN)]: ok(`${M
 
 // A submodule's common dir lives under the superproject's .git/modules, so the
 // main clone comes from --show-toplevel instead of dirname.
-const SUBMODULE_WT = "/home/u/src/super/sub";
+const SUBMODULE_WT = resolve("/home/u/src/super/sub");
+const SUBMODULE_COMMON = join(dirname(SUBMODULE_WT), ".git", "modules", "sub");
 assert.deepEqual(
 	await resolveMainClone(
 		stubRunner({
-			[GIT_COMMON(SUBMODULE_WT)]: ok("/home/u/src/super/.git/modules/sub\n"),
+			[GIT_COMMON(SUBMODULE_WT)]: ok(`${SUBMODULE_COMMON}\n`),
 			[key("git", ["rev-parse", "--show-toplevel"])]: ok(`${SUBMODULE_WT}\n`),
 		}),
 		SUBMODULE_WT,
@@ -676,7 +677,7 @@ await runScenario(
 		cwd: SUBMODULE_WT,
 		sessionFile: SESSION_FILE,
 		responses: {
-			[GIT_COMMON(SUBMODULE_WT)]: ok("/home/u/src/super/.git/modules/sub\n"),
+			[GIT_COMMON(SUBMODULE_WT)]: ok(`${SUBMODULE_COMMON}\n`),
 			[key("git", ["rev-parse", "--show-toplevel"])]: ok(`${SUBMODULE_WT}\n`),
 			[key("git", ["check-ref-format", "--branch", BRANCH])]: ok(""),
 			[key("git", ["rev-parse", "HEAD"])]: ok(`${SHA}\n`),
