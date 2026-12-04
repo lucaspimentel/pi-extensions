@@ -193,7 +193,9 @@ test("buildGhEnv: stripped keys removed, injected values win, tokens and PATH in
 			assert.equal(env[key], value, `${key} should be the injected value`);
 		}
 		assert.equal(env.GH_TOKEN, "token-value");
-		assert.equal(env.PATH, "/bin");
+		const pathKeys = Object.keys(env).filter((key) => process.platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH");
+		assert.equal(pathKeys.length, 1);
+		assert.equal(env[pathKeys[0]], "/bin");
 	} finally {
 		for (const [key, value] of Object.entries(saved)) {
 			if (value === undefined) delete process.env[key];

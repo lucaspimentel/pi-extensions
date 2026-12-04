@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, diagnostic/hosted-ci-guard]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +26,11 @@ jobs:
       - name: Install libseccomp headers (guard sandbox launcher compile)
         run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
       - run: npm ci
+      # Ubuntu's AppArmor restriction prevents the full user-namespace sandbox.
+      # This changes the setting for the disposable runner VM, not Guard policy.
+      - name: Enable user namespaces for sandbox integration
+        if: matrix.node-version == 22
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Verify sandbox with optional Cargo caches
         if: matrix.node-version == 22
         shell: bash

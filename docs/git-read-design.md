@@ -108,9 +108,9 @@ commands. It is deliberately not tied to any one agent; agents opt in via their
   invocation with `GLOBAL_OPTIONS` prepended (same sanitized environment) and
   verify the session cwd is inside the returned toplevel; otherwise return
   `git_read: not inside a git worktree`. The comparison is symlink-aware:
-  both paths are resolved and then realpathed when possible, so a symlinked
-  session cwd still matches the toplevel git resolved (`cwdInsideToplevel`
-  in spawn.ts).
+  both paths are resolved and then natively realpathed when possible, so a
+  symlinked session cwd or Windows short-name alias still matches the toplevel
+  git resolved (`cwdInsideToplevel` in the shared bounded-spawn module).
 - Rationale: outside a repository, `git diff` can implicitly operate in
   no-index mode on two paths instead of failing; the check closes that.
 - Do not claim reads are "provably inside the worktree": lexical path checks

@@ -183,12 +183,12 @@ export function cwdInsideToplevel(cwd: string, toplevel: string): boolean {
 	let cwdReal = cwdResolved;
 	let topReal = topResolved;
 	try {
-		cwdReal = realpathSync(cwdResolved);
+		cwdReal = realpathSync.native(cwdResolved);
 	} catch {
 		// Nonexistent or unreadable cwd: keep the resolved path as fallback.
 	}
 	try {
-		topReal = realpathSync(topResolved);
+		topReal = realpathSync.native(topResolved);
 	} catch {
 		// Same for the toplevel; the comparison below still applies lexically.
 	}

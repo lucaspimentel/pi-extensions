@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fixtureContext, observeFixture, type Fixture } from "./guard-shell-fixture-policy.mts";
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "guard-shell-fixtures-")));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "guard-shell-fixtures-")));
 const shellRoot = root.replaceAll("\\", "/");
 for (const path of Object.values(fixtureContext(root).replacements).filter(p => p.startsWith(shellRoot))) mkdirSync(path, { recursive: true });
 after(() => rmSync(root, { recursive: true, force: true }));

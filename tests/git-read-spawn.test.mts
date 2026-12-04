@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
@@ -167,7 +167,9 @@ test("buildChildEnv: stripped keys removed, injected values win, rest inherited"
 		for (const [key, value] of Object.entries(INJECTED_ENV)) {
 			assert.equal(env[key], value, `${key} should be the injected value`);
 		}
-		assert.equal(env.PATH, pathValue);
+		const pathKeys = Object.keys(env).filter((key) => process.platform === "win32" ? key.toUpperCase() === "PATH" : key === "PATH");
+		assert.equal(pathKeys.length, pathValue === undefined ? 0 : 1);
+		if (pathKeys.length) assert.equal(env[pathKeys[0]], pathValue);
 		assert.equal(env.HOME, homeValue);
 	} finally {
 		for (const [key, value] of Object.entries(saved)) {
@@ -341,6 +343,24 @@ test("spawn failure: error event resolves with a failed-to-run message", async (
 });
 
 // ── Unit: cwdInsideToplevel ──────────────────────────────────────────────────
+
+test("cwdInsideToplevel accepts native aliases but rejects sibling paths", () => {
+	const parent = mkdtempSync(path.join(tmpdir(), "git-read-alias-"));
+	try {
+		const repo = path.join(parent, "repo");
+		const sibling = path.join(parent, "repository");
+		mkdirSync(repo);
+		mkdirSync(sibling);
+		const canonicalRepo = realpathSync.native(repo);
+		assert.equal(cwdInsideToplevel(repo, canonicalRepo), true);
+		assert.equal(cwdInsideToplevel(sibling, canonicalRepo), false);
+		const link = path.join(repo, "outside-link");
+		symlinkSync(sibling, link, process.platform === "win32" ? "junction" : "dir");
+		assert.equal(cwdInsideToplevel(link, canonicalRepo), false);
+	} finally {
+		rmSync(parent, { recursive: true, force: true });
+	}
+});
 
 test("cwdInsideToplevel table", () => {
 	assert.equal(cwdInsideToplevel("/repo", "/repo"), true);

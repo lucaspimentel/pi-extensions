@@ -261,6 +261,14 @@ test("a redirect clause is appended to the subject and makes the step redirect-a
 	assert.equal(call.allowSubject, call.subject);
 });
 
+test("a literal tilde in a redirect target remains quoted in the canonical subject", async () => {
+	resetShellAstLoad();
+	const result = await analyzeHostCommand("echo hi > /tmp/runner~1/out");
+	assert.equal(result.complete, true);
+	assert.equal(result.calls[0].subject, "echo hi > '/tmp/runner~1/out'");
+	assert.equal(result.calls[0].requiresRedirectAwareAllow, true);
+});
+
 test("a harmless descriptor dup is appended but stripped from allowSubject", async () => {
 	resetShellAstLoad();
 	const result = await analyzeHostCommand("echo hi 2>&1");
