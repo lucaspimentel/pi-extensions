@@ -47,6 +47,8 @@ assert.equal(collapseWhitespace("  a \n\t b  "), "a b");
 assert.equal(sanitizeTitle('  "Fix   auth\nbug"  '), "Fix auth bug");
 assert.equal(sanitizeTitle("`Add tests`"), "Add tests");
 assert.equal(sanitizeTitle("y".repeat(70)).length, 40);
+assert.equal(sanitizeTitle("Implement session title generation extension"), "Implement session title generation");
+assert.equal(sanitizeTitle("Implement session title generation phase two"), "Implement session title generation phase");
 assert.equal(sanitizeTitle("   "), "");
 
 // A named session gets the current title and the keep-or-revise instruction.
@@ -55,6 +57,7 @@ const regenPrompt = buildRegenerationPrompt(
 	["please   fix\nthe auth bug"],
 	"User: fix auth\nAssistant: done",
 );
+assert.ok(regenPrompt.includes("max 40 characters"));
 assert.ok(regenPrompt.includes("<current_title>Old title</current_title>"));
 assert.ok(regenPrompt.includes("keep it or revise it"));
 assert.ok(regenPrompt.includes("please fix the auth bug"));

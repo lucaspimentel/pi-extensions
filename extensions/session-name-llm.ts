@@ -110,7 +110,10 @@ export const sanitizeTitle = (raw: string): string => {
 	let title = collapseWhitespace(raw);
 	title = title.replace(/^["'`]+|["'`]+$/g, "").trim();
 	if (title.length > MAX_TITLE_LENGTH) {
-		title = title.slice(0, MAX_TITLE_LENGTH).trimEnd();
+		const clipped = title.slice(0, MAX_TITLE_LENGTH);
+		// Keep a complete word that ends right at the limit; otherwise back up to the last space.
+		const lastSpace = title[MAX_TITLE_LENGTH] === " " ? -1 : clipped.lastIndexOf(" ");
+		title = (lastSpace > 0 ? clipped.slice(0, lastSpace) : clipped).trimEnd();
 	}
 	return title;
 };
@@ -134,7 +137,7 @@ export const buildRegenerationPrompt = (
 		.map((prompt) => collapseWhitespace(prompt).slice(0, INITIAL_PROMPT_SAMPLE_LENGTH))
 		.filter((prompt) => prompt.length > 0);
 	const lines = [
-		"Generate a short title (3-6 words) for the coding session described below.",
+		`Generate a short title (3-6 words, max ${MAX_TITLE_LENGTH} characters) for the coding session described below.`,
 		title
 			? "The session currently has the noted title; keep it or revise it based on the context below."
 			: "The session does not have a title yet.",
