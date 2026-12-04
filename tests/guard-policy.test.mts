@@ -1209,21 +1209,13 @@ test("leftoverUserOnlyProjectKeys: names the ignored project model/classifier/go
 	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), []);
 });
 
-test("classifier pin helpers surface the parse warning before overwriting a corrupt user config", () => {
+test("classifier pin helpers refuse to overwrite a corrupt user config", () => {
 	const home = makeTempDir("guard-policy-pin-corrupt-home-");
 	const userPath = userConfigPath(home);
 	fs.mkdirSync(path.dirname(userPath), { recursive: true });
 	fs.writeFileSync(userPath, "{ not json", "utf8");
-	const emitted: string[] = [];
-	const originalWarn = console.warn;
-	console.warn = (msg?: unknown) => { emitted.push(String(msg)); };
-	try {
-		setUserModelPin("prov-c/m-3", home);
-	} finally {
-		console.warn = originalWarn;
-	}
-	assert.ok(emitted.some((w) => w.startsWith("[guard] ") && w.includes("failed to read")), "the parse warning is surfaced before the write");
-	assert.equal(loadUserConfigRaw(home).model, "prov-c/m-3", "the pin is still written (documented clobber behavior)");
+	assert.throws(() => setUserModelPin("prov-c/m-3", home), /failed to read/);
+	assert.equal(fs.readFileSync(userPath, "utf8"), "{ not json");
 });
 
 // ── Session state ─────────────────────────────────────────────────────────────

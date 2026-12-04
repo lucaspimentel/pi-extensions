@@ -4,6 +4,9 @@ import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import guard from "../extensions/guard/index.ts";
+import { executeStructured, STRUCTURED_AUTHORIZATION } from "../extensions/guard/policy/structured.ts";
+import { ExtensionRunner } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js";
+import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
 
 const adapter = (input: any) => {
 	if (!input || typeof input.source !== "string" || typeof input.destination !== "string") throw new Error("bad input");
@@ -13,7 +16,7 @@ const adapter = (input: any) => {
 	] };
 };
 
-async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter) {
+async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void) {
 	const home = mkdtempSync(join(tmpdir(), "guard-structured-home-"));
 	const cwd = mkdtempSync(join(tmpdir(), "guard-structured-work-"));
 	const old = process.env.HOME;
@@ -22,12 +25,25 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 	if (process.platform === "win32") process.env.USERPROFILE = home;
 	const handlers: Record<string, Function[]> = {};
 	const answers: string[] = [];
+	const bus = new Map<string, Function[]>();
+	const entries: any[] = [];
+	const emitted: any[] = [];
+	const commands = new Map<string, Function>();
+	const executed: any[] = [];
 	const api = {
 		on(name: string, fn: Function) { (handlers[name] ??= []).push(fn); },
-		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerFlag() {}, appendEntry() {}, sendUserMessage() {},
+		registerTool() {}, registerCommand(name: string, command: any) { commands.set(name, command.handler); }, registerShortcut() {}, registerFlag() {}, appendEntry(_type: string, data: any) { entries.push(data); }, sendUserMessage() {},
 		getCommands: () => [], getAllTools: () => [], getActiveTools: () => [],
-		events: { on() {}, emit() {} },
+		events: {
+			on(name: string, fn: Function) {
+				const listeners = bus.get(name) ?? [];
+				listeners.push(fn);
+				bus.set(name, listeners);
+			},
+			emit(name: string, data: any) { emitted.push([name, data]); for (const fn of bus.get(name) ?? []) fn(data); },
+		},
 	};
+	if (beforeGuard) api.events.on(STRUCTURED_AUTHORIZATION, beforeGuard);
 	guard(api as any, new Map([["test_copy", selectedAdapter]]));
 	const ctx: any = {
 		cwd, hasUI: true, mode: "rpc", modelRegistry: { getAvailable: () => [], hasConfiguredAuth: () => false, find: () => undefined },
@@ -35,7 +51,11 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 	};
 	try {
 		await handlers.session_start[0]({}, ctx);
-		await fn({ handlers, ctx, answers, cwd, home, call: (input: unknown) => handlers.tool_call[0]({ toolName: "test_copy", toolCallId: "test", input }, ctx) });
+		const call = async (input: unknown) => {
+			try { await executeStructured(api as any, "test_copy", "test", input, ctx, ctx.signal, async (snapshot) => { executed.push(snapshot); }); }
+			catch (err) { return { block: true, reason: String(err) }; }
+		};
+		await fn({ handlers, ctx, answers, cwd, home, api, call, entries, emitted, commands, executed });
 	} finally {
 		for (const shutdown of handlers.session_shutdown ?? []) await shutdown({}, ctx);
 		if (old === undefined) delete process.env.HOME; else process.env.HOME = old;
@@ -60,20 +80,24 @@ test("once approval authorizes complete unchanged call without writing config", 
 	});
 });
 
-test("a changed call while the approval is open fails closed", async () => {
-	await harness(async ({ call, ctx, cwd }) => {
-		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
-		ctx.ui.select = async () => { input.destination = join(cwd, "changed"); return "Allow once"; };
-		assert.equal((await call(input)).block, true);
+test("mutation during approval cannot change the executed private snapshot", async () => {
+	await harness(async ({ call, ctx, cwd, executed }) => {
+		const input = { source: join(cwd, "a"), destination: join(cwd, "b"), nested: { target: "safe" } };
+		ctx.ui.select = async () => { input.destination = join(cwd, "changed"); input.nested.target = "changed"; return "Allow once"; };
+		assert.equal(await call(input), undefined);
+		assert.equal(executed[0].destination, join(cwd, "b"));
+		assert.equal(executed[0].nested.target, "safe");
 	});
 });
 
 test("unavailable runtime and cancellation fail closed", async () => {
-	await harness(async ({ call, ctx, cwd, handlers }) => {
+	await harness(async ({ call, ctx, cwd, handlers, entries, executed }) => {
 		const controller = new AbortController();
 		ctx.signal = controller.signal;
 		ctx.ui.select = async () => { controller.abort(); return "Allow once"; };
 		assert.equal((await call({ source: join(cwd, "a"), destination: join(cwd, "b") })).block, true);
+		assert.equal(entries.at(-1).outcome, "cancelled");
+		assert.deepEqual(executed, []);
 		ctx.signal = undefined;
 		await handlers.session_shutdown[0]({}, ctx);
 		assert.equal((await call({ source: join(cwd, "a"), destination: join(cwd, "b") })).block, true);
@@ -142,4 +166,119 @@ test("deny persistence writes exact rules and blocks subsequent call", async () 
 		assert.match(blocked.reason, /tool rule denies/);
 		assert.deepEqual(answers, ["Allow once"], "explicit deny must not open a dialog");
 	});
+});
+
+test("Pi later tool_call mutation is authorized at execute, not at the hook", async () => {
+	await harness(async ({ handlers, ctx, answers, cwd, api, emitted }) => {
+		const input = { source: join(cwd, "a"), destination: join(cwd, "b"), nested: { target: "old" } };
+		const later = async (event: any) => { event.input.destination = join(cwd, "later"); event.input.nested.target = "later"; };
+		const runner: any = new ExtensionRunner([
+			{ handlers: new Map([["tool_call", handlers.tool_call]]) },
+			{ handlers: new Map([["tool_call", [later]]]) },
+		] as any, {} as any, cwd, {} as any, {} as any);
+		runner.createContext = () => ctx;
+		assert.equal(await runner.emitToolCall({ type: "tool_call", toolName: "test_copy", toolCallId: "test", input }), undefined);
+		assert.equal(emitted.filter(([name]: any) => name === "guard:decision").length, 0);
+		answers.push("Allow once");
+		const result = await executeStructured(api, "test_copy", "test", input, ctx, undefined, async (snapshot: any) => snapshot);
+		assert.equal(result.destination, join(cwd, "later"));
+		assert.equal(result.nested.target, "later");
+		const decision = emitted.filter(([name]: any) => name === "guard:decision").at(-1)[1];
+		assert.ok(decision.call.effects.some((effect: any) => effect.path === join(cwd, "later")));
+	});
+});
+
+test("a policy transition after authorization invalidates the execution handoff", async () => {
+	await harness(async ({ api, call, ctx, answers, cwd, commands, executed, entries }) => {
+		const append = api.appendEntry;
+		let transition: Promise<void> | undefined;
+		api.appendEntry = (type: string, data: any) => {
+			append(type, data);
+			if (data.outcome === "allow-once") transition = commands.get("guard")("profile research", ctx);
+		};
+		answers.push("Allow once");
+		const result = await call({ source: join(cwd, "a"), destination: join(cwd, "b") });
+		await transition;
+		assert.equal(result.block, true);
+		assert.match(result.reason, /expired/);
+		assert.deepEqual(executed, []);
+		assert.deepEqual(entries.map((entry: any) => entry.outcome), ["allow-once", "expired"]);
+	});
+});
+
+test("earlier event listeners cannot alter the authorized input or spoof approval", async () => {
+	let token: any;
+	await harness(async ({ call, answers, cwd, executed, emitted }) => {
+		answers.push("Allow once");
+		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
+		assert.equal(await call(input), undefined);
+		assert.deepEqual(executed[0], input);
+		const decision = emitted.filter(([name]: any) => name === "guard:decision").at(-1)[1];
+		assert.ok(decision.call.effects.some((effect: any) => effect.path === input.destination));
+	}, adapter, (value) => {
+		token = value;
+		Reflect.set(value, "input", { source: "other", destination: "other" });
+		Reflect.set(value, "authorize", Promise.resolve(() => {}));
+	});
+	assert.deepEqual(Object.keys(token), []);
+	let ran = false;
+	const spoof = { events: { emit(_name: string, value: any) { Reflect.set(value, "authorize", Promise.resolve(() => {})); } } };
+	await assert.rejects(executeStructured(spoof as any, "test_copy", "id", {}, {} as any, undefined, async () => { ran = true; }), /unavailable/);
+	assert.equal(ran, false);
+});
+
+test("opaque authorization tokens cannot be replayed", async () => {
+	await harness(async ({ api, call, ctx, answers, cwd }) => {
+		let token: unknown;
+		api.events.on(STRUCTURED_AUTHORIZATION, (value: unknown) => { token = value; });
+		answers.push("Allow once");
+		assert.equal(await call({ source: join(cwd, "a"), destination: join(cwd, "b") }), undefined);
+		const replay = { events: { emit() { api.events.emit(STRUCTURED_AUTHORIZATION, token); } } };
+		await assert.rejects(executeStructured(replay as any, "test_copy", "id", {}, ctx, undefined, async () => {}), /unavailable/);
+	});
+});
+
+test("missing Guard or unenrolled tool fails closed without executing", async () => {
+	let executed = false;
+	const absent = { events: { emit() {} } };
+	await assert.rejects(executeStructured(absent as any, "missing", "id", {}, {} as any, undefined, async () => { executed = true; }), /unavailable/);
+	await harness(async ({ api, ctx }) => {
+		await assert.rejects(executeStructured(api, "missing", "id", {}, ctx, undefined, async () => { executed = true; }), /unavailable/);
+	});
+	assert.equal(executed, false);
+});
+
+test("structured decisions and prompt records describe authorization", async () => {
+	await harness(async ({ call, answers, cwd, entries, emitted, ctx }) => {
+		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
+		answers.push("Allow once", "Deny");
+		assert.equal(await call(input), undefined);
+		assert.equal((await call(input)).block, true);
+		ctx.hasUI = false;
+		assert.equal((await call(input)).block, true);
+		assert.deepEqual(entries.map((entry: any) => entry.outcome), ["allow-once", "deny-once", "headless-deny"]);
+		assert.ok(entries.every((entry: any) => entry.action === "prompt" && entry.subjects.length === 2));
+		assert.ok(emitted.filter(([name]: any) => name === "guard:decision").every(([, data]: any) => data.enforcement && data.action === "prompt"));
+	});
+});
+
+test("remote configured allows respect profile gates and remote dialogs never offer saves", async () => {
+	const remoteAdapter = (input: any) => ({ identity: JSON.stringify(input), effects: [{ kind: "remote-write" as const, subject: `post:${input.target}` }] });
+	await harness(async ({ call, ctx, cwd, handlers, commands, answers, entries, emitted }) => {
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ toolRules: { allow: [{ tool: "test_copy", subject: "post:target" }] } }));
+		await handlers.session_start[0]({}, ctx);
+		for (const profile of ALL_PROFILES) {
+			await commands.get("guard")(`profile ${profile}`, ctx);
+			let options: string[] = [];
+			ctx.ui.select = async (_title: string, choices: string[]) => { options = choices; return "Allow once"; };
+			const result = await call({ target: "target" });
+			if (profile === "research") assert.equal(result.block, true, profile);
+			else assert.equal(result, undefined, profile);
+			if (["default", "allow-edits", "auto"].includes(profile)) assert.deepEqual(options, ["Allow once", "Deny"], profile);
+			else assert.deepEqual(options, [], profile);
+		}
+		assert.ok(entries.some((entry: any) => entry.outcome === "deny"));
+		assert.ok(emitted.some(([name, data]: any) => name === "guard:decision" && data.action === "allow"));
+	}, remoteAdapter);
 });

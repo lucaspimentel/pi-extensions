@@ -21,10 +21,11 @@
  * not merge time).
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { clearModelPin, coerceModelPin, writeModelPin } from "../../shared/model-pin.ts";
+import { coerceModelPin, parseModelRef } from "../../shared/model-pin.ts";
 import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
@@ -142,7 +143,6 @@ export function projectConfigPath(cwd: string): string {
 
 function readJsonSafe(path: string, warnings: string[]): GuardConfig | null {
 	try {
-		if (!existsSync(path)) return null;
 		const raw = readFileSync(path, "utf8");
 		const parsed = JSON.parse(raw);
 		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -151,14 +151,98 @@ function readJsonSafe(path: string, warnings: string[]): GuardConfig | null {
 		}
 		return parsed as GuardConfig;
 	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
 		warnings.push(`${path}: failed to read (${(err as Error).message}); ignoring file`);
 		return null;
 	}
 }
 
+function withConfigLock<T>(path: string, run: () => T): T {
+	const lock = `${path}.lock`;
+	mkdirSync(dirname(lock), { recursive: true });
+	const deadline = Date.now() + 2_000;
+	for (;;) {
+		try {
+			mkdirSync(lock);
+			break;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			if (Date.now() >= deadline) throw new Error(`guard config lock is busy: ${lock}; if its owner has exited, remove the lock directory manually`);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
+	}
+	try {
+		return run();
+	} finally {
+		rmdirSync(lock);
+	}
+}
+
 function writeJson(path: string, data: GuardConfig): void {
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+	let mode = 0o600;
+	try {
+		const stat = lstatSync(path);
+		if (!stat.isFile()) throw new Error(`guard config is not a regular file: ${path}`);
+		mode = stat.mode & 0o7777;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+	const temp = `${path}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`;
+	let fd: number | undefined;
+	let created = false;
+	try {
+		fd = openSync(temp, "wx", 0o600);
+		created = true;
+		writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		// Windows inherits the directory ACL, so replacement can reset or broaden a custom file ACL.
+		chmodSync(temp, mode);
+		fsyncSync(fd);
+		closeSync(fd);
+		fd = undefined;
+		renameSync(temp, path);
+		created = false;
+	} finally {
+		try {
+			if (fd !== undefined) closeSync(fd);
+		} finally {
+			if (created) unlinkSync(temp);
+		}
+	}
+}
+
+export interface GuardConfigTransaction {
+	user: GuardConfig;
+	project: GuardConfig;
+	warnings: string[];
+	write(scope: "user" | "project", config: GuardConfig): void;
+}
+
+/** Guard writers coordinate on the user lock first, then the project lock. */
+export function withGuardConfigTransaction<T>(cwd: string, home: string, run: (tx: GuardConfigTransaction) => T): T {
+	const userPath = userConfigPath(home);
+	const projectPath = projectConfigPath(cwd);
+	return withConfigLock(userPath, () => withConfigLock(projectPath, () => {
+		const warnings: string[] = [];
+		let active = true;
+		const tx: GuardConfigTransaction = {
+			user: loadUserConfigRaw(home, warnings),
+			project: loadProjectConfigRaw(cwd, warnings),
+			warnings,
+			write(scope, config) {
+				if (!active) throw new Error("guard config transaction has ended");
+				writeJson(scope === "user" ? userPath : projectPath, config);
+				tx[scope] = config;
+			},
+		};
+		try {
+			const result = run(tx);
+			if (result && (typeof result === "object" || typeof result === "function") && "then" in result && typeof result.then === "function") throw new Error("guard config transaction must be synchronous");
+			return result;
+		} finally {
+			active = false;
+		}
+	}));
 }
 
 export function loadUserConfigRaw(home: string = homedir(), warnings: string[] = []): GuardConfig {
@@ -166,18 +250,22 @@ export function loadUserConfigRaw(home: string = homedir(), warnings: string[] =
 }
 
 export function saveUserConfig(cfg: GuardConfig, home: string = homedir()): void {
-	writeJson(userConfigPath(home), cfg);
+	withConfigLock(userConfigPath(home), () => writeJson(userConfigPath(home), cfg));
 }
 
 /**
  * Persist the classifier model pin ("provider/modelId") into the user config
  * as the top-level "model" key, preserving every sibling key. User scope
- * only: there is no project-scope pin. A corrupt user config is warned about
- * (console.warn) and replaced; write errors throw.
+ * only: there is no project-scope pin. Invalid config and write errors throw.
  */
 export function setUserModelPin(ref: string, home: string = homedir()): void {
-	const { warnings } = writeModelPin(userConfigPath(home), ref);
-	for (const w of warnings) console.warn(`[guard] ${w}`);
+	if (!parseModelRef(ref)) throw new Error(`invalid model reference "${ref}"; expected "provider/modelId"`);
+	withConfigLock(userConfigPath(home), () => {
+		const warnings: string[] = [];
+		const existing = loadUserConfigRaw(home, warnings);
+		if (warnings.length) throw new Error(warnings.join("; "));
+		writeJson(userConfigPath(home), { ...existing, model: ref.trim() });
+	});
 }
 
 /**
@@ -186,10 +274,15 @@ export function setUserModelPin(ref: string, home: string = homedir()): void {
  * and the file is left byte-for-byte unchanged.
  */
 export function clearUserModelPin(home: string = homedir()): boolean {
-	const warnings: string[] = [];
-	loadUserConfigRaw(home, warnings);
-	for (const w of warnings) console.warn(`[guard] ${w}`);
-	return clearModelPin(userConfigPath(home));
+	return withConfigLock(userConfigPath(home), () => {
+		const warnings: string[] = [];
+		const existing = loadUserConfigRaw(home, warnings);
+		if (warnings.length) throw new Error(warnings.join("; "));
+		if (!Object.prototype.hasOwnProperty.call(existing, "model")) return false;
+		delete existing.model;
+		writeJson(userConfigPath(home), existing);
+		return true;
+	});
 }
 
 export function loadProjectConfigRaw(cwd: string, warnings: string[] = []): GuardConfig {
@@ -197,13 +290,13 @@ export function loadProjectConfigRaw(cwd: string, warnings: string[] = []): Guar
 }
 
 export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
-	writeJson(projectConfigPath(cwd), cfg);
+	withGuardConfigTransaction(cwd, homedir(), (tx) => tx.write("project", cfg));
 }
 
 /** Append exact structured rules without discarding malformed or unrelated config. */
-export function saveExactToolRules(scope: "user" | "project", cwd: string, intent: "allow" | "deny", rules: readonly ToolRule[], home: string = homedir()): void {
-	const warnings: string[] = [];
-	const existing = scope === "user" ? loadUserConfigRaw(home, warnings) : loadProjectConfigRaw(cwd, warnings);
+export function saveExactToolRulesInTransaction(tx: GuardConfigTransaction, scope: "user" | "project", intent: "allow" | "deny", rules: readonly ToolRule[]): void {
+	const warnings = [...tx.warnings];
+	const existing = tx[scope];
 	const parsed = coerceToolRules(existing.toolRules, warnings, scope);
 	if (warnings.length) throw new Error("cannot save rules to invalid guard configuration");
 	for (const rule of rules) {
@@ -211,9 +304,11 @@ export function saveExactToolRules(scope: "user" | "project", cwd: string, inten
 		if (!valid || valid.subject === undefined || valid.match === "glob") throw new Error("only exact tool rules can be saved");
 		if (!parsed[intent].some((item) => item.tool === valid.tool && item.subject === valid.subject && item.match !== "glob")) parsed[intent].push(valid);
 	}
-	const next = { ...existing, toolRules: parsed };
-	if (scope === "user") saveUserConfig(next, home);
-	else saveProjectConfig(cwd, next);
+	tx.write(scope, { ...existing, toolRules: parsed });
+}
+
+export function saveExactToolRules(scope: "user" | "project", cwd: string, intent: "allow" | "deny", rules: readonly ToolRule[], home: string = homedir()): void {
+	withGuardConfigTransaction(cwd, home, (tx) => saveExactToolRulesInTransaction(tx, scope, intent, rules));
 }
 
 /**

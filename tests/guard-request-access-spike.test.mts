@@ -15,16 +15,121 @@ import { test } from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 
 import { GuardRuntime, validateReadGrant, validateReadRootSave, type WorkerController } from "../extensions/guard/runtime.ts";
 import { readGrantSuggestion, addToConfigScope } from "../extensions/guard/policy/suggest.ts";
-import { loadConfig, projectConfigPath, mergeConfig, type ResolvedGuardConfig } from "../extensions/guard/policy/config.ts";
+import { loadConfig, loadUserConfigRaw, loadProjectConfigRaw, projectConfigPath, userConfigPath, mergeConfig, withGuardConfigTransaction, setUserModelPin, type GuardConfig, type ResolvedGuardConfig } from "../extensions/guard/policy/config.ts";
 import { parseReadRootInput } from "../extensions/guard/policy/save.ts";
 import { DialogGate } from "../extensions/guard/dialogs.ts";
 import { runReadGrantPrompt, type PromptFlowIO, type ReadFlowOutcome } from "../extensions/guard/prompt-flow.ts";
 import type { PolicyState } from "../extensions/guard/policy/decision.ts";
 import type { SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
 
+const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
+const suggestModule = new URL("../extensions/guard/policy/suggest.ts", import.meta.url).href;
+
+function persistenceWorker(source: string, args: string[]) {
+	const child = spawn(process.execPath, ["--input-type=module", "-e", source, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+	let stderr = "";
+	child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+	const done = new Promise<void>((resolve, reject) => {
+		child.once("error", reject);
+		child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`worker failed (${code}): ${stderr}`)));
+	});
+	return { child, done };
+}
+
+test("config persistence serializes parallel Guard processes across scopes and model pins", async () => {
+	const home = tempDir("guard-config-home-");
+	const cwd = tempDir("guard-config-cwd-");
+	const otherCwd = tempDir("guard-config-other-");
+	try {
+		const source = `
+			import { addToConfigScope } from ${JSON.stringify(suggestModule)};
+			import { setUserModelPin } from ${JSON.stringify(configModule)};
+			const [home, cwd, id] = process.argv.slice(1);
+			if (id === "pin") setUserModelPin("provider/model", home);
+			else {
+				addToConfigScope("user", { readRoots: [id] }, { home, cwd });
+				addToConfigScope("project", { readRoots: [id] }, { home, cwd });
+			}
+		`;
+		const workers = Array.from({ length: 8 }, (_, i) => persistenceWorker(source, [home, i % 2 ? otherCwd : cwd, `entry-${i}`]));
+		workers.push(persistenceWorker(source, [home, cwd, "pin"]));
+		await Promise.all(workers.map((worker) => worker.done));
+		assert.deepEqual(new Set(loadUserConfigRaw(home).readRoots), new Set(Array.from({ length: 8 }, (_, i) => `entry-${i}`)));
+		assert.equal(loadUserConfigRaw(home).model, "provider/model");
+		assert.deepEqual(new Set(loadProjectConfigRaw(cwd).readRoots), new Set(["entry-0", "entry-2", "entry-4", "entry-6"]));
+		assert.deepEqual(new Set(loadProjectConfigRaw(otherCwd).readRoots), new Set(["entry-1", "entry-3", "entry-5", "entry-7"]));
+	} finally {
+		for (const dir of [home, cwd, otherCwd]) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("config persistence revalidates against revocation after cross-process contention", async () => {
+	const home = tempDir("guard-config-revoke-home-");
+	const cwd = tempDir("guard-config-revoke-cwd-");
+	try {
+		const holder = persistenceWorker(`
+			import { withGuardConfigTransaction } from ${JSON.stringify(configModule)};
+			const [home, cwd] = process.argv.slice(1);
+			withGuardConfigTransaction(cwd, home, tx => {
+				process.stdout.write("locked\\n");
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+				tx.write("user", { hostBash: { deny: ["HostBash(rm *)"] } });
+			});
+		`, [home, cwd]);
+		await once(holder.child.stdout, "data");
+		const contender = persistenceWorker(`
+			import { withGuardConfigTransaction } from ${JSON.stringify(configModule)};
+			import { addToConfigScopeInTransaction } from ${JSON.stringify(suggestModule)};
+			const [home, cwd] = process.argv.slice(1);
+			withGuardConfigTransaction(cwd, home, tx => {
+				if (tx.user.hostBash?.deny?.includes("HostBash(rm *)")) return;
+				addToConfigScopeInTransaction(tx, "project", { hostBash: { allow: ["HostBash(rm *)"] } }, { home, cwd });
+			});
+		`, [home, cwd]);
+		await Promise.all([holder.done, contender.done]);
+		assert.deepEqual(loadUserConfigRaw(home).hostBash?.deny, ["HostBash(rm *)"]);
+		assert.equal(loadProjectConfigRaw(cwd).hostBash?.allow, undefined);
+	} finally {
+		for (const dir of [home, cwd]) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("config persistence preserves files and releases locks on failures", () => {
+	const home = tempDir("guard-config-fail-home-");
+	const cwd = tempDir("guard-config-fail-cwd-");
+	try {
+		setUserModelPin("provider/model", home);
+		const file = userConfigPath(home);
+		if (process.platform !== "win32") fs.chmodSync(file, 0o640);
+		const before = readFileSync(file, "utf8");
+		const cyclic: GuardConfig & { self?: unknown } = {};
+		cyclic.self = cyclic;
+		assert.throws(() => withGuardConfigTransaction(cwd, home, (tx) => tx.write("user", cyclic)), /circular/i);
+		assert.equal(readFileSync(file, "utf8"), before);
+		assert.deepEqual(fs.readdirSync(path.dirname(file)), ["guard.json"]);
+		setUserModelPin("provider/next", home);
+		if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+		writeFileSync(projectConfigPath(cwd), "{ invalid");
+		assert.throws(() => addToConfigScope("project", { readRoots: ["new"] }, { home, cwd }), /invalid guard configuration/);
+		assert.equal(readFileSync(projectConfigPath(cwd), "utf8"), "{ invalid");
+		const malformed = JSON.stringify({ readRoots: ["keep", 42] });
+		writeFileSync(projectConfigPath(cwd), malformed);
+		assert.throws(() => addToConfigScope("project", { readRoots: ["new"] }, { home, cwd }), /malformed guard config list/);
+		assert.equal(readFileSync(projectConfigPath(cwd), "utf8"), malformed);
+		fs.mkdirSync(`${projectConfigPath(cwd)}.lock`);
+		assert.throws(() => withGuardConfigTransaction(cwd, home, () => {}), /lock is busy/);
+		assert.equal(fs.existsSync(`${userConfigPath(home)}.lock`), false);
+		assert.equal(fs.existsSync(`${projectConfigPath(cwd)}.lock`), true);
+	} finally {
+		for (const dir of [home, cwd]) rmSync(dir, { recursive: true, force: true });
+	}
+});
 // ── Infrastructure ───────────────────────────────────────────────────────────
 
 const posixGrantPaths = { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false };

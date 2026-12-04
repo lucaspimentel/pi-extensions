@@ -24,12 +24,20 @@ see the decision log), plus changes to `extensions/subagent/`. The standalone
 removed outright (see the decision log).
 Breaking changes are acceptable.
 
-## Structured-tool foundation settlement (2026-12-03)
+## Structured-tool foundation settlement (2026-12-03; revised 2026-12-04)
 
 This is Step 1 of the shell-reduction workstream, distinct from the historical
-steps above. The production adapter registry is empty. Only exact registered
-identities are enforced; unknown tools, existing write/edit, and owned executors
-retain their established routes. Test adapters are not production tools.
+steps above. The foundation exists, but the execution-boundary, persistence,
+and audit work described below is in progress; it is not a claim that those
+blockers have landed. The production adapter registry remains empty. Existing
+write/edit, shell and unrelated tools retain their established routes; test
+adapters are not production tools.
+
+The approved enforcement boundary is cooperative: an enrolled tool must invoke
+Guard inside its own `execute`, authorize a private snapshot, and execute that
+same snapshot. A hook-time check cannot bind arguments against mutation by later
+Pi `tool_call` handlers. Missing or invalid authorization fails closed; enrolling
+a tool requires its own integration and review, not merely a registry entry.
 
 A registered adapter validates input and returns a stable execution identity and
 nonempty complete effects. Each effect has an adapter-defined subject and a
@@ -40,18 +48,27 @@ runtime fail closed for enrolled tools. Classifier cells prompt rather than
 classifying structured inputs without an operation-aware contract.
 
 Approval covers the entire displayed call. Exact per-effect saves apply to those
-subjects even in future combinations, and their preview says so. Remote-write
-calls have once-only approvals. Before saving, compare the current call, runtime
-and disk configuration with the reviewed state, validate the hypothetical
-whole-call decision, and recheck at the transition commit boundary. Reauthorize
-after an allow save. The config write is not an interprocess transaction, so
-concurrent external writers can still race it.
+subjects even in future combinations, and their preview says so. A remote-write
+dialog offers only once approvals, not persistent saves; an already configured
+allow rule can still authorize a remote write where the profile permits it.
+Reauthorize after an allow save. Saves must coordinate cooperating Guard writers
+across both config scopes, compare the reviewed state under that coordination,
+and atomically replace the written file. Ordinary external editors do not take
+the Guard lock and can still race these checks or writes; atomic replacement
+alone neither coordinates them nor prevents lost updates.
+On Windows, atomic replacement preserves Node mode bits but not custom ACLs on
+the destination: the replacement inherits its directory's ACL, which may
+broaden access.
+
+Structured decision and prompt audit records describe authorization, including
+refusals and failures, not proof that the tool subsequently executed or
+succeeded.
 
 Subjects must encode action and target unambiguously, including effect kind
 where necessary; generated exact rules interpret wildcard characters literally.
-Path checks are lexical, not filesystem containment. The hook cannot bind a
-later extension's mutations or prevent symlink swaps: before enrolling a real
-tool, establish its execution-time input binding and filesystem safeguards.
+Path checks are lexical, not filesystem containment. Execution-time input binding
+does not prevent symlink swaps or other filesystem TOCTOU races: each production
+adapter needs filesystem safeguards appropriate to its operations before enrollment.
 
 ## Goals
 

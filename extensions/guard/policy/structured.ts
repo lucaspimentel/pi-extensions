@@ -2,6 +2,52 @@
  * code, but their outputs are checked before they can reach authorization. */
 import { toolRuleMatches, type ToolRule } from "./rules.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+export const STRUCTURED_AUTHORIZATION = "guard:structured:authorize";
+
+interface StructuredAuthorizationRequest {
+	tool: string;
+	toolCallId: string;
+	input: unknown;
+	ctx: ExtensionContext;
+	signal?: AbortSignal;
+}
+
+const requests = new WeakMap<object, { request: StructuredAuthorizationRequest; authorize?: Promise<() => void> }>();
+
+/** Only Guard's registered handler receives request data; the event carries an opaque token. */
+export function structuredAuthorizationHandler(authorize: (request: StructuredAuthorizationRequest) => Promise<() => void>) {
+	return (token: unknown): void => {
+		if (typeof token !== "object" || token === null) return;
+		const pending = requests.get(token);
+		if (!pending) return;
+		if (pending.authorize) {
+			void pending.authorize.catch(() => {});
+			pending.authorize = Promise.reject(new Error("guard: multiple structured authorizers"));
+		} else {
+			pending.authorize = authorize(pending.request);
+		}
+	};
+}
+
+/** Call from the tool's execute method, after Pi has run all tool_call handlers.
+ * Local filesystem adapters additionally need their own symlink/TOCTOU safeguards. */
+export async function executeStructured<TInput, TResult>(
+	pi: ExtensionAPI, tool: string, toolCallId: string, input: TInput,
+	ctx: ExtensionContext, signal: AbortSignal | undefined,
+	execute: (snapshot: TInput) => Promise<TResult>,
+): Promise<TResult> {
+	const snapshot = structuredClone(input);
+	const token = Object.freeze({});
+	const pending = { request: { tool, toolCallId, input: structuredClone(snapshot), ctx, signal }, authorize: undefined as Promise<() => void> | undefined };
+	requests.set(token, pending);
+	try { pi.events.emit(STRUCTURED_AUTHORIZATION, token); } finally { requests.delete(token); }
+	if (!pending.authorize) throw new Error("guard: structured authorization unavailable");
+	const handoff = await pending.authorize;
+	handoff();
+	return execute(snapshot);
+}
 
 export type StructuredEffect =
 	| { kind: "local-read" | "local-write"; path: string; subject: string }

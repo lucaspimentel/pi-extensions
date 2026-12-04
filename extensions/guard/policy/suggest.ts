@@ -10,8 +10,8 @@
 import { dirname } from "node:path";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import type { GuardConfig, ResolvedGuardConfig } from "./config.ts";
-import { dedupe, loadProjectConfigRaw, loadUserConfigRaw, projectConfigPath, saveProjectConfig, saveUserConfig, userConfigPath } from "./config.ts";
+import type { GuardConfig, GuardConfigTransaction, ResolvedGuardConfig } from "./config.ts";
+import { dedupe, loadProjectConfigRaw, loadUserConfigRaw, projectConfigPath, userConfigPath, withGuardConfigTransaction } from "./config.ts";
 import type { GuardCall, PolicyState } from "./decision.ts";
 import { classificationName } from "./classes.ts";
 import { normalizeMatchPath } from "./paths.ts";
@@ -172,6 +172,9 @@ export interface AddToScopeResult {
 }
 
 function unionStrings(existing: unknown, patch: unknown): { list: string[]; added: number } {
+	if (existing !== undefined && (!Array.isArray(existing) || existing.some((value) => typeof value !== "string"))) {
+		throw new Error("cannot merge malformed guard config list");
+	}
 	const base = Array.isArray(existing) ? existing.filter((v): v is string => typeof v === "string") : [];
 	const patchList = Array.isArray(patch) ? patch.filter((v): v is string => typeof v === "string") : [];
 	const uniqueBase = dedupe(base);
@@ -193,9 +196,19 @@ export function addToConfigScope(
 ): AddToScopeResult {
 	const home = opts.home ?? homedir();
 	const cwd = opts.cwd ?? process.cwd();
-	const existing: GuardConfig = scope === "user"
-		? loadUserConfigRaw(home)
-		: loadProjectConfigRaw(cwd);
+	return withGuardConfigTransaction(cwd, home, (tx) => addToConfigScopeInTransaction(tx, scope, patch, { cwd, home }));
+}
+
+export function addToConfigScopeInTransaction(
+	tx: GuardConfigTransaction,
+	scope: ConfigScope,
+	patch: Partial<GuardConfig>,
+	opts: { cwd?: string; home?: string } = {},
+): AddToScopeResult {
+	const home = opts.home ?? homedir();
+	const cwd = opts.cwd ?? process.cwd();
+	if (tx.warnings.length) throw new Error(`cannot save invalid guard configuration: ${tx.warnings.join("; ")}`);
+	const existing = tx[scope];
 	const path = scope === "user" ? userConfigPath(home) : projectConfigPath(cwd);
 	let added = 0;
 	const next: GuardConfig = { ...existing };
@@ -212,6 +225,7 @@ export function addToConfigScope(
 
 	// hostBash: union per slot.
 	if (patch.hostBash) {
+		if (existing.hostBash !== undefined && (typeof existing.hostBash !== "object" || existing.hostBash === null || Array.isArray(existing.hostBash))) throw new Error("cannot merge malformed guard hostBash config");
 		const base = existing.hostBash ?? {};
 		const merged = { ...base };
 		for (const slot of ["allow", "deny", "ask"] as const) {
@@ -226,6 +240,7 @@ export function addToConfigScope(
 
 	// toolClasses: merge per key (existing values win; never removes).
 	if (patch.toolClasses) {
+		if (existing.toolClasses !== undefined && (typeof existing.toolClasses !== "object" || existing.toolClasses === null || Array.isArray(existing.toolClasses))) throw new Error("cannot merge malformed guard toolClasses config");
 		const base = { ...(existing.toolClasses ?? {}) };
 		for (const [k, v] of Object.entries(patch.toolClasses)) {
 			if (base[k] === undefined) {
@@ -238,6 +253,7 @@ export function addToConfigScope(
 
 	// bashValidators: merge per key (existing values win).
 	if (patch.bashValidators) {
+		if (existing.bashValidators !== undefined && (typeof existing.bashValidators !== "object" || existing.bashValidators === null || Array.isArray(existing.bashValidators))) throw new Error("cannot merge malformed guard bashValidators config");
 		const base = { ...(existing.bashValidators ?? {}) };
 		for (const [k, v] of Object.entries(patch.bashValidators)) {
 			if (base[k] === undefined) {
@@ -258,8 +274,7 @@ export function addToConfigScope(
 		(next as Record<string, unknown>)[key] = value;
 	}
 
-	if (scope === "user") saveUserConfig(next, home);
-	else saveProjectConfig(cwd, next);
+	tx.write(scope, next);
 	return { path, added };
 }
 
