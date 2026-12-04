@@ -26,6 +26,7 @@ function sandboxFailureHint(cmd: string, mountedPaths?: Parameters<typeof sandbo
 }
 
 const HOME = os.homedir();
+const posixMountPaths = { skip: process.platform === "win32" ? "bubblewrap path semantics require POSIX paths" : false };
 
 // ── mountTable ───────────────────────────────────────────────────────────────
 
@@ -39,8 +40,13 @@ test("mountTable captures bind, ro-bind, and dev-bind destinations", () => {
 });
 
 test("mountTable includes ro-bind-try only when the source exists", () => {
-	const mounts = mountTable(["--ro-bind-try", "/usr", "/usr", "--ro-bind-try", "/no/such/path", "/gone"]);
-	assert.deepEqual(mounts, [{ dest: "/usr", kind: "bind" }]);
+	const base = mkdtempSync(path.join(os.tmpdir(), "guard-hints-mount-"));
+	try {
+		const mounts = mountTable(["--ro-bind-try", base, "/present", "--ro-bind-try", path.join(base, "missing"), "/gone"]);
+		assert.deepEqual(mounts, [{ dest: "/present", kind: "bind" }]);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
 });
 
 test("mountTable maps tmpfs, symlink, proc, and dev kinds", () => {
@@ -71,18 +77,28 @@ const WS_MOUNTS: MountEntry[] = [
 	{ dest: "/bin", kind: "symlink" },
 ];
 
-test("isPathVisible: paths under a tmpfs home are invisible unless a longer bind covers them", () => {
+test("isPathVisible: paths under a tmpfs home are invisible unless a longer bind covers them", posixMountPaths, () => {
 	assert.equal(isPathVisible(WS_MOUNTS, "/home/lucas"), true, "the tmpfs directory itself is visible");
 	assert.equal(isPathVisible(WS_MOUNTS, "/home/lucas/.pi/agent"), false, "beneath tmpfs home: invisible");
 	assert.equal(isPathVisible(WS_MOUNTS, "/home/lucas/.cargo/bin/cargo"), true, "covered by the longer bind");
 });
 
-test("isPathVisible: shared prefixes do not leak across component boundaries", () => {
+test("isPathVisible: native paths respect component boundaries and longer binds", () => {
+	const root = path.resolve(os.tmpdir(), "guard-hints-visibility");
+	const child = path.join(root, "allowed");
+	const mounts: MountEntry[] = [{ dest: root, kind: "tmpfs" }, { dest: child, kind: "bind" }];
+	assert.equal(isPathVisible(mounts, root), true);
+	assert.equal(isPathVisible(mounts, path.join(root, "hidden")), false);
+	assert.equal(isPathVisible(mounts, path.join(child, "file")), true);
+	assert.equal(isPathVisible(mounts, `${child}-sibling`), false);
+});
+
+test("isPathVisible: shared prefixes do not leak across component boundaries", posixMountPaths, () => {
 	assert.equal(isPathVisible(WS_MOUNTS, "/wsx/file"), false, "/wsx is not /ws");
 	assert.equal(isPathVisible(WS_MOUNTS, "/workspace"), false);
 });
 
-test("isPathVisible: unmounted prefixes are invisible; standard dirs are visible", () => {
+test("isPathVisible: unmounted prefixes are invisible; standard dirs are visible", posixMountPaths, () => {
 	assert.equal(isPathVisible(WS_MOUNTS, "/opt/tool"), false);
 	assert.equal(isPathVisible(WS_MOUNTS, "/mnt/data"), false);
 	assert.equal(isPathVisible(WS_MOUNTS, "/usr/bin/ls"), true);
@@ -111,23 +127,23 @@ function fakeMounts(scratch = "/ws/.guard-scratch"): MountEntry[] {
 	];
 }
 
-test("unmountedPathCandidates flags an unmounted absolute path with redirection noise", () => {
+test("unmountedPathCandidates flags an unmounted absolute path with redirection noise", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates(`ls ${HOME}/.pi/agent/agents/ 2>/dev/null`, fakeMounts(), HOME), [`${HOME}/.pi/agent/agents`]);
 });
 
-test("unmountedPathCandidates expands ~", () => {
+test("unmountedPathCandidates expands ~", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("cat ~/.pi/agent/settings.json", fakeMounts(), HOME), [`${HOME}/.pi/agent/settings.json`]);
 });
 
-test("unmountedPathCandidates handles compound commands and flags only unmounted parts", () => {
+test("unmountedPathCandidates handles compound commands and flags only unmounted parts", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("cd /ws && cat /opt/secret.txt", fakeMounts(), HOME), ["/opt/secret.txt"]);
 });
 
-test("unmountedPathCandidates extracts --opt=/abs/path values", () => {
+test("unmountedPathCandidates extracts --opt=/abs/path values", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("tool --config=/etc/extra/tool.conf", fakeMounts(), HOME), ["/etc/extra/tool.conf"]);
 });
 
-test("unmountedPathCandidates truncates globs to their directory", () => {
+test("unmountedPathCandidates truncates globs to their directory", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("ls /opt/logs/*.txt", fakeMounts(), HOME), ["/opt/logs"]);
 });
 
@@ -141,11 +157,11 @@ test("unmountedPathCandidates ignores relative paths, URLs, redirections, and ba
 	assert.deepEqual(unmountedPathCandidates("cd ~", fakeMounts(), HOME), []);
 });
 
-test("unmountedPathCandidates skips leading assignments and wrapper prefixes", () => {
+test("unmountedPathCandidates skips leading assignments and wrapper prefixes", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("FOO=/assigned/not/probed env sudo ls /opt/tool", fakeMounts(), HOME), ["/opt/tool"]);
 });
 
-test("unmountedPathCandidates dedupes and caps at 3", () => {
+test("unmountedPathCandidates dedupes and caps at 3", posixMountPaths, () => {
 	const found = unmountedPathCandidates("ls /a/x /b/y /c/z /d/w", fakeMounts(), HOME);
 	assert.deepEqual(found, ["/a/x", "/b/y", "/c/z"]);
 	assert.deepEqual(unmountedPathCandidates("ls /a/x /a/x/", fakeMounts(), HOME), ["/a/x"], "trailing slash normalizes to a duplicate");
@@ -156,7 +172,7 @@ test("unmountedPathCandidates returns [] without mount data", () => {
 	assert.deepEqual(unmountedPathCandidates("ls /opt/x", [], HOME), []);
 });
 
-test("unmountedPathCandidates flags a workspace symlink resolving outside the mounts", () => {
+test("unmountedPathCandidates flags a workspace symlink resolving outside the mounts", posixMountPaths, () => {
 	// Canonicalize the temp root: the mounts below are compared against host
 	// realpaths, and macOS resolves os.tmpdir() through /private.
 	const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), "guard-hints-")));
@@ -178,7 +194,7 @@ test("unmountedPathCandidates flags a workspace symlink resolving outside the mo
 	}
 });
 
-test("unmountedPathCandidates never flags paths under visible standard dirs", () => {
+test("unmountedPathCandidates never flags paths under visible standard dirs", posixMountPaths, () => {
 	assert.deepEqual(unmountedPathCandidates("ls /usr/bin /dev/null /proc/self /bin/sh /ws/x", fakeMounts(), HOME), []);
 });
 
@@ -208,7 +224,7 @@ test("sandboxFailureHint: other host-bound commands keep the existing targeted d
 	assert.match(sandboxFailureHint("curl https://example.com", fakeMounts(), HOME), /'curl'.*Re-run this command with host_bash/);
 });
 
-test("sandboxFailureHint: unmounted paths name the invisibility, direct the action, and keep the causation hedge", () => {
+test("sandboxFailureHint: unmounted paths name the invisibility, direct the action, and keep the causation hedge", posixMountPaths, () => {
 	const hint = sandboxFailureHint(`ls ${HOME}/.pi/agent/agents/ 2>/dev/null`, fakeMounts(), HOME);
 	assert.match(hint, new RegExp(`${HOME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\/\\.pi\\/agent\\/agents`));
 	assert.match(hint, /are not visible in this sandbox/);
