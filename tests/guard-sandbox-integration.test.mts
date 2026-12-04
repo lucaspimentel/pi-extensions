@@ -438,7 +438,7 @@ if (supported) {
 		);
 	});
 
-	if (fs.existsSync(path.join(os.homedir(), ".cargo/registry"))) {
+	if (fs.existsSync(path.join(os.homedir(), ".cargo/registry/CACHEDIR.TAG"))) {
 		test("a cache overlay lets lock files and extraction happen without persisting", async () => {
 			const ws = makeWorkspace();
 			const probe = path.join(os.homedir(), ".cargo/registry/guard-int-probe");
@@ -451,6 +451,8 @@ if (supported) {
 			assert.equal(r.code, 0, r.err);
 			assert.equal(fs.existsSync(probe), false, "the cache overlay write must not persist");
 		});
+	} else {
+		console.log("  SKIP cargo cache overlay: no Cargo registry cache tag");
 	}
 
 	if (fs.existsSync(path.join(os.homedir(), ".dotnet/corefx"))) {
@@ -700,10 +702,12 @@ if (supported) {
 	// ── Happy paths (offline) ────────────────────────────────────────────────
 
 	const cargoBin = path.join(os.homedir(), ".cargo/bin/cargo");
-	const itoaDir = fs
-		.readdirSync(path.join(os.homedir(), ".cargo/registry/src"), { withFileTypes: true })
-		.flatMap((e) => (e.isDirectory() ? [path.join(os.homedir(), ".cargo/registry/src", e.name, "itoa-1.0.11")] : []))
-		.find((p) => fs.existsSync(p));
+	const cargoRegistrySrc = path.join(os.homedir(), ".cargo/registry/src");
+	const itoaDir = fs.existsSync(cargoRegistrySrc)
+		? fs.readdirSync(cargoRegistrySrc, { withFileTypes: true })
+			.flatMap((e) => (e.isDirectory() ? [path.join(cargoRegistrySrc, e.name, "itoa-1.0.11")] : []))
+			.find((p) => fs.existsSync(p))
+		: undefined;
 	if (fs.existsSync(cargoBin) && itoaDir) {
 		test("cargo test runs offline in the sandbox with cache overlays", async () => {
 			const ws = makeWorkspace();
@@ -733,6 +737,8 @@ if (supported) {
 			assert.match(r.out, /rc=0/, `cargo test --offline failed inside the sandbox: ${r.out}\n${r.err}`);
 			assert.match(r.out, /test result: ok/, `tests must pass: ${r.out}`);
 		});
+	} else {
+		console.log("  SKIP cargo happy path: Cargo or cached itoa dependency unavailable");
 	}
 
 	const dotnet = path.join(os.homedir(), ".dotnet/dotnet");
