@@ -66,8 +66,10 @@ import { queryGuardPresence, queryGuardSnapshot, type GuardPresence, type GuardS
 import {
 	buildPanelJudgeInput,
 	buildToolCallSummary,
+	formatModelLabel,
 	truncateTaskOutput,
 	truncationNotice,
+	type ModelSelection,
 	type PanelReviewInput,
 } from "./panel.ts";
 
@@ -109,19 +111,15 @@ function formatTokens(count: number): string {
 	return `${(count / 1000000).toFixed(1)}M`;
 }
 
-function formatUsageStats(
-	usage: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-		cost: number;
-		contextTokens?: number;
-		turns?: number;
-	},
-	model?: string,
-	thinkingLevel?: ThinkingLevel,
-): string {
+function formatUsageStats(usage: {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	contextTokens?: number;
+	turns?: number;
+}): string {
 	const parts: string[] = [];
 	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
 	if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
@@ -132,7 +130,6 @@ function formatUsageStats(
 	if (usage.contextTokens && usage.contextTokens > 0) {
 		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
 	}
-	if (model) parts.push(`${model} (${thinkingLevel ?? "inherit"})`);
 	return parts.join(" ");
 }
 
@@ -228,7 +225,9 @@ interface SingleResult {
 	stderr: string;
 	usage: UsageStats;
 	model?: string;
+	modelInherited?: boolean;
 	thinkingLevel?: ThinkingLevel;
+	thinkingInherited?: boolean;
 	stopReason?: string;
 	errorMessage?: string;
 	step?: number;
@@ -239,7 +238,7 @@ interface SingleResult {
 interface EffectivePanel {
 	name: string;
 	panelists: PanelistConfig[];
-	judge: JudgeConfig | null;
+	judge: (JudgeConfig & ModelSelection) | null;
 }
 
 /** A panelist record: `results` in panel mode, never the judge. */
@@ -257,7 +256,9 @@ interface JudgeAttempt extends Omit<SingleResult, "step"> {
 interface PanelJudgeResult {
 	agent: string;
 	model?: string;
+	modelInherited?: boolean;
 	thinkingLevel?: ThinkingLevel;
+	thinkingInherited?: boolean;
 	output: string;
 	usage: UsageTotals;
 	attempts: JudgeAttempt[];
@@ -457,17 +458,25 @@ function toJudgeAttempt(result: SingleResult): JudgeAttempt {
 	return { ...rest, output: getFinalOutput(result.messages) };
 }
 
+function selectionFields(selection: ModelSelection): ModelSelection {
+	return {
+		...(selection.model !== undefined ? { model: selection.model } : {}),
+		...(selection.model !== undefined && selection.modelInherited ? { modelInherited: true } : {}),
+		...(selection.thinkingLevel !== undefined ? { thinkingLevel: selection.thinkingLevel } : {}),
+		...(selection.thinkingLevel !== undefined && selection.thinkingInherited ? { thinkingInherited: true } : {}),
+	};
+}
+
 function buildJudgeResult(
 	agent: string,
 	output: string,
-	model: string | undefined,
+	selection: ModelSelection,
 	attempts: JudgeAttempt[],
-	thinkingLevel?: ThinkingLevel,
 ): PanelJudgeResult {
 	return {
 		agent,
-		model,
-		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		model: selection.model,
+		...selectionFields(selection),
 		output,
 		usage: aggregateUsage(attempts.map((attempt) => attempt.usage)),
 		attempts,
@@ -543,7 +552,7 @@ function buildPanelNotices(
  * Seat labels in `results` order:
  * `model (thinking)` by default; shared models with differing agents qualify as
  * `model (agent, thinking)`, and `#N` ordinal fallback disambiguates seats that
- * remain identical. Uses `??` so `"off"` is preserved.
+ * remain identical. Inherited fields are marked inline via `formatModelLabel`.
  */
 function panelistLabels(results: readonly PanelistResult[]): string[] {
 	const agentsByModel = new Map<string, Set<string>>();
@@ -557,9 +566,8 @@ function panelistLabels(results: readonly PanelistResult[]): string[] {
 	}
 
 	const baseLabels = results.map((result) => {
-		const thinking = result.thinkingLevel ?? "inherit";
 		const qualifyAgent = (agentsByModel.get(result.model)?.size ?? 0) > 1;
-		return qualifyAgent ? `${result.model} (${result.agent}, ${thinking})` : `${result.model} (${thinking})`;
+		return formatModelLabel(result, { qualifier: qualifyAgent ? result.agent : undefined });
 	});
 
 	const counts = new Map<string, number>();
@@ -576,12 +584,13 @@ function panelistLabels(results: readonly PanelistResult[]): string[] {
 }
 
 function formatJudgeLabel(
-	judge: { model?: string; thinkingLevel?: ThinkingLevel; thinking?: ThinkingLevel } | null | undefined,
+	judge: (ModelSelection & { thinking?: ThinkingLevel }) | null | undefined,
 ): string {
 	if (!judge) return "none";
-	const model = judge.model ?? "session model";
-	const thinking = judge.thinkingLevel ?? judge.thinking ?? "inherit";
-	return `${model} (${thinking})`;
+	return formatModelLabel(
+		{ ...judge, thinkingLevel: judge.thinkingLevel ?? judge.thinking },
+		{ missingModel: "session model" },
+	);
 }
 
 /** Capped labeled sections, the fallback whenever there is no merged review. */
@@ -712,6 +721,24 @@ interface ResolvedAgent {
 	discovery: AgentDiscoveryResult;
 }
 
+function cachedDiscovery(
+	defaultCwd: string,
+	scope: AgentScope,
+	cwd?: string,
+	cache?: Map<string, AgentDiscoveryResult>,
+): { effectiveCwd: string; discovery: AgentDiscoveryResult } {
+	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
+	// A discovery is frozen for one dispatch or call row, keyed by cwd and scope:
+	// tasks sharing a directory must not each re-read the bundled, user, and project agent dirs.
+	const key = `${effectiveCwd}\0${scope}`;
+	let discovery = cache?.get(key);
+	if (!discovery) {
+		discovery = discoverAgents(effectiveCwd, scope);
+		cache?.set(key, discovery);
+	}
+	return { effectiveCwd, discovery };
+}
+
 function resolveAgent(
 	defaultCwd: string,
 	scope: AgentScope,
@@ -719,15 +746,7 @@ function resolveAgent(
 	cwd?: string,
 	cache?: Map<string, AgentDiscoveryResult>,
 ): ResolvedAgent {
-	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
-	// A discovery is frozen for one dispatch, keyed by cwd and scope: tasks sharing
-	// a directory must not each re-read the bundled, user, and project agent dirs.
-	const key = `${effectiveCwd}\0${scope}`;
-	let discovery = cache?.get(key);
-	if (!discovery) {
-		discovery = discoverAgents(effectiveCwd, scope);
-		cache?.set(key, discovery);
-	}
+	const { effectiveCwd, discovery } = cachedDiscovery(defaultCwd, scope, cwd, cache);
 	return {
 		agent: discovery.agents.find((candidate) => candidate.name === name),
 		available: discovery.agents,
@@ -871,8 +890,7 @@ function createUnstartedResult(
 	status: "failed" | "aborted",
 	errorMessage: string,
 	stderr = "",
-	model?: string,
-	thinkingLevel?: ThinkingLevel,
+	selection: ModelSelection = {},
 ): SingleResult {
 	return {
 		agent: agentName,
@@ -883,8 +901,7 @@ function createUnstartedResult(
 		messages: [],
 		stderr,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-		...(model !== undefined ? { model } : {}),
-		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		...selectionFields(selection),
 		errorMessage,
 		step,
 	};
@@ -896,8 +913,7 @@ function refusedResult(
 	task: string,
 	step: number | undefined,
 	reason: string,
-	model?: string,
-	thinkingLevel?: ThinkingLevel,
+	selection: ModelSelection = {},
 ): SingleResult {
 	return createUnstartedResult(
 		agentName,
@@ -907,8 +923,7 @@ function refusedResult(
 		"failed",
 		`guard refused subagent dispatch: ${reason}`,
 		`guard: ${reason}`,
-		model,
-		thinkingLevel,
+		selection,
 	);
 }
 
@@ -920,7 +935,9 @@ interface DispatchDefaults {
 interface ChildOptions {
 	/** `null` suppresses agent/session fallback; `undefined` inherits as before. */
 	model?: string | null;
+	modelInherited?: boolean;
 	thinkingLevel?: ThinkingLevel;
+	thinkingInherited?: boolean;
 	tools?: string[];
 	/** Opt-in wall-clock timeout; fires the shared kill sequence on expiry. */
 	timeoutMs?: number;
@@ -1009,16 +1026,28 @@ async function runSingleAgent(
 			"failed",
 			`Unknown agent: "${agentName}". Available agents: ${available}.`,
 			"",
-			child.model === null ? undefined : child.model,
-			child.thinkingLevel,
+			{
+				model: child.model === null ? undefined : child.model,
+				modelInherited: child.modelInherited,
+				thinkingLevel: child.thinkingLevel,
+				thinkingInherited: child.thinkingInherited,
+			},
 		);
 	}
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
 	const model = child.model === null ? undefined : child.model ?? agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
+	const modelInherited =
+		child.modelInherited ?? (child.model === undefined && agent.model === undefined && dispatchDefaults.model !== undefined);
 	const thinking = child.thinkingLevel;
 	if (thinking) args.push("--thinking", thinking);
+	const childSelection = selectionFields({
+		model,
+		modelInherited,
+		thinkingLevel: thinking,
+		thinkingInherited: child.thinkingInherited,
+	});
 	if (child.tools !== undefined) {
 		if (child.tools.length > 0) args.push("--tools", child.tools.join(","));
 		else args.push("--no-tools");
@@ -1039,8 +1068,7 @@ async function runSingleAgent(
 		messages: [],
 		stderr: "",
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-		model,
-		...(thinking !== undefined ? { thinkingLevel: thinking } : {}),
+		...childSelection,
 		step,
 	};
 
@@ -1089,7 +1117,7 @@ async function runSingleAgent(
 		const snapshot = guard.snapshot(sessionCwd);
 		if (!snapshot.ok) {
 			if (snapshot.kind !== "absent") {
-				return refusedResult(agentName, agent.source, task, step, snapshot.reason, model, thinking);
+				return refusedResult(agentName, agent.source, task, step, snapshot.reason, childSelection);
 			}
 			// Absence must be proven twice: the load-time presence ping answers
 			// even when the snapshot responder refuses, and a registered
@@ -1097,13 +1125,13 @@ async function runSingleAgent(
 			// non-synchronous handlers that ack after the emit returns.
 			const presence = guard.presence();
 			if (presence.present || hasGuardRegistration(guard.guardCommands())) {
-				return refusedResult(agentName, agent.source, task, step, GUARD_UNRESPONSIVE_REASON, model, thinking);
+				return refusedResult(agentName, agent.source, task, step, GUARD_UNRESPONSIVE_REASON, childSelection);
 			}
 		}
 		let childEnv: NodeJS.ProcessEnv;
 		if (snapshot.ok) {
 			if (!fs.existsSync(bootstrapPath)) {
-				return refusedResult(agentName, agent.source, task, step, `child startup gate not found: ${bootstrapPath}`, model, thinking);
+				return refusedResult(agentName, agent.source, task, step, `child startup gate not found: ${bootstrapPath}`, childSelection);
 			}
 			args.push("--extension", bootstrapPath);
 			// Only the profile is inherited. The child loads its own guard
@@ -1185,7 +1213,12 @@ async function runSingleAgent(
 							currentResult.usage.cost += usage.cost?.total || 0;
 							currentResult.usage.contextTokens = usage.totalTokens || 0;
 						}
-						if (!currentResult.model && msg.model) currentResult.model = msg.model;
+						if (!currentResult.model && msg.model) {
+							currentResult.model = msg.model;
+							if (child.model === null || (child.model === undefined && !agent.model)) {
+								currentResult.modelInherited = true;
+							}
+						}
 						if (msg.stopReason) currentResult.stopReason = msg.stopReason;
 						if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
 					}
@@ -1408,28 +1441,71 @@ function resolveThinking(
 	effectiveModel: string | undefined,
 	settings: { modelThinkingLevels?: Record<string, ThinkingLevel> },
 	fallbackThinking: ThinkingLevel | undefined,
-): ThinkingLevel | undefined {
-	return (
+): { thinkingLevel?: ThinkingLevel; thinkingInherited: boolean } {
+	const configured =
 		explicitThinking ??
-		(winningLayerHasModel && effectiveModel !== undefined ? settings.modelThinkingLevels?.[effectiveModel] : undefined) ??
-		fallbackThinking
-	);
+		(winningLayerHasModel && effectiveModel !== undefined ? settings.modelThinkingLevels?.[effectiveModel] : undefined);
+	if (configured !== undefined) {
+		return { thinkingLevel: configured, thinkingInherited: false };
+	}
+	return { thinkingLevel: fallbackThinking, thinkingInherited: fallbackThinking !== undefined };
 }
 
-function delegateThinking(
+function resolveDelegateSelection(
 	inlineModel: string | undefined,
 	inlineThinking: ThinkingLevel | undefined,
 	agent: AgentConfig | undefined,
 	settings: { modelThinkingLevels?: Record<string, ThinkingLevel> },
 	dispatchDefaults: DispatchDefaults,
-): ThinkingLevel | undefined {
+): ModelSelection {
+	const model = inlineModel ?? agent?.model ?? dispatchDefaults.model;
+	const modelInherited = inlineModel === undefined && agent?.model === undefined && dispatchDefaults.model !== undefined;
+	let thinking: { thinkingLevel?: ThinkingLevel; thinkingInherited: boolean };
 	if (inlineModel !== undefined) {
-		return resolveThinking(inlineThinking, true, inlineModel, settings, dispatchDefaults.thinkingLevel);
+		thinking = resolveThinking(inlineThinking, true, inlineModel, settings, dispatchDefaults.thinkingLevel);
+	} else if (agent?.model !== undefined) {
+		thinking = resolveThinking(agent.thinking, true, agent.model, settings, dispatchDefaults.thinkingLevel);
+	} else {
+		thinking = resolveThinking(undefined, false, dispatchDefaults.model, settings, dispatchDefaults.thinkingLevel);
 	}
-	if (agent?.model !== undefined) {
-		return resolveThinking(agent.thinking, true, agent.model, settings, dispatchDefaults.thinkingLevel);
+	return selectionFields({ model, modelInherited, ...thinking });
+}
+
+function resolveJudgeSelection(
+	inlineModel: string | undefined,
+	inlineThinking: ThinkingLevel | undefined,
+	presetJudge: JudgeConfig | undefined,
+	configuredJudge: { model: string; thinking?: ThinkingLevel } | undefined,
+	settings: { modelThinkingLevels?: Record<string, ThinkingLevel> },
+	dispatchDefaults: DispatchDefaults,
+): ModelSelection & { configThinking?: ThinkingLevel } {
+	let model: string | undefined;
+	let configThinking: ThinkingLevel | undefined;
+	let judgeHasModel = false;
+	let modelInherited = false;
+	if (inlineModel !== undefined) {
+		model = inlineModel;
+		configThinking = inlineThinking;
+		judgeHasModel = true;
+	} else if (presetJudge?.model !== undefined) {
+		model = presetJudge.model;
+		configThinking = presetJudge.thinking;
+		judgeHasModel = true;
+	} else if (configuredJudge !== undefined) {
+		model = configuredJudge.model;
+		configThinking = configuredJudge.thinking;
+		judgeHasModel = true;
+	} else {
+		model = dispatchDefaults.model;
+		configThinking = undefined;
+		judgeHasModel = false;
+		modelInherited = dispatchDefaults.model !== undefined;
 	}
-	return resolveThinking(undefined, false, dispatchDefaults.model, settings, dispatchDefaults.thinkingLevel);
+	const thinking = resolveThinking(configThinking, judgeHasModel, model, settings, dispatchDefaults.thinkingLevel);
+	return {
+		...selectionFields({ model, modelInherited, ...thinking }),
+		...(configThinking !== undefined ? { configThinking } : {}),
+	};
 }
 
 /** Agent cap and per-agent description cap for the per-request description catalog. */
@@ -1515,10 +1591,16 @@ export default function (pi: ExtensionAPI) {
 		presence: () => queryGuardPresence(pi.events),
 		guardCommands: () => pi.getCommands(),
 	};
+	let session: DispatchDefaults = {};
+	const defaultsOf = (ctx: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel }): DispatchDefaults => ({
+		model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+		thinkingLevel: ctx.thinkingLevel,
+	});
 	// prepareLoadout has no ctx, so capture the session cwd from the events that
 	// carry one. Before the first event the static description is used.
 	pi.on("session_start", (_event, ctx) => {
 		setAgentListCwd(ctx.cwd);
+		session = defaultsOf(ctx);
 		// A new session can be a `/new`, `/resume`, or `/fork` in the same process,
 		// so the reported set is cleared with the sink it belongs to.
 		reportedDiagnostics.clear();
@@ -1526,6 +1608,13 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("before_agent_start", (_event, ctx) => {
 		setAgentListCwd(ctx.cwd);
+		session = defaultsOf(ctx);
+	});
+	pi.on("model_select", (event) => {
+		session = { ...session, model: `${event.model.provider}/${event.model.id}` };
+	});
+	pi.on("thinking_level_select", (event) => {
+		session = { ...session, thinkingLevel: event.level };
 	});
 	pi.registerTool({
 		name: "subagent",
@@ -1551,10 +1640,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const settings = pi.getSettings();
-			const dispatchDefaults: DispatchDefaults = {
-				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-				thinkingLevel: ctx.thinkingLevel,
-			};
+			const dispatchDefaults = defaultsOf(ctx);
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
 			const availableTools = new Set(pi.getAllTools().map((t) => t.name));
@@ -1570,7 +1656,7 @@ export default function (pi: ExtensionAPI) {
 			let panelTools: string[][] = [];
 			let resolvedPanelists: ResolvedAgent[] = [];
 			let judgeResolved: ResolvedAgent | undefined;
-			let judgeThinking: ThinkingLevel | undefined;
+			let judgeSelection: ModelSelection = {};
 			// Each task resolves its agents from its own effective cwd, before any
 			// validation, so an unknown name is reported against that cwd's agents.
 			// The cache keeps that per-directory discovery to one read per directory.
@@ -1762,35 +1848,26 @@ export default function (pi: ExtensionAPI) {
 					// discovery, not the request's: a judge agent that exists only in the
 					// user dir has no entry in a project-scoped discovery.
 					const configuredJudge = configuredAgent(judgeResolved.discovery, judgeAgent);
-					let model: string | undefined;
-					let configThinking: ThinkingLevel | undefined;
-					let judgeHasModel = false;
-					if (typeof entry.model === "string") {
-						model = entry.model.trim();
-						configThinking = Object.hasOwn(entry, "thinking") ? (entry.thinking as ThinkingLevel) : undefined;
-						judgeHasModel = true;
-					} else if (presetJudge?.model !== undefined) {
-						model = presetJudge.model;
-						configThinking = presetJudge.thinking;
-						judgeHasModel = true;
-					} else if (configuredJudge !== undefined) {
-						model = configuredJudge.model;
-						configThinking = configuredJudge.thinking;
-						judgeHasModel = true;
-					} else {
-						model = dispatchDefaults.model;
-						configThinking = undefined;
-						judgeHasModel = false;
-					}
-					if (model !== undefined) {
-						const modelProblem = modelError(model, "judge.model");
+					const inlineModel = typeof entry.model === "string" ? entry.model.trim() : undefined;
+					const inlineThinking = Object.hasOwn(entry, "thinking") ? (entry.thinking as ThinkingLevel) : undefined;
+					const { configThinking, ...resolvedJudgeSel } = resolveJudgeSelection(
+						inlineModel,
+						inlineThinking,
+						presetJudge,
+						configuredJudge,
+						settings,
+						dispatchDefaults,
+					);
+					if (resolvedJudgeSel.model !== undefined) {
+						const modelProblem = modelError(resolvedJudgeSel.model, "judge.model");
 						if (modelProblem) return invalid(modelProblem);
 					}
-					judgeThinking = resolveThinking(configThinking, judgeHasModel, model, settings, dispatchDefaults.thinkingLevel);
+					judgeSelection = resolvedJudgeSel;
 					judge = {
 						agent: judgeAgent,
-						model,
 						...(configThinking !== undefined ? { thinking: configThinking } : {}),
+						...selectionFields(resolvedJudgeSel),
+						model: resolvedJudgeSel.model,
 					};
 				}
 				panel = { name: preset.name, panelists, judge };
@@ -1866,7 +1943,7 @@ export default function (pi: ExtensionAPI) {
 					messages: [],
 					stderr: "",
 					model: panelist.model,
-					...(panelistThinkings[index] !== undefined ? { thinkingLevel: panelistThinkings[index] } : {}),
+					...selectionFields(panelistThinkings[index]),
 					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 				}));
 				const judgeAttempts: JudgeAttempt[] = [];
@@ -1931,8 +2008,9 @@ export default function (pi: ExtensionAPI) {
 						(partialResults) => makePanelDetails(partialResults),
 						guardDispatch,
 						{
+							...panelistThinkings[index],
 							model: panelist.model,
-							thinkingLevel: panelistThinkings[index],
+							modelInherited: false,
 							tools: panelTools[index],
 							timeoutMs: PANEL_CHILD_TIMEOUT_MS,
 						},
@@ -1983,9 +2061,8 @@ export default function (pi: ExtensionAPI) {
 								currentJudge = buildJudgeResult(
 									judgeAgent,
 									getFinalOutput(streamed.messages),
-									judgeModel,
+									judgeSelection,
 									[...judgeAttempts, toJudgeAttempt(streamed)],
-									judgeThinking,
 								);
 								emit();
 							},
@@ -1995,17 +2072,16 @@ export default function (pi: ExtensionAPI) {
 									? buildJudgeResult(
 											judgeAgent,
 											getFinalOutput(streamed.messages),
-											judgeModel,
+											judgeSelection,
 											[...judgeAttempts, toJudgeAttempt(streamed)],
-											judgeThinking,
 										)
 									: currentJudge;
 								return makePanelDetails(allResults, streamedJudge);
 							},
 							guardDispatch,
 							{
+								...judgeSelection,
 								model: judgeModel ?? null,
-								thinkingLevel: judgeThinking,
 								tools: judgeTools,
 								timeoutMs: PANEL_CHILD_TIMEOUT_MS,
 								promptMode: "verbatim",
@@ -2014,7 +2090,7 @@ export default function (pi: ExtensionAPI) {
 
 					const first = await attemptJudge();
 					judgeAttempts.push(toJudgeAttempt(first));
-					currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(first.messages), judgeModel, judgeAttempts, judgeThinking);
+					currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(first.messages), judgeSelection, judgeAttempts);
 					let finalAttempt: SingleResult | null = first;
 					// Exactly one retry after an ordinary failure. Timeout and abort are
 					// terminal, and an already-aborted signal skips the retry entirely.
@@ -2026,7 +2102,7 @@ export default function (pi: ExtensionAPI) {
 							emit();
 							const second = await attemptJudge();
 							judgeAttempts.push(toJudgeAttempt(second));
-							currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(second.messages), judgeModel, judgeAttempts, judgeThinking);
+							currentJudge = buildJudgeResult(judgeAgent, getFinalOutput(second.messages), judgeSelection, judgeAttempts);
 							finalAttempt = second;
 						}
 					}
@@ -2035,9 +2111,8 @@ export default function (pi: ExtensionAPI) {
 					judge = buildJudgeResult(
 						judgeAgent,
 						finalAttempt ? getFinalOutput(finalAttempt.messages) : "",
-						judgeModel,
+						judgeSelection,
 						judgeAttempts,
-						judgeThinking,
 					);
 					judgePhaseDone = true;
 				}
@@ -2082,7 +2157,7 @@ export default function (pi: ExtensionAPI) {
 							}
 						: undefined;
 
-					const stepThinking = delegateThinking(
+					const stepSelection = resolveDelegateSelection(
 						step.model,
 						step.thinking,
 						resolvedChain[i].agent,
@@ -2101,7 +2176,7 @@ export default function (pi: ExtensionAPI) {
 						chainUpdate,
 						makeDetails("chain"),
 						guardDispatch,
-						{ model: step.model, thinkingLevel: stepThinking },
+						{ ...stepSelection, model: step.model },
 					);
 					results.push(result);
 
@@ -2131,21 +2206,21 @@ export default function (pi: ExtensionAPI) {
 				// Track all results for streaming updates
 				const allResults: SingleResult[] = new Array(params.tasks.length);
 
-				const taskThinkings = params.tasks.map((t, index) =>
-					delegateThinking(t.model, t.thinking, resolvedTasks[index].agent, settings, dispatchDefaults),
+				const taskSelections = params.tasks.map((t, index) =>
+					resolveDelegateSelection(t.model, t.thinking, resolvedTasks[index].agent, settings, dispatchDefaults),
 				);
 
 				// Initialize placeholder results
 				for (let i = 0; i < params.tasks.length; i++) {
 					allResults[i] = {
 						agent: params.tasks[i].agent,
-						agentSource: "unknown",
+						agentSource: resolvedTasks[i].agent?.source ?? "unknown",
 						task: params.tasks[i].task,
 						status: "pending",
 						exitCode: null,
 						messages: [],
 						stderr: "",
-						...(taskThinkings[i] !== undefined ? { thinkingLevel: taskThinkings[i] } : {}),
+						...selectionFields(taskSelections[i]),
 						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 					};
 				}
@@ -2186,7 +2261,7 @@ export default function (pi: ExtensionAPI) {
 						},
 						makeDetails("parallel"),
 						guardDispatch,
-						{ model: t.model, thinkingLevel: taskThinkings[index] },
+						{ ...taskSelections[index], model: t.model },
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -2211,7 +2286,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (params.agent && params.task && resolvedSingle) {
-				const singleThinking = delegateThinking(
+				const singleSelection = resolveDelegateSelection(
 					params.model,
 					params.thinking,
 					resolvedSingle.agent,
@@ -2230,7 +2305,7 @@ export default function (pi: ExtensionAPI) {
 					onUpdate,
 					makeDetails("single"),
 					guardDispatch,
-					{ model: params.model, thinkingLevel: singleThinking },
+					{ ...singleSelection, model: params.model },
 				);
 				const isError = isFailedResult(result);
 				if (isError) {
@@ -2253,47 +2328,145 @@ export default function (pi: ExtensionAPI) {
 			};
 		},
 
-		renderCall(args, theme, _context) {
-			const scope: AgentScope = args.agentScope ?? "user";
-			if (args.chain && args.chain.length > 0) {
+		renderCall(args, theme, context) {
+			const scopeRaw = args.agentScope;
+			const scope: AgentScope = scopeRaw === "user" || scopeRaw === "project" || scopeRaw === "both" ? scopeRaw : "user";
+			const ctxObj = context as { cwd?: string; state?: Record<string, unknown> } | undefined;
+			const cwd = typeof ctxObj?.cwd === "string" && ctxObj.cwd ? ctxObj.cwd : agentListCwd ?? process.cwd();
+			let cache = ctxObj?.state?.subagentDiscoveries as Map<string, AgentDiscoveryResult> | undefined;
+			if (!cache) {
+				cache = new Map();
+				if (ctxObj?.state) ctxObj.state.subagentDiscoveries = cache;
+			}
+			const settings = pi.getSettings();
+			const callCwd = typeof args.cwd === "string" ? args.cwd : undefined;
+			const nonBlank = (value: unknown): string | undefined => {
+				if (typeof value !== "string") return undefined;
+				const trimmed = value.trim();
+				return trimmed || undefined;
+			};
+			const previewText = (value: unknown, max: number, fallback = ""): string => {
+				const text = typeof value === "string" ? value : "";
+				if (!text) return fallback;
+				return text.length > max ? `${text.slice(0, max)}...` : text;
+			};
+			const delegateLabel = (agentName: unknown, inlineModel: unknown, inlineThinking: unknown, itemCwd: unknown) => {
+				const name = nonBlank(agentName);
+				const model = nonBlank(inlineModel);
+				const thinking = model !== undefined && isThinkingLevel(inlineThinking) ? inlineThinking : undefined;
+				const resolved = name
+					? resolveAgent(cwd, scope, name, typeof itemCwd === "string" ? itemCwd : undefined, cache)
+					: undefined;
+				return formatModelLabel(resolveDelegateSelection(model, thinking, resolved?.agent, settings, session));
+			};
+
+			if (args.panel !== undefined) {
+				const panelName = typeof args.panel === "string" && args.panel ? args.panel : "...";
+				const preset =
+					typeof args.panel === "string" && args.panel
+						? cachedDiscovery(cwd, scope, undefined, cache).discovery.panels.find((p) => p.name === args.panel)
+						: undefined;
+				let text =
+					theme.fg("toolTitle", theme.bold("subagent ")) +
+					theme.fg("accent", `panel ${panelName}`) +
+					theme.fg("muted", ` [${scope}]`);
+				// shortcut: no (agent, model, thinking) dedupe in the call preview; mirror execute's dedupe if previews diverge
+				const rawPanelists: unknown[] = Array.isArray(args.panelists)
+					? args.panelists
+					: preset?.panelists ?? [];
+				const validPanelists = rawPanelists
+					.filter(
+						(item): item is Record<string, unknown> =>
+							typeof item === "object" &&
+							item !== null &&
+							!Array.isArray(item) &&
+							nonBlank((item as Record<string, unknown>).model) !== undefined,
+					)
+					.slice(0, 4);
+				for (const item of validPanelists) {
+					const pAgent = nonBlank(item.agent) ?? "panelist";
+					const pModel = nonBlank(item.model)!;
+					const pThinking = isThinkingLevel(item.thinking) ? item.thinking : undefined;
+					const pThinkingRes = resolveThinking(pThinking, true, pModel, settings, session.thinkingLevel);
+					const pLabel = formatModelLabel({ model: pModel, ...pThinkingRes });
+					text += `\n  ${theme.fg("accent", pAgent)}${theme.fg("muted", ` · ${pLabel}`)}`;
+				}
+				const selectedJudge = args.judge !== undefined ? args.judge : preset?.judge;
+				if (selectedJudge === null) {
+					text += `\n  ${theme.fg("muted", "judge: none")}`;
+				} else {
+					const jEntry =
+						selectedJudge && typeof selectedJudge === "object" && !Array.isArray(selectedJudge)
+							? (selectedJudge as Record<string, unknown>)
+							: {};
+					const jAgent = nonBlank(jEntry.agent) ?? preset?.judge?.agent ?? "judge";
+					const jConfigured = configuredAgent(
+						cachedDiscovery(cwd, "user", callCwd, cache).discovery,
+						jAgent,
+					);
+					const jInlineModel = nonBlank(jEntry.model);
+					const jInlineThinking =
+						jInlineModel !== undefined && isThinkingLevel(jEntry.thinking) ? jEntry.thinking : undefined;
+					const jSel = resolveJudgeSelection(
+						jInlineModel,
+						jInlineThinking,
+						preset?.judge ?? undefined,
+						jConfigured,
+						settings,
+						session,
+					);
+					text += `\n  ${theme.fg("muted", `judge: ${formatJudgeLabel(jSel)}`)}`;
+				}
+				text += `\n  ${theme.fg("dim", previewText(args.task, 60, "..."))}`;
+				return new Text(text, 0, 0);
+			}
+
+			if (Array.isArray(args.chain) && args.chain.length > 0) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
 					theme.fg("accent", `chain (${args.chain.length} steps)`) +
 					theme.fg("muted", ` [${scope}]`);
 				for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
-					const step = args.chain[i];
+					const step = args.chain[i] as Record<string, unknown> | undefined;
+					const stepAgent = typeof step?.agent === "string" && step.agent ? step.agent : "...";
+					const stepTask = typeof step?.task === "string" ? step.task : "";
 					// Clean up {previous} placeholder for display
-					const cleanTask = step.task.replace(/\{previous\}/g, "").trim();
-					const preview = cleanTask.length > 40 ? `${cleanTask.slice(0, 40)}...` : cleanTask;
+					const preview = previewText(stepTask.replace(/\{previous\}/g, "").trim(), 40);
+					const label = delegateLabel(step?.agent, step?.model, step?.thinking, step?.cwd);
 					text +=
 						"\n  " +
 						theme.fg("muted", `${i + 1}.`) +
 						" " +
-						theme.fg("accent", step.agent) +
+						theme.fg("accent", stepAgent) +
+						theme.fg("muted", ` · ${label}`) +
 						theme.fg("dim", ` ${preview}`);
 				}
 				if (args.chain.length > 3) text += `\n  ${theme.fg("muted", `... +${args.chain.length - 3} more`)}`;
 				return new Text(text, 0, 0);
 			}
-			if (args.tasks && args.tasks.length > 0) {
+			if (Array.isArray(args.tasks) && args.tasks.length > 0) {
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
 					theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
 					theme.fg("muted", ` [${scope}]`);
-				for (const t of args.tasks.slice(0, 3)) {
-					const preview = t.task.length > 40 ? `${t.task.slice(0, 40)}...` : t.task;
-					text += `\n  ${theme.fg("accent", t.agent)}${theme.fg("dim", ` ${preview}`)}`;
+				for (const rawTaskItem of args.tasks.slice(0, 3)) {
+					const t = rawTaskItem as Record<string, unknown> | undefined;
+					const tAgent = typeof t?.agent === "string" && t.agent ? t.agent : "...";
+					const preview = previewText(t?.task, 40);
+					const label = delegateLabel(t?.agent, t?.model, t?.thinking, t?.cwd);
+					text += `\n  ${theme.fg("accent", tAgent)}${theme.fg("muted", ` · ${label}`)}${theme.fg("dim", ` ${preview}`)}`;
 				}
 				if (args.tasks.length > 3) text += `\n  ${theme.fg("muted", `... +${args.tasks.length - 3} more`)}`;
 				return new Text(text, 0, 0);
 			}
-			const agentName = args.agent || "...";
-			const preview = args.task ? (args.task.length > 60 ? `${args.task.slice(0, 60)}...` : args.task) : "...";
+			const agentName = typeof args.agent === "string" && args.agent ? args.agent : "...";
+			const label = delegateLabel(args.agent, args.model, args.thinking, callCwd);
 			let text =
 				theme.fg("toolTitle", theme.bold("subagent ")) +
 				theme.fg("accent", agentName) +
-				theme.fg("muted", ` [${scope}]`);
-			text += `\n  ${theme.fg("dim", preview)}`;
+				theme.fg("muted", ` [${scope}]`) +
+				theme.fg("muted", ` · ${label}`);
+			text += `\n  ${theme.fg("dim", previewText(args.task, 60, "..."))}`;
 			return new Text(text, 0, 0);
 		},
 
@@ -2305,6 +2478,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const mdTheme = getMarkdownTheme();
+			const modelLabel = (r: SingleResult) => theme.fg("muted", ` · ${formatModelLabel(r)}`);
 
 			const renderDisplayItems = (items: DisplayItem[], limit?: number) => {
 				const toShow = limit ? items.slice(-limit) : items;
@@ -2501,7 +2675,7 @@ export default function (pi: ExtensionAPI) {
 
 				if (expanded) {
 					const container = new Container();
-					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}${modelLabel(r)}`;
 					if (isRunning) header += ` ${theme.fg("warning", `[${r.status}]`)}`;
 					else if (isError) header += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
 					container.addChild(new Text(header, 0, 0));
@@ -2529,7 +2703,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 					}
-					const usageStr = formatUsageStats(r.usage, r.model, r.thinkingLevel);
+					const usageStr = formatUsageStats(r.usage);
 					if (usageStr) {
 						container.addChild(new Spacer(1));
 						container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
@@ -2537,7 +2711,7 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}${modelLabel(r)}`;
 				if (isRunning) text += ` ${theme.fg("warning", `[${r.status}]`)}`;
 				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
 				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
@@ -2551,7 +2725,7 @@ export default function (pi: ExtensionAPI) {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
 					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				}
-				const usageStr = formatUsageStats(r.usage, r.model, r.thinkingLevel);
+				const usageStr = formatUsageStats(r.usage);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
 				return new Text(text, 0, 0);
 			}
@@ -2587,7 +2761,7 @@ export default function (pi: ExtensionAPI) {
 						container.addChild(new Spacer(1));
 						container.addChild(
 							new Text(
-								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
+								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)}${modelLabel(r)} ${rIcon}`,
 								0,
 								0,
 							),
@@ -2614,7 +2788,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const stepUsage = formatUsageStats(r.usage, r.model, r.thinkingLevel);
+						const stepUsage = formatUsageStats(r.usage);
 						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
 					}
 
@@ -2634,7 +2808,7 @@ export default function (pi: ExtensionAPI) {
 					theme.fg("accent", `${successCount}/${details.results.length} steps`);
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
-					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)}${modelLabel(r)} ${rIcon}`;
 					text += `\n${collapsedBody(r)}`;
 				}
 				const usageStr = formatUsageStats(aggregateUsage(details.results.map((r) => r.usage)));
@@ -2658,7 +2832,7 @@ export default function (pi: ExtensionAPI) {
 					? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`
 					: `${successCount}/${details.results.length} tasks`;
 
-				if (expanded && !isRunning) {
+				if (expanded) {
 					const container = new Container();
 					container.addChild(
 						new Text(
@@ -2675,7 +2849,7 @@ export default function (pi: ExtensionAPI) {
 
 						container.addChild(new Spacer(1));
 						container.addChild(
-							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
+							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)}${modelLabel(r)} ${rIcon}`, 0, 0),
 						);
 						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
 						addDiagnostics(container, r);
@@ -2699,7 +2873,7 @@ export default function (pi: ExtensionAPI) {
 							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
 						}
 
-						const taskUsage = formatUsageStats(r.usage, r.model, r.thinkingLevel);
+						const taskUsage = formatUsageStats(r.usage);
 						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
 					}
 
@@ -2711,18 +2885,18 @@ export default function (pi: ExtensionAPI) {
 					return container;
 				}
 
-				// Collapsed view (or still running)
+				// Collapsed view
 				let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
-					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)}${modelLabel(r)} ${rIcon}`;
 					text += `\n${collapsedBody(r)}`;
 				}
 				if (!isRunning) {
 					const usageStr = formatUsageStats(aggregateUsage(details.results.map((r) => r.usage)));
 					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 				}
-				if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 				return new Text(text, 0, 0);
 			}
 

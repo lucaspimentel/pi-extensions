@@ -606,7 +606,11 @@ test("panel spawns N panelists then the judge with effective models, fixed tools
 
 			assert.equal(result.details?.mode, "panel");
 			const details = result.details as any;
-			assert.deepEqual(details.panel, { name: "pair", panelists: [{ agent: "panelist", model: "p/a" }, { agent: "panelist", model: "p/org/b" }], judge: { agent: "judge", model: "p/judge" } });
+			assert.deepEqual(details.panel, {
+				name: "pair",
+				panelists: [{ agent: "panelist", model: "p/a" }, { agent: "panelist", model: "p/org/b" }],
+				judge: { agent: "judge", model: "p/judge", thinkingLevel: "high", thinkingInherited: true },
+			});
 			assert.equal(details.results.length, 2);
 			assert.equal(details.results[0].model, "p/a", "effective requested label wins over the reported model");
 			assert.equal(details.results[0].output, longOutput);
@@ -618,11 +622,11 @@ test("panel spawns N panelists then the judge with effective models, fixed tools
 			assert.equal(details.judge.model, "p/judge");
 			assert.deepEqual(details.notices, []);
 			const text = result.content[0].text;
-			assert.ok(text.startsWith("Panel pair (2 models; judge: p/judge (high))\n"), text);
+			assert.ok(text.startsWith("Panel pair (2 models; judge: p/judge (high, inherited))\n"), text);
 			assert.ok(text.includes("judge merge"));
 			assert.ok(text.includes("- p/a (low): 1 turn ↑1 ↓1 $0.0001"));
-			assert.ok(text.includes("- p/org/b (high): 1 turn ↑1 ↓1 $0.0001"));
-			assert.ok(text.includes("- judge p/judge (high): 1 turn ↑1 ↓1 $0.0001"));
+			assert.ok(text.includes("- p/org/b (high, inherited): 1 turn ↑1 ↓1 $0.0001"));
+			assert.ok(text.includes("- judge p/judge (high, inherited): 1 turn ↑1 ↓1 $0.0001"));
 			assert.ok(text.includes("Total: 3 turns ↑3 ↓3 $0.0003"));
 			const totalLine = text.split("\n").find((line) => line.startsWith("Total: "))!;
 			assert.equal(/ctx:\d/.test(totalLine), false, "context tokens are never summed into the total");
@@ -692,7 +696,11 @@ test("judge metadata precedence is inline, preset, configured override, session 
 				const before = recording.spawns.length;
 				const result = await runSubagent(h, cwd, { panel: "pair", task: "x", judge: inline }, { model: { provider: "session", id: "id" } });
 				assert.equal(result.isError, false);
-				assert.deepEqual((result.details?.panel as any).judge, { agent: expectedAgent, model: expectedModel });
+				assert.deepEqual((result.details?.panel as any).judge, {
+					agent: expectedAgent,
+					model: expectedModel,
+					...(expectedModel === "session/id" ? { modelInherited: true } : {}),
+				});
 				const judgeSpawn = recording.spawns.slice(before).find(isJudgeSpawn);
 				assert.ok(judgeSpawn, `judge spawned for ${expectedModel}`);
 				assert.equal(flag(judgeSpawn.args, "--model"), expectedModel);
@@ -1617,6 +1625,13 @@ function renderPanel(h: Harness, result: unknown, options: { expanded: boolean; 
 		renderTheme,
 		{},
 	);
+	return (component.render(width) as string[]).map((line) => stripAnsi(line).trimEnd());
+}
+
+function renderCallLines(h: Harness, args: unknown, context: Record<string, unknown> = {}, width = 160): string[] {
+	const tool = h.tools.get("subagent");
+	assert.ok(tool?.renderCall, "subagent renderCall is registered");
+	const component = tool.renderCall!(args as any, renderTheme, context as any);
 	return (component.render(width) as string[]).map((line) => stripAnsi(line).trimEnd());
 }
 
@@ -2566,7 +2581,12 @@ test("panelist and judge thinking precedence across inline, preset, agents, mode
 			assert.equal(flag(pA2.args, "--thinking"), "medium");
 			assert.equal(flag(jA.args, "--model"), "p/preset-j");
 			assert.equal(flag(jA.args, "--thinking"), "high");
-			assert.deepEqual((runA.details?.panel as any).judge, { agent: "judge-review", model: "p/preset-j", thinking: "high" });
+			assert.deepEqual((runA.details?.panel as any).judge, {
+				agent: "judge-review",
+				model: "p/preset-j",
+				thinking: "high",
+				thinkingLevel: "high",
+			});
 
 			// B. Inline judge: { model: "p/inline-j" } without thinking resets preset judge.thinking -> reads modelThinkingLevels["p/inline-j"] ("minimal").
 			const runB = await runSubagent(
@@ -2656,7 +2676,7 @@ test("thinking-distinct panel seats disambiguate in judge input, content, notice
 			for (const expectedLabel of [
 				"p/shared (reviewer, off)",
 				"p/shared (reviewer, high)",
-				"p/shared (researcher, medium)",
+				"p/shared (researcher, medium, inherited)",
 			]) {
 				assert.ok(text.includes(expectedLabel), `content contains ${expectedLabel}\n${text}`);
 				assert.ok(text.includes(`[${expectedLabel}]`), `fallback heading contains ${expectedLabel}`);
@@ -2664,7 +2684,7 @@ test("thinking-distinct panel seats disambiguate in judge input, content, notice
 			const runningCollapsed = renderPanel(h, updates[0], { expanded: false, isPartial: true }).join("\n");
 			assert.ok(runningCollapsed.includes("p/shared (reviewer, off)"), runningCollapsed);
 			assert.ok(runningCollapsed.includes("p/shared (reviewer, high)"), runningCollapsed);
-			assert.ok(runningCollapsed.includes("p/shared (researcher, medium)"), runningCollapsed);
+			assert.ok(runningCollapsed.includes("p/shared (researcher, medium, inherited)"), runningCollapsed);
 
 			// Guard refusal preserves thinkingLevel on unstarted results so labels stay stable.
 			configure(agentDir, {
@@ -2727,23 +2747,27 @@ test("panelistLabels falls back to #1/#2 ordinals when rendered seats collide id
 	assert.ok(expanded.includes("[accent]p/shared (high) #2"), expanded);
 });
 
-test("single, chain, and parallel output render model (thinking) including off, effective session level, and inherit", async () => {
+test("model labels in result headers for single, chain, and parallel modes", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
 		configure(agentDir, { agents: { scout: { model: "p/scout", thinking: "off" } } });
 		const h = makeHarness({ guard: true, tools: ["read"] });
 		const recording = installControlledSpawn();
 		try {
-			// Single mode with pinned thinking "off"
+			// Single mode with pinned model + thinking "off": header shows label, usage line does not repeat model.
 			const singlePromise = runSubagent(h, cwd, { agent: "scout", task: "one" });
 			await waitFor(() => recording.spawns.length === 1);
 			emitAnswer(recording.spawns[0], "done", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
 			const singleResult = await singlePromise;
+			assert.equal("modelInherited" in singleResult.details!.results[0], false);
+			assert.equal("thinkingInherited" in singleResult.details!.results[0], false);
 			for (const expanded of [false, true]) {
-				const rendered = renderPanel(h, singleResult, { expanded }).join("\n");
-				assert.ok(rendered.includes("p/scout (off)"), `single expanded=${expanded}: ${rendered}`);
+				const lines = renderPanel(h, singleResult, { expanded });
+				assert.ok(lines[0].includes("scout[muted] (bundled)[muted] · p/scout (off)"), `single expanded=${expanded}: ${lines[0]}`);
+				const usageLine = lines.find((line) => line.includes("1 turn"));
+				assert.ok(usageLine && !usageLine.includes("p/scout"), `usage line omits model: ${usageLine}`);
 			}
 
-			// Parallel mode: one child uses effective session thinking ("high"), one falls back to "inherit"
+			// Parallel mode: unpinned worker inherits both session model and session thinking ("high"), shown in collapsed and expanded headers.
 			const p1 = h.tools.get("subagent")!.execute(
 				"id1",
 				{ tasks: [{ agent: "worker", task: "t1" }] },
@@ -2754,9 +2778,14 @@ test("single, chain, and parallel output render model (thinking) including off, 
 			await waitFor(() => recording.spawns.length === 2);
 			emitAnswer(recording.spawns[1], "w1", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
 			const r1 = await p1;
-			assert.ok(renderPanel(h, r1, { expanded: true }).join("\n").includes("session/m (high)"));
+			assert.equal((r1.details as any).results[0].modelInherited, true);
+			assert.equal((r1.details as any).results[0].thinkingInherited, true);
+			for (const expanded of [false, true]) {
+				const rendered = renderPanel(h, r1, { expanded }).join("\n");
+				assert.ok(rendered.includes("─── [accent]worker[muted] · session/m (inherited) (high, inherited)"), rendered);
+			}
 
-			// Chain mode with undefined session thinking -> "inherit"
+			// Chain mode with undefined session thinking -> "inherit" in both collapsed and expanded headers.
 			const c1 = h.tools.get("subagent")!.execute(
 				"id2",
 				{ chain: [{ agent: "worker", task: "c1" }] },
@@ -2767,10 +2796,218 @@ test("single, chain, and parallel output render model (thinking) including off, 
 			await waitFor(() => recording.spawns.length === 3);
 			emitAnswer(recording.spawns[2], "c1 out", { input: 1, output: 1, totalTokens: 2, cost: { total: 0.0001 } });
 			const cr1 = await c1;
-			assert.ok(renderPanel(h, cr1, { expanded: true }).join("\n").includes("session/m (inherit)"));
+			assert.equal((cr1.details as any).results[0].modelInherited, true);
+			assert.equal("thinkingInherited" in (cr1.details as any).results[0], false);
+			for (const expanded of [false, true]) {
+				const rendered = renderPanel(h, cr1, { expanded }).join("\n");
+				assert.ok(rendered.includes("Step 1: [accent]worker[muted] · session/m (inherited) (inherit)"), rendered);
+			}
 		} finally {
 			recording.restore();
 		}
+	});
+});
+
+test("parallel placeholders pre-fill model/source and expanded view honors running state", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness({ guard: true, tools: ["read"] });
+		const updates: any[] = [];
+		const recording = installControlledSpawn();
+		try {
+			const tasks = Array.from({ length: 5 }, (_, i) => ({ agent: "worker", task: `t${i}` }));
+			const promise = h.tools.get("subagent")!.execute(
+				"id",
+				{ tasks },
+				undefined,
+				(partial: any) => updates.push(partial),
+				toolCtx(cwd, { model: { provider: "session", id: "m" } }),
+			);
+			await waitFor(() => recording.spawns.length === 4);
+			emitAnswer(recording.spawns[0], "first done");
+			await waitFor(() => updates.some((u) => (u.details as any).results[4]?.status === "pending"));
+			const runningUpdate = updates.find((u) => (u.details as any).results[4]?.status === "pending");
+			const pendingSlot = runningUpdate.details.results[4];
+			assert.equal(pendingSlot.model, "session/m");
+			assert.equal(pendingSlot.modelInherited, true);
+			assert.equal(pendingSlot.agentSource, "bundled");
+			const runningExpanded = renderPanel(h, runningUpdate, { expanded: true, isPartial: true }).join("\n");
+			assert.ok(
+				runningExpanded.includes("─── [accent]worker[muted] · session/m (inherited) (inherit) [warning]⏳"),
+				runningExpanded,
+			);
+			await waitFor(() => recording.spawns.length === 5);
+			for (let i = 1; i < 5; i++) emitAnswer(recording.spawns[i], `done ${i}`);
+			await promise;
+		} finally {
+			recording.restore();
+		}
+	});
+});
+
+test("modelThinkingLevels counts as configured rather than inherited", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness({ guard: true, tools: ["read"], settings: { modelThinkingLevels: { "p/x": "low" } } });
+		const recording = installControlledSpawn();
+		try {
+			const promise = runSubagent(h, cwd, { agent: "worker", task: "x", model: "p/x" }, { thinkingLevel: "high" });
+			await waitFor(() => recording.spawns.length === 1);
+			emitAnswer(recording.spawns[0], "ok");
+			const result = await promise;
+			assert.equal(result.details!.results[0].thinkingLevel, "low");
+			assert.equal("thinkingInherited" in result.details!.results[0], false);
+			const rendered = renderPanel(h, result, { expanded: false }).join("\n");
+			assert.ok(rendered.includes("p/x (low)"), rendered);
+			assert.equal(rendered.includes("inherited"), false, rendered);
+		} finally {
+			recording.restore();
+		}
+	});
+});
+
+test("inherited judge label is shown before and after the judge runs", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		configure(agentDir, { panels: { pair: { panelists: [{ model: "p/a" }] } } });
+		const h = makeHarness({ guard: true, tools: ["read"] });
+		const updates: any[] = [];
+		const recording = installControlledSpawn();
+		try {
+			const promise = h.tools.get("subagent")!.execute(
+				"id",
+				{ panel: "pair", task: "t" },
+				undefined,
+				(partial: any) => updates.push(partial),
+				toolCtx(cwd, { model: { provider: "p", id: "session" }, thinkingLevel: "xhigh" }),
+			) as Promise<any>;
+			await waitFor(() => recording.spawns.length === 1);
+			const runningHeader = renderPanel(h, updates[0], { expanded: false, isPartial: true })[0];
+			assert.ok(runningHeader.includes("judge: p/session (inherited) (xhigh, inherited)"), runningHeader);
+			emitAnswer(recording.spawns[0], "panelist");
+			await waitFor(() => recording.spawns.length === 2);
+			emitAnswer(recording.spawns[1], "merged");
+			const result = await promise;
+			assert.ok(result.content[0].text.includes("judge: p/session (inherited) (xhigh, inherited)"), result.content[0].text);
+			assert.equal(result.details.judge.model, "p/session");
+			assert.equal(result.details.judge.modelInherited, true);
+			assert.equal(result.details.judge.thinkingLevel, "xhigh");
+			assert.equal(result.details.judge.thinkingInherited, true);
+		} finally {
+			recording.restore();
+		}
+	});
+});
+
+test("renderCall resolves defaults across single, chain, parallel, panel, session changes, scope, and partial args", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		configure(agentDir, {
+			agents: { scout: { model: "p/scout", thinking: "off" } },
+			panels: {
+				pa: {
+					panelists: [{ agent: "reviewer", model: "p/a" }, { agent: "researcher", model: "p/b", thinking: "low" }],
+					judge: { agent: "judge-review" },
+				},
+				nojudge: {
+					panelists: [{ model: "p/a" }],
+					judge: null,
+				},
+			},
+		});
+		const projectAgents = path.join(cwd, ".pi", "agents");
+		fs.mkdirSync(projectAgents, { recursive: true });
+		fs.writeFileSync(
+			path.join(projectAgents, "local.md"),
+			"---\nname: local\ndescription: project agent\nmodel: p/proj\n---\nPrompt\n",
+		);
+
+		const h = makeHarness({ guard: true, tools: ["read"], settings: { modelThinkingLevels: { "p/a": "minimal" } } });
+		await h.handlers.session_start[0](
+			{ type: "session_start" },
+			toolCtx(cwd, { model: { provider: "session", id: "m" }, thinkingLevel: "high" }),
+		);
+
+		assert.deepEqual(renderCallLines(h, { agent: "scout", task: "locate files" }, { cwd, state: {} }), [
+			"[toolTitle][bold]subagent [accent]scout[muted] [user][muted] · p/scout (off)",
+			"  [dim]locate files",
+		]);
+		assert.equal(
+			renderCallLines(h, { agent: "worker", task: "do work" }, { cwd, state: {} })[0],
+			"[toolTitle][bold]subagent [accent]worker[muted] [user][muted] · session/m (inherited) (high, inherited)",
+		);
+
+		await h.handlers.model_select[0]({ type: "model_select", model: { provider: "q", id: "n" } }, toolCtx(cwd));
+		await h.handlers.thinking_level_select[0]({ type: "thinking_level_select", level: "low" }, toolCtx(cwd));
+		assert.equal(
+			renderCallLines(h, { agent: "worker", task: "after select" }, { cwd, state: {} })[0],
+			"[toolTitle][bold]subagent [accent]worker[muted] [user][muted] · q/n (inherited) (low, inherited)",
+		);
+
+		const chainLines = renderCallLines(
+			h,
+			{
+				chain: [
+					{ agent: "scout", task: "step 1" },
+					{ agent: "worker", task: "step 2 {previous}" },
+					{ agent: "planner", task: "step 3", model: "p/plan", thinking: "medium" },
+					{ agent: "reviewer", task: "step 4" },
+				],
+			},
+			{ cwd, state: {} },
+		);
+		assert.deepEqual(chainLines, [
+			"[toolTitle][bold]subagent [accent]chain (4 steps)[muted] [user]",
+			"  [muted]1. [accent]scout[muted] · p/scout (off)[dim] step 1",
+			"  [muted]2. [accent]worker[muted] · q/n (inherited) (low, inherited)[dim] step 2",
+			"  [muted]3. [accent]planner[muted] · p/plan (medium)[dim] step 3",
+			"  [muted]... +1 more",
+		]);
+
+		const parallelLines = renderCallLines(
+			h,
+			{
+				tasks: [
+					{ agent: "scout", task: "a" },
+					{ agent: "worker", task: "b" },
+				],
+			},
+			{ cwd, state: {} },
+		);
+		assert.deepEqual(parallelLines, [
+			"[toolTitle][bold]subagent [accent]parallel (2 tasks)[muted] [user]",
+			"  [accent]scout[muted] · p/scout (off)[dim] a",
+			"  [accent]worker[muted] · q/n (inherited) (low, inherited)[dim] b",
+		]);
+
+		assert.equal(
+			renderCallLines(h, { agent: "local", task: "scope check", agentScope: "both" }, { cwd, state: {} })[0],
+			"[toolTitle][bold]subagent [accent]local[muted] [both][muted] · p/proj (low, inherited)",
+		);
+		assert.equal(
+			renderCallLines(h, { agent: "local", task: "scope check" }, { cwd, state: {} })[0],
+			"[toolTitle][bold]subagent [accent]local[muted] [user][muted] · q/n (inherited) (low, inherited)",
+		);
+
+		assert.deepEqual(renderCallLines(h, { panel: "pa", task: "review it" }, { cwd, state: {} }), [
+			"[toolTitle][bold]subagent [accent]panel pa[muted] [user]",
+			"  [accent]reviewer[muted] · p/a (minimal)",
+			"  [accent]researcher[muted] · p/b (low)",
+			"  [muted]judge: q/n (inherited) (low, inherited)",
+			"  [dim]review it",
+		]);
+		assert.deepEqual(renderCallLines(h, { panel: "nojudge", task: "ask it" }, { cwd, state: {} }), [
+			"[toolTitle][bold]subagent [accent]panel nojudge[muted] [user]",
+			"  [accent]panelist[muted] · p/a (minimal)",
+			"  [muted]judge: none",
+			"  [dim]ask it",
+		]);
+
+		// Partial / unknown panel and empty context render without throwing.
+		assert.doesNotThrow(() => {
+			const missing = renderCallLines(h, { panel: "nope" }, { cwd, state: {} });
+			assert.ok(missing[0].includes("panel nope"));
+			const noTask = renderCallLines(h, { panel: "pa" }, { cwd, state: {} });
+			assert.ok(noTask.at(-1)!.includes("..."));
+			const bare = renderCallLines(h, { agent: "scout", task: "x" }, {});
+			assert.ok(bare[0].includes("subagent"));
+		});
 	});
 });
 

@@ -53,6 +53,26 @@ with `(agent, thinking)` or `#N`), single/chain/parallel usage lines show
 `model (thinking)`, and `subagent_list` reports `thinking` (`string | null`)
 on agents, panelists, and judge.
 
+Addition (2026-12-07; see "Display" and "Merge contract"): supersedes the
+label-placement and `single`/`chain`/`parallel` usage-line wording in the
+2026-12-04 addition above. Model and thinking labels use `formatModelLabel`
+(`<model>[ (inherited)] (<thinking|inherit>[, inherited])`; `settings.modelThinkingLevels`
+counts as configured, not inherited; `unknown` for missing delegate models and
+`session model` for unresolved judges), with `modelInherited`/`thinkingInherited`
+stored on results when inherited from the parent session (historical results
+without those flags stay unmarked). `details.panel.judge` carries the judge's
+resolved `thinkingLevel` and provenance fields before the judge spawns.
+`renderCall` resolves effective defaults against tracked session state
+(`session_start`, `before_agent_start`, `model_select`, `thinking_level_select`)
+across all four modes (including `panel`, listing up to 4 panelists and the
+judge line). `renderResult` places the label in every `single`, `chain`, and
+`parallel` header across running, collapsed, and expanded views (pre-filling
+pending `parallel` placeholders and honoring `expanded` while parallel tasks
+run), leaving `formatUsageStats` to stats only; `panelistLabels` and
+`formatJudgeLabel` share the inline `(inherited)` tags across TUI and
+`formatPanelContent`, while `buildPanelistBlock`'s `thinking:` line in the judge
+input remains unchanged (`<level|inherit>`).
+
 Everything lands in `extensions/subagent/`. The standalone `model-panel`
 extension is explicitly deferred, not cancelled: see "Deferred".
 
@@ -563,9 +583,12 @@ Result shape:
   attempts and noting the retry, with the failure reason when no merge was
   produced; and a `Total:` across every panelist and every judge attempt.
   Context tokens are never summed, so the total has no `ctx:` field.
-- Panelist labels use the full effective requested model ID. When different
-  agents share that ID, every seat with it is qualified as `model (agent)` in
-  fallback sections, usage/failure lines, notices, and running/expanded UI.
+- Panelist labels use the full effective requested model ID and resolved thinking
+  level via `formatModelLabel` (`<model> (<thinking>)`, marking inherited
+  thinking inline as `(<level>, inherited)`). When different agents share that
+  ID, every seat with it is qualified as `model (agent, thinking)` (e.g.
+  `model (agent, high, inherited)`) in fallback sections, usage/failure lines,
+  notices, and running/expanded UI, with `#N` fallback if seats remain identical.
   Unique models keep their labels. The full configured seat list is present
   from the first update and is used for labeling even after failures, so labels
   remain stable; raw model IDs in details and judge input are unchanged.
@@ -680,6 +703,20 @@ tool or produce a tool result, so `/panel` ships as a prompt template.
   partial output under a `merge-aborted` notice.
 
 ## Display
+
+Both `renderCall` and `renderResult` show model and thinking labels across every
+mode (`<model>[ (inherited)] (<thinking|inherit>[, inherited])`):
+
+- `renderCall` resolves effective defaults from agent config, `subagent.json`,
+  and tracked session state (`session_start`, `before_agent_start`,
+  `model_select`, `thinking_level_select`), displaying `· <label>` on `single`
+  headers, per-step/task lines in `chain`/`parallel` (first 3 items), and all
+  panelists (up to 4) plus `judge: <label>` (or `judge: none`) in `panel`.
+- In `renderResult`, `single`, `chain`, and `parallel` place `· <label>` in
+  every header across running, collapsed, and expanded views (pre-filling
+  `model`, `agentSource`, and provenance on pending `parallel` placeholders and
+  honoring `expanded` while parallel tasks run), while usage lines report stats
+  only.
 
 The panel tool row mirrors the other modes. While the panel runs, the
 collapsed row is derived from `details`, never from the model-facing content: a

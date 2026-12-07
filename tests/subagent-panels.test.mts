@@ -21,8 +21,10 @@ import {
 	buildPanelJudgeInput,
 	buildPanelistBlock,
 	buildToolCallSummary,
+	formatModelLabel,
 	PER_TASK_OUTPUT_CAP,
 	truncateTaskOutput,
+	type ModelSelection,
 	type PanelReviewInput,
 } from "../extensions/subagent/panel.ts";
 
@@ -943,3 +945,32 @@ test("configuredAgents exposes accepted configuration overrides only, never fron
 	assert.equal(result.agents.find((a) => a.name === "judge")?.thinking, "medium");
 	assert.equal(result.agents.find((a) => a.name === "worker")?.model, undefined);
 }));
+
+test("formatModelLabel formats pinned, inherited, unset, off, missing, and qualified labels", () => {
+	const cases: Array<[ModelSelection, { missingModel?: string; qualifier?: string } | undefined, string]> = [
+		[{ model: "p/m", thinkingLevel: "high" }, undefined, "p/m (high)"],
+		[{ model: "p/m", thinkingLevel: "high", thinkingInherited: true }, undefined, "p/m (high, inherited)"],
+		[{ model: "p/m", modelInherited: true, thinkingLevel: "high" }, undefined, "p/m (inherited) (high)"],
+		[
+			{ model: "p/m", modelInherited: true, thinkingLevel: "high", thinkingInherited: true },
+			undefined,
+			"p/m (inherited) (high, inherited)",
+		],
+		[{ model: "p/m" }, undefined, "p/m (inherit)"],
+		[{ model: "p/m", thinkingInherited: true }, undefined, "p/m (inherit)"],
+		[{ model: "p/m", thinkingLevel: "off" }, undefined, "p/m (off)"],
+		[{ model: "p/m", thinkingLevel: "off", thinkingInherited: true }, undefined, "p/m (off, inherited)"],
+		[{ thinkingLevel: "high" }, undefined, "unknown (high)"],
+		[{ modelInherited: true, thinkingLevel: "high" }, undefined, "unknown (high)"],
+		[{ modelInherited: true, thinkingLevel: "high", thinkingInherited: true }, { missingModel: "session model" }, "session model (high, inherited)"],
+		[{ model: "p/shared", thinkingLevel: "high", thinkingInherited: true }, { qualifier: "reviewer" }, "p/shared (reviewer, high, inherited)"],
+		[
+			{ model: "p/shared", modelInherited: true, thinkingLevel: "high", thinkingInherited: true },
+			{ qualifier: "reviewer" },
+			"p/shared (inherited) (reviewer, high, inherited)",
+		],
+	];
+	for (const [sel, opts, expected] of cases) {
+		assert.equal(formatModelLabel(sel, opts), expected);
+	}
+});

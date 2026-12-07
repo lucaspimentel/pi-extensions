@@ -46,7 +46,12 @@ where this fork diverges.
   `medium`, `high`, `xhigh`, and `max`. Resolved thinking uses the winning
   layer's `thinking`, then `settings.modelThinkingLevels[model]` when the winning
   layer named a model, then the session's `thinkingLevel` (passed unconditionally
-  via `--thinking`, including for pinned agents).
+  via `--thinking`, including for pinned agents). In tool rendering, model and
+  thinking labels format as `<model> (<thinking>)` (with `unknown` when no
+  model resolved, or `session model` for an unresolved judge, and `inherit` when
+  thinking is unset), marking parent-session fallback inline as
+  `<model> (inherited)` and `(<level>, inherited)`. `settings.modelThinkingLevels`
+  counts as configured rather than inherited.
 - **Per-task agent resolution**: each single, chain, or parallel child resolves
   its agents from its own `cwd` (a relative `cwd` resolves from the session
   cwd), and each panelist entry resolves its agent from the panel's `cwd`. The
@@ -308,20 +313,30 @@ What a call does:
   summary under `results`, the judge with every attempt's raw output under
   `judge`, plus the effective panel config, the notices, and the uncapped merged
   text. Panelist records carry no `step`.
-- Display: the collapsed row reproduces the model-facing content with only its
-  metadata lines dimmed (the header, the notices, and the trailing usage block),
-  always ending with `(Ctrl+O to expand)`. Expanding shows the merged review
-  when there is one, then a section per panelist (mark, tool calls, error line
-  and answer, usage) and the judge with every attempt, then a `Total:`. A
-  running panel shows progress from details instead, with `⏳` for pending
-  sections and no expand hint. Panelist labels always show `model (thinking)`
-  (or `inherit` when unset), qualifying shared models with `model (agent, thinking)`
-  when agents differ and `#1`/`#2` ordinal fallback when seats remain identical
-  in fallback answers, usage/failure lines, notices, and running/expanded views;
-  judge headers and usage lines show `model (thinking)` too, and single/chain/parallel
-  usage lines show `model (thinking)` next to the model name. Labels use all
-  configured seats, including pending, failed, and refused ones, so attribution
-  does not change as the run progresses.
+- Display: `renderCall` resolves effective defaults against the active session
+  model/thinking and shows `<model> (<thinking>)` (with inline `inherited` tags)
+  in the call header for `single`, per-step/task lines for `chain`/`parallel`
+  (first 3 items), and all panelists (up to 4) plus `judge: <label>` for
+  `panel`. In `renderResult`, `single`, `chain`, and `parallel` show
+  `<model> (<thinking>)` in every header across running, collapsed, and
+  expanded views (pre-filling `model` on pending `parallel` placeholders and
+  honoring `expanded` while parallel tasks run), while usage lines show
+  turns/tokens/cost/context only. In `panel`, the collapsed finished row
+  reproduces the model-facing content with only its metadata lines dimmed (the
+  header, the notices, and the trailing usage block), always ending with
+  `(Ctrl+O to expand)`. Expanding shows the merged review when there is one,
+  then a section per panelist (mark, tool calls, error line and answer, usage)
+  and the judge with every attempt, then a `Total:`. A running panel shows
+  progress from details instead, with `⏳` for pending sections and no expand
+  hint. Panelist labels always show `model (thinking)` (or `inherit` when
+  unset, plus inline `inherited` tags when inherited from the parent session),
+  qualifying shared models with `model (agent, thinking)` (e.g.
+  `model (agent, high, inherited)`) when agents differ and `#1`/`#2` ordinal
+  fallback when seats remain identical in fallback answers, usage/failure lines,
+  notices, and running/expanded views; judge headers and usage lines show
+  `model (thinking)` too. Labels use all configured seats, including pending,
+  failed, and refused ones, so attribution does not change as the run
+  progresses.
 
 Tool availability is a runtime property, not a declaration. `resolveAgentTools`
 drops every declared name the dispatching session did not register, and only

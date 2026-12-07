@@ -27,6 +27,37 @@ export const TOOL_SUMMARY_ARGUMENT_CAP = 80;
  */
 export const TOOL_SUMMARY_ARGUMENT_TAIL_CAP = 50;
 
+/** Model and thinking selection plus whether either was inherited from the parent session. */
+export interface ModelSelection {
+	model?: string;
+	modelInherited?: boolean;
+	thinkingLevel?: ThinkingLevel;
+	thinkingInherited?: boolean;
+}
+
+/**
+ * Format `<modelPart> (<thinkingPart>)`, marking inherited model and thinking
+ * inline and keeping `off` intact. Ignores `modelInherited` when `model` is
+ * unset and avoids duplicating "inherited" when thinking is unset ("inherit").
+ */
+export function formatModelLabel(
+	sel: ModelSelection,
+	options: { missingModel?: string; qualifier?: string } = {},
+): string {
+	const modelBase = sel.model ?? options.missingModel ?? "unknown";
+	const modelPart = sel.model !== undefined && sel.modelInherited ? `${modelBase} (inherited)` : modelBase;
+	let thinkingPart: string;
+	if (sel.thinkingLevel === undefined) {
+		thinkingPart = "inherit";
+	} else if (sel.thinkingInherited) {
+		thinkingPart = `${sel.thinkingLevel}, inherited`;
+	} else {
+		thinkingPart = sel.thinkingLevel;
+	}
+	const inner = options.qualifier ? `${options.qualifier}, ${thinkingPart}` : thinkingPart;
+	return `${modelPart} (${inner})`;
+}
+
 /** One panelist's contribution to the judge input. */
 export interface PanelReviewInput {
 	model: string;
