@@ -364,7 +364,11 @@ Two internal judge agents exist, and a preset picks one with `judge.agent`:
   `## Findings` followed by `No issues were found.` and that coverage line. The
   panelists' `Critical` / `Warnings` / `Suggestions` headings map onto the four
   severities, and the merge regrades a finding whose heading contradicts its
-  stated impact.
+  stated impact. The review judge checks every CRITICAL or HIGH finding that
+  only one panelist reported against the code: a confirmed finding stays, a
+  different impact is regraded, a refuted one moves to `## Conflicts` attributed
+  to `judge`, and one that cannot be verified from code stays with a note saying
+  so.
 
 ## Choosing an agent
 

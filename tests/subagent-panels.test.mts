@@ -428,6 +428,9 @@ test("bundled panel agents have exact tools, resolved roles, and no model pin", 
 	for (const disambig of ["thinking:", "(thinking)", "(agent, thinking)", "#1", "#2"]) {
 		assert.ok(body.includes(disambig), `judge-review body mentions ${disambig}`);
 	}
+	for (const marker of ["only one panelist reported", "only one panelist completed", "judge inspection of", "could not be verified from code", "none remains in `## Findings`"]) {
+		assert.ok(body.includes(marker), `judge-review body names verification rule ${marker}`);
+	}
 	const judgeBody = judge.systemPrompt;
 	for (const disambig of ["thinking:", "(thinking)", "(agent, thinking)", "#1", "#2"]) {
 		assert.ok(judgeBody.includes(disambig), `judge body mentions ${disambig}`);

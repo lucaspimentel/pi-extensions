@@ -73,6 +73,16 @@ run), leaving `formatUsageStats` to stats only; `panelistLabels` and
 `formatPanelContent`, while `buildPanelistBlock`'s `thinking:` line in the judge
 input remains unchanged (`<level|inherit>`).
 
+Addition (2026-12-07; see "Merge contract"): `judge-review` now verifies,
+against the code with its reading tools, every CRITICAL or HIGH finding that
+only one panelist reported, including single-survivor and single-seat panels. A
+confirmed finding stays in `## Findings` untagged; a finding confirmed with a
+different impact is regraded; a refuted finding moves to `## Conflicts`
+attributed to `judge` (with `## Findings` showing `No issues were found.` plus
+`## Conflicts`, `## Summary`, and the coverage line if every reported issue was
+moved); and an unverifiable finding stays in `## Findings` with a brief prose
+note. The generic `judge` agent is unchanged, and the change adds no spawns.
+
 Everything lands in `extensions/subagent/`. The standalone `model-panel`
 extension is explicitly deferred, not cancelled: see "Deferred".
 
@@ -537,28 +547,45 @@ merge changes. The body of `agents/judge-review.md` is the contract:
   A label is the last path segment of that panelist's model ID from its
   `### PANELIST <model>` header, so `anthropic/claude-opus-5-5` is
   `claude-opus-5-5`; the bracket names every panelist that reported the issue, and
-  labels are never invented. Two blocks that would produce the same label are
+  labels inside `## Findings` brackets are never invented (only `judge` may be
+  named outside them, in `## Conflicts`, to attribute the judge's own code
+  inspection). Two blocks that would produce the same label are
   distinguished: the same model under two agents gets its `agent:` line appended
   (`gpt-6.1-sol (reviewer)`, `gpt-6.1-sol (researcher)`), and two model ids
   sharing a final segment get their full id instead, so the bracket never names
   one label for two panelists. An empty conflicts section is never emitted, not
   even with a `None` placeholder. The panelist headings map onto the severities
   (`Critical` to CRITICAL, `Warnings` to HIGH or MEDIUM by stated impact,
-  `Suggestions` to LOW), and a heading that contradicts the stated impact is
-  regraded.
+  `Suggestions` to LOW), and a heading that contradicts the stated impact, or a
+  verified finding whose code inspection shows a different impact, is regraded.
+- Verification of uncorroborated high-severity findings: `judge-review` checks
+  every CRITICAL or HIGH finding reported by only one panelist against the code
+  using its reading tools, including when only one panelist completed (a
+  single-seat panel or after sibling failure). Confirmed findings stay in
+  `## Findings` without inline status tags; confirmed findings with a different
+  impact are regraded; findings refuted by code evidence stay out of
+  `## Findings` and move to `## Conflicts` attributed to `judge`; and
+  unverifiable findings stay in `## Findings` with a brief prose note saying they
+  could not be verified from code.
 - `## Conflicts`: only when panelists disagree about whether something is a
-  defect; those items stay out of the findings list and each line names who claims
-  what and the evidence on each side, leaving the disagreement open when it cannot
-  be settled. A disagreement about severity alone is not a conflict: it stays in
-  the findings at the most severe label proposed.
+  defect, or when the judge's code inspection refutes a finding; those items stay
+  out of the findings list and each line names who claims what and the evidence
+  on each side (attributing the judge's own inspection to `judge`), leaving the
+  disagreement open when it cannot be settled. A disagreement about severity
+  alone is not a conflict: it stays in the findings at the most severe label
+  proposed.
 - `## Summary`: two to three sentences on what the change does and the overall
   risk, introducing no finding absent from the list.
 - An italic coverage line, always, even when nothing failed and even in the clean
   case: `_2 of 2 panelists answered._`. It is unconditional so a merge of fewer
   answers can never read as a clean review; the panel's own `partial-merge`
   notice above the merge stays as the machine-readable version.
-- Clean case: `## Findings` followed by `No issues were found.` and the coverage
-  line, with no conflicts and no summary.
+- Clean case: when no panelist reported any issue, `## Findings` followed by
+  `No issues were found.` and the coverage line, with no conflicts and no
+  summary. When panelists reported issues but none remains in `## Findings`
+  because every one moved to `## Conflicts`, `## Findings` shows
+  `No issues were found.`, followed by `## Conflicts`, `## Summary`, and the
+  coverage line.
 
 The judge remains read-only and keeps the generic contract's framing rules: it
 weights only what a panelist actually answered, treats a tool summary as evidence
@@ -567,8 +594,9 @@ never invents a citation, and preserves consequential minority findings.
 
 Judge tools: the code-reading set (read, ffgrep, fffind, ls, git_read, gh_read),
 narrower than the panelists' researcher-grade set, so a CONFLICT can be settled
-by opening the file or diff without making every merge pay for web/Slack/memory
-work. The panel path passes this list itself, so an override of
+by opening the file or diff and an uncorroborated high-severity finding can be
+verified without making every merge pay for web/Slack/memory work. The panel
+path passes this list itself, so an override of
 `agents/judge.md` that omits or widens its `tools:` line cannot change it, and
 `subagent` is never in the list.
 
