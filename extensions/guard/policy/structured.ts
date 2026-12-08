@@ -20,20 +20,40 @@ interface StructuredAuthorizationRequest {
 	signal?: AbortSignal;
 }
 
-const requests = new WeakMap<object, { request: StructuredAuthorizationRequest; authorize?: Promise<() => StructuredGrant> }>();
+const STRUCTURED_REQUESTS_KEY = Symbol.for("pi-extensions.guard.structuredRequests.v1");
+
+interface PendingStructuredRequest {
+	readonly request: Readonly<StructuredAuthorizationRequest>;
+	readonly deliver: (promise: Promise<() => StructuredGrant>) => void;
+}
+
+function sharedRequestsMap(): WeakMap<object, PendingStructuredRequest> {
+	const store = globalThis as Record<symbol, unknown>;
+	const existing = store[STRUCTURED_REQUESTS_KEY];
+	if (existing !== undefined) {
+		if (!(existing instanceof WeakMap) || !Object.isFrozen(existing) || Reflect.ownKeys(existing).length > 0) {
+			throw new Error("guard: structured authorization registry tampered");
+		}
+		return existing as WeakMap<object, PendingStructuredRequest>;
+	}
+	const created = Object.freeze(new WeakMap<object, PendingStructuredRequest>());
+	Object.defineProperty(globalThis, STRUCTURED_REQUESTS_KEY, {
+		value: created,
+		writable: false,
+		configurable: false,
+		enumerable: false,
+	});
+	return created;
+}
 
 /** Only Guard's registered handler receives request data; the event carries an opaque token. */
 export function structuredAuthorizationHandler(authorize: (request: StructuredAuthorizationRequest) => Promise<() => StructuredGrant>) {
+	const requests = sharedRequestsMap();
 	return (token: unknown): void => {
 		if (typeof token !== "object" || token === null) return;
 		const pending = requests.get(token);
 		if (!pending) return;
-		if (pending.authorize) {
-			void pending.authorize.catch(() => {});
-			pending.authorize = Promise.reject(new Error("guard: multiple structured authorizers"));
-		} else {
-			pending.authorize = authorize(pending.request);
-		}
+		pending.deliver(authorize(pending.request));
 	};
 }
 
@@ -45,13 +65,27 @@ export async function executeStructured<TInput, TResult>(
 	ctx: ExtensionContext, signal: AbortSignal | undefined,
 	execute: (snapshot: TInput, grant: StructuredGrant) => Promise<TResult>,
 ): Promise<TResult> {
+	const requests = sharedRequestsMap();
 	const snapshot = structuredClone(input);
 	const token = Object.freeze({});
-	const pending = { request: { tool, toolCallId, input: structuredClone(snapshot), ctx, signal }, authorize: undefined as Promise<() => StructuredGrant> | undefined };
-	requests.set(token, pending);
+	let authorizePromise: Promise<() => StructuredGrant> | undefined;
+	const deliver = (promise: Promise<() => StructuredGrant>): void => {
+		if (authorizePromise !== undefined) {
+			void authorizePromise.catch(() => {});
+			void promise.catch(() => {});
+			authorizePromise = Promise.reject(new Error("guard: multiple structured authorizers"));
+			return;
+		}
+		authorizePromise = promise;
+	};
+	const entry: PendingStructuredRequest = Object.freeze({
+		request: Object.freeze({ tool, toolCallId, input: structuredClone(snapshot), ctx, signal }),
+		deliver,
+	});
+	requests.set(token, entry);
 	try { pi.events.emit(STRUCTURED_AUTHORIZATION, token); } finally { requests.delete(token); }
-	if (!pending.authorize) throw new Error("guard: structured authorization unavailable");
-	const handoff = await pending.authorize;
+	if (!authorizePromise) throw new Error("guard: structured authorization unavailable");
+	const handoff = await authorizePromise;
 	const grant = handoff();
 	if (!grant?.policy || typeof grant.policy !== "object") {
 		throw new Error("guard: structured authorization returned no grant");

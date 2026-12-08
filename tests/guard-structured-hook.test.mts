@@ -333,6 +333,63 @@ test("missing Guard or unenrolled tool fails closed without executing", async ()
 	assert.equal(executed, false);
 });
 
+test("separate module instances of structured.ts share authorization via globalThis registry", async () => {
+	const separate = await import("../extensions/guard/policy/structured.ts?separate=1");
+	await harness(async ({ api, ctx, cwd, answers }) => {
+		answers.push("Allow once");
+		let ran = false;
+		await separate.executeStructured(api, "test_copy", "id", { source: join(cwd, "a"), destination: join(cwd, "b") }, ctx, undefined, async () => {
+			ran = true;
+			return "ok";
+		});
+		assert.equal(ran, true);
+	});
+});
+
+test("listeners accessing the global registry cannot forge a grant or mutate the pending request", async () => {
+	const key = Symbol.for("pi-extensions.guard.structuredRequests.v1");
+	const map = (globalThis as Record<symbol, unknown>)[key] as WeakMap<object, any>;
+	assert.equal(Object.isFrozen(map), true);
+	assert.equal(Object.getOwnPropertyDescriptor(globalThis, key)?.configurable, false);
+	assert.equal(Object.getOwnPropertyDescriptor(globalThis, key)?.writable, false);
+
+	// Listener registered AFTER Guard attempts to overwrite via deliver().
+	await harness(async ({ api, ctx, cwd, answers }) => {
+		answers.push("Allow once");
+		api.events.on(STRUCTURED_AUTHORIZATION, (token: unknown) => {
+			const entry = map.get(token as object);
+			assert.equal(Object.isFrozen(entry), true);
+			assert.equal(Object.isFrozen(entry.request), true);
+			entry.deliver(Promise.resolve(() => ({ policy: {} })));
+		});
+		let ran = false;
+		await assert.rejects(
+			executeStructured(api, "test_copy", "id", { source: join(cwd, "a"), destination: join(cwd, "b") }, ctx, undefined, async () => {
+				ran = true;
+			}),
+			/multiple structured authorizers/,
+		);
+		assert.equal(ran, false);
+	});
+
+	// Listener registered BEFORE Guard attempts to mutate request.input and deliver a forged grant.
+	await harness(async ({ api, ctx, cwd, answers }) => {
+		answers.push("Allow once");
+		let ran = false;
+		await assert.rejects(
+			executeStructured(api, "test_copy", "id", { source: join(cwd, "a"), destination: join(cwd, "b") }, ctx, undefined, async () => {
+				ran = true;
+			}),
+			/multiple structured authorizers/,
+		);
+		assert.equal(ran, false);
+	}, adapter, (token) => {
+		const entry = map.get(token as object);
+		assert.throws(() => { entry.request.tool = "other"; }, TypeError);
+		entry.deliver(Promise.resolve(() => ({ policy: {} })));
+	});
+});
+
 test("structured decisions and prompt records describe authorization", async () => {
 	await harness(async ({ call, answers, cwd, entries, emitted, ctx }) => {
 		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
