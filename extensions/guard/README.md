@@ -124,7 +124,10 @@ Registration details:
   granted") and are never enumerated, so a grant cannot change the request
   payload. The sandbox `/tmp` is a private tmpfs: the host `/tmp` is not
   visible, and a truncated bash result's `full_output_path` is a host temp
-  file to read with `read` or `host_bash`.
+  file to read with `read` or `host_bash`. In profiles where `host_bash` prompts
+  (`default`, `allow-edits`), its description also notes that a command
+  expanding `$VAR` or `$(...)` is ineligible for allow rules and the read-only
+  tier, so it prompts, and advises inlining known literal values.
 - The pre/post protected-path audit runs around every sandboxed execution
   (bash process and worker execute/teardown). Created/replaced/missing
   protected entries are quarantined and notified without failing an otherwise

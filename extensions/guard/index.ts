@@ -35,7 +35,7 @@ import { ackWorkspaceLock, createSessionState, footerLabel, lockWorkspace, mapTo
 import { constraintFromParse, INHERIT_ENV, INHERITANCE_VERSION, parseInheritance, type InheritanceConstraint, type InheritanceContract } from "./policy/inheritance.ts";
 import { CHILD_CONTRACT_ACK, CHILD_CONTRACT_REQUEST, EXTENSION_PRESENT_ACK, EXTENSION_PRESENT_REQUEST, SUBAGENT_SNAPSHOT_ACK, SUBAGENT_SNAPSHOT_REQUEST, type SubagentAckBase } from "./policy/handshake.ts";
 import { resolveWorkspaceScope, scopeContains, SessionShellRuleStore, type SessionShellScope } from "./session-shell-rules.ts";
-import { isProfile, ALL_PROFILES, PROFILE_LADDER, nextProfile, type Profile } from "./policy/profiles.ts";
+import { isProfile, ALL_PROFILES, PROFILE_LADDER, nextProfile, hostShellCell, type Profile } from "./policy/profiles.ts";
 import { GUARD_STATE_FALLBACK, GUARD_STATE_SECTION, renderGuardStateSection } from "./policy/mode-line.ts";
 import { modelLabel, pickableModels } from "../shared/model-selection.ts";
 import { createIgnoredPinNotifier, describeIgnoredPin, ignoredPinReasonText, resolveModel, type ResolvedModel } from "../shared/model-pin.ts";
@@ -1270,13 +1270,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	 */
 	const sandboxPaths = (): SandboxPaths | undefined => {
 		const rt = runtime;
-		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashReadOnlyReason: bashWorkspaceReadOnlyReason(rt.policy), sandboxBackend: rt.policy.sandboxBackend };
+		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashReadOnlyReason: bashWorkspaceReadOnlyReason(rt.policy), sandboxBackend: rt.policy.sandboxBackend, hostShellPrompts: hostShellCell(rt.policy.profile) === "prompt" };
 	};
 	/**
-	 * The loadout hook shared by all four executors: pi re-runs it on every
-	 * request and falls back to the registration-time description when it
-	 * throws, which is why the static text below must stay usable before the
-	 * runtime exists.
+	 * The loadout hook shared by all four executors: pi re-runs it when the
+	 * active tool set changes (not on every request) and falls back to the
+	 * registration-time description when it throws, which is why the static
+	 * text below must stay usable before the runtime exists.
 	 */
 	const prepareSandboxDescriptions = (loadout?: ToolLoadout): ToolLoadoutChanges => {
 		const paths = sandboxPaths();

@@ -13,7 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { isPathVisible, mountTable, type MountEntry } from "../extensions/guard/sandbox/bwrap.ts";
-import { SHELL_SANDBOX_FAILURE_HINT, bashToolDescription, hostBashToolDescription, readToolRoutingClause, sandboxBoundaryText, sandboxFailureHint as sandboxFailureHintPolicy, unmountedPathCandidates as unmountedPathCandidatesPolicy, workerToolDescription } from "../extensions/guard/tools/shell.ts";
+import { HOST_SHELL_EXPANSION_NOTE, SHELL_SANDBOX_FAILURE_HINT, bashToolDescription, hostBashToolDescription, readToolRoutingClause, sandboxBoundaryText, sandboxFailureHint as sandboxFailureHintPolicy, unmountedPathCandidates as unmountedPathCandidatesPolicy, workerToolDescription } from "../extensions/guard/tools/shell.ts";
 import { analyzeSync } from "./shellast-sync.mts";
 
 // Synchronous test façade: the production path analyses the command once and
@@ -311,6 +311,25 @@ test("bash and host_bash descriptions name the live paths and the private /tmp",
 	assert.equal(hostBashToolDescription("NATIVE", LIVE_PATHS, "\t"), host, "a tab-only clause is no clause");
 	assert.doesNotMatch(bashToolDescription("NATIVE", LIVE_PATHS, "  Local git reads are git_read.  "), / {2}/);
 	assert.match(bashToolDescription("NATIVE", LIVE_PATHS, "  Local git reads are git_read.  "), /read it\. Local git reads are git_read\. bash runs/);
+});
+
+test("host_bash names the expansion prompt only where the host shell prompts", () => {
+	const gated = { ...LIVE_PATHS, hostShellPrompts: true };
+	const host = hostBashToolDescription("NATIVE", gated);
+	assert.ok(host.endsWith(`Subject to HostBash rules and guard profile. ${HOST_SHELL_EXPANSION_NOTE}`));
+	assert.match(host, /inline it instead of assigning and expanding it/);
+	assert.match(host, /keep variables where they do real work/);
+	assert.doesNotMatch(host, / {2}/);
+	assert.doesNotMatch(host, /gh_read|git_read/);
+	assert.equal(hostBashToolDescription("NATIVE", gated), host, "identical inputs are byte-identical");
+
+	const withClause = hostBashToolDescription("NATIVE", gated, "GitHub reads are gh_read, not a shell.");
+	assert.ok(withClause.endsWith(`GitHub reads are gh_read, not a shell. Subject to HostBash rules and guard profile. ${HOST_SHELL_EXPANSION_NOTE}`));
+
+	assert.equal(hostBashToolDescription("NATIVE", { ...LIVE_PATHS, hostShellPrompts: false }), hostBashToolDescription("NATIVE", LIVE_PATHS));
+	assert.equal(bashToolDescription("NATIVE", gated), bashToolDescription("NATIVE", LIVE_PATHS));
+	assert.doesNotMatch(bashToolDescription("NATIVE", gated), /expands \$VAR/);
+	assert.doesNotMatch(hostBashToolDescription("NATIVE"), /expands \$VAR/);
 });
 
 test("readToolRoutingClause names only the read tools this request can reach", () => {

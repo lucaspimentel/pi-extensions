@@ -237,6 +237,8 @@ export interface SandboxPaths {
 	bashReadOnlyReason?: "locked" | "child-write-denied" | null;
 	/** Active sandbox backend; undefined defaults to bwrap prose. */
 	sandboxBackend?: "bwrap" | "gondolin";
+	/** Whether host_bash prompts in this profile (hostShellCell === "prompt"); gates the expansion note. */
+	hostShellPrompts?: boolean;
 }
 
 /**
@@ -329,6 +331,8 @@ export const SANDBOX_TOOL_GUIDELINES: readonly string[] = [
 
 export const BASH_PROMPT_SNIPPET = "Run a shell command in the guard sandbox (workspace and session scratch only; no network)";
 export const HOST_BASH_PROMPT_SNIPPET = "Run a shell command on the host (network, credentials, host paths outside the sandbox)";
+/** Why an expanded variable prompts in host_bash, rendered only where the host shell prompts. */
+export const HOST_SHELL_EXPANSION_NOTE = "In this profile, a command that expands $VAR or $(...) is ineligible for the pre-approved HostBash rules and for the read-only tier, so it prompts: when you already know a single literal value, inline it instead of assigning and expanding it, and keep variables where they do real work (loops, positional parameters, captured output, a GH_TOKEN=$(...) prefix).";
 
 /**
  * The rendered read-tool clause, or the empty string when the caller supplied
@@ -363,13 +367,16 @@ export function bashToolDescription(native: string, paths?: SandboxPaths, readTo
 /**
  * The model-facing description of the host shell tool. The optional
  * `readToolClause` carries this request's read-tool routing sentence before
- * the HostBash rules sentence; absent, the text is unchanged.
+ * the HostBash rules sentence; absent, the text is unchanged. When
+ * `paths.hostShellPrompts` is set, the expansion note follows the HostBash
+ * rules sentence.
  */
 export function hostBashToolDescription(native: string, paths?: SandboxPaths, readToolClause?: string): string {
 	const hostTmp = "the host /tmp";
 	const homePi = paths === undefined ? "~/.pi" : `${paths.home}/.pi`;
 	const clause = renderReadToolClause(readToolClause);
-	return `Host shell: runs on the host with full network access and host credentials. ${native} Use it for network or auth commands (gh writes and auth, curl, ssh, git push/fetch, package installs), for host paths outside the sandbox mounts (${hostTmp}, ${homePi}, other repositories), and as the only shell in yolo, unrestricted, and degraded mode (in degraded research only read-only-tier commands run).${clause} Subject to HostBash rules and guard profile.`;
+	const expansion = paths?.hostShellPrompts ? ` ${HOST_SHELL_EXPANSION_NOTE}` : "";
+	return `Host shell: runs on the host with full network access and host credentials. ${native} Use it for network or auth commands (gh writes and auth, curl, ssh, git push/fetch, package installs), for host paths outside the sandbox mounts (${hostTmp}, ${homePi}, other repositories), and as the only shell in yolo, unrestricted, and degraded mode (in degraded research only read-only-tier commands run).${clause} Subject to HostBash rules and guard profile.${expansion}`;
 }
 
 /** The model-facing description of the persistent interpreter workers. */

@@ -700,15 +700,18 @@ test("registered executors share one loadout hook, distinct snippets, and the ro
 		// cannot see two different boundary statements.
 		const hooks = ["bash", "host_bash", "python", "node"].map((name) => h.registeredTools.get(name)!.prepareLoadout);
 		for (const hook of hooks) assert.equal(hook, hooks[0], "one loadout hook for all four executors");
-		// The registration-time text is a usable, path-free fallback.
+		// Registration-time text is a usable, path-free fallback without the expansion note.
 		assert.match(bash.description ?? "", /^Sandboxed shell: no network, no host credentials\./);
 		assert.match(bash.description ?? "", /the workspace the current workspace/);
 		assert.match(hostBash.description ?? "", /^Host shell: runs on the host/);
+		assert.doesNotMatch(hostBash.description ?? "", /expands \$VAR/);
 		assert.match(h.registeredTools.get("python")!.description ?? "", /^Persistent python interpreter managed by guard/);
-		// After session_start the hook substitutes the live paths.
+		// After session_start (default profile) the hook substitutes live paths and gates the expansion note.
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
 		const live = bash.prepareLoadout!().descriptions!;
 		assert.deepEqual(Object.keys(live).sort(), ["bash", "host_bash", "node", "python"]);
+		assert.match(live.host_bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved HostBash rules/);
+		assert.doesNotMatch(live.bash, /expands \$VAR/);
 		assert.ok(live.bash.includes(cwd), "the live workspace path is substituted");
 		assert.match(live.bash, /session-[^/\\]+[/\\]scratch/, "the live session scratch path is substituted");
 		assert.doesNotMatch(live.bash, /the workspace the current workspace/, "no fallback phrase survives initialization");
@@ -735,6 +738,16 @@ test("registered executors share one loadout hook, distinct snippets, and the ro
 		const bareDescriptions = bash.prepareLoadout!(bare).descriptions!;
 		assert.doesNotMatch(bareDescriptions.bash, /gh_read|git_read/);
 		assert.doesNotMatch(bareDescriptions.host_bash, /gh_read|git_read/);
+
+		// Profile gating: prepareLoadout reads the live profile, including the expansion note when hostShellCell(profile) === "prompt".
+		const guardCmd = h.commandHandlers.get("guard")!;
+		await guardCmd("profile trusted", ctx);
+		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.host_bash, /expands \$VAR/);
+		await guardCmd("profile allow-edits", ctx);
+		assert.match(bash.prepareLoadout!().descriptions!.host_bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved HostBash rules/);
+		await guardCmd("profile research", ctx);
+		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.host_bash, /expands \$VAR/);
+
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
