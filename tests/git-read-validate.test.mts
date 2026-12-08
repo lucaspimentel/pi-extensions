@@ -16,6 +16,7 @@ import {
 	MAX_COUNT_MAX,
 	SUBCOMMANDS,
 	UNIFIED_MAX,
+	filterConfigNull,
 	normalizeInvocation,
 	validateInvocation,
 	type GitSubcommand,
@@ -39,7 +40,21 @@ function validateRejects(subcommand: GitSubcommand, args: readonly string[], rea
 }
 
 test("constants match the design bounds", () => {
-	assert.deepEqual([...SUBCOMMANDS], ["diff", "log", "show", "status"]);
+	assert.deepEqual([...SUBCOMMANDS], [
+		"diff",
+		"log",
+		"show",
+		"status",
+		"rev-parse",
+		"ls-files",
+		"remote",
+		"config",
+		"rev-list",
+		"worktree",
+		"branch",
+		"merge-base",
+		"tag",
+	]);
 	assert.equal(UNIFIED_MAX, 64);
 	assert.equal(MAX_COUNT_MAX, 10000);
 	assert.deepEqual([...GLOBAL_OPTIONS], [
@@ -58,8 +73,13 @@ test("constants match the design bounds", () => {
 });
 
 test("argv construction: global options first, in order, for every subcommand", () => {
+	const minimalArgs: Partial<Record<GitSubcommand, string[]>> = {
+		config: ["--list"],
+		worktree: ["list"],
+		"merge-base": ["HEAD", "HEAD"],
+	};
 	for (const sub of SUBCOMMANDS) {
-		const argv = validateOk(sub, []);
+		const argv = validateOk(sub, minimalArgs[sub] ?? []);
 		assert.deepEqual(argv.slice(0, GLOBAL_OPTIONS.length), [...GLOBAL_OPTIONS]);
 		assert.equal(argv[GLOBAL_OPTIONS.length], sub);
 	}
@@ -595,4 +615,76 @@ test("separator: flag-looking tokens after -- are still pathspecs", () => {
 	validateRejects("log", ["--", "--format=%H"], "not a valid pathspec");
 	validateRejects("diff", ["--", "-w"], "not a valid pathspec");
 	validateRejects("log", ["--", "--author=Alice"], "not a valid pathspec");
+});
+
+test("gap-fill subcommands: accepted forms produce expected argv", () => {
+	const cases: Array<[GitSubcommand, string[], string[]]> = [
+		["rev-parse", ["--abbrev-ref", "HEAD"], ["rev-parse", "--abbrev-ref", "HEAD"]],
+		["rev-parse", ["--short=8", "HEAD"], ["rev-parse", "--short=8", "HEAD"]],
+		["ls-files", ["--others", "--exclude-standard", "--", "src/"], ["ls-files", "--others", "--exclude-standard", "--", "src/"]],
+		["worktree", ["list", "--porcelain"], ["worktree", "list", "--porcelain"]],
+		["branch", ["--show-current"], ["branch", "--show-current"]],
+		["branch", ["--list", "feat/*"], ["branch", "--list", "feat/*"]],
+		["branch", ["-vv"], ["branch", "-vv"]],
+		["tag", ["--list", "v1.*"], ["tag", "--list", "v1.*"]],
+		["merge-base", ["--is-ancestor", "A", "B"], ["merge-base", "--is-ancestor", "A", "B"]],
+		["rev-list", ["--count", "main..HEAD"], ["rev-list", "--count", "main..HEAD"]],
+		["remote", ["get-url", "origin"], ["remote", "get-url", "origin"]],
+		["config", ["--get", "user.name"], ["config", "--get", "user.name"]],
+		["config", ["--list"], ["config", "--null", "--list"]],
+		["config", ["--global", "--list"], ["config", "--null", "--global", "--list"]],
+		["config", ["--system", "--get", "user.name"], ["config", "--system", "--get", "user.name"]],
+		["config", ["--show-scope", "--show-origin", "--list"], ["config", "--null", "--show-scope", "--show-origin", "--list"]],
+		["config", ["--local", "--show-origin", "--get-regexp", "^remote\\."], ["config", "--null", "--local", "--show-origin", "--get-regexp", "^remote\\."]],
+	];
+	for (const [sub, args, expectedTail] of cases) {
+		const res = validateInvocation(sub, args);
+		assert.equal(res.ok, true, `${sub} ${args.join(" ")} should be accepted: ${!res.ok ? res.reason : ""}`);
+		if (res.ok) assert.deepEqual(res.argv, [...GLOBAL_OPTIONS, ...expectedTail]);
+	}
+});
+
+test("gap-fill subcommands: mutating, secret, and unsafe forms are rejected", () => {
+	const cases: Array<[GitSubcommand, string[]]> = [
+		["branch", ["-d", "x"]],
+		["branch", ["foo"]],
+		["branch", ["-m", "a", "b"]],
+		["tag", ["v1"]],
+		["tag", ["-d", "v1"]],
+		["tag", ["-v", "v1"]],
+		["worktree", ["add", "x"]],
+		["worktree", ["remove", "x"]],
+		["remote", ["add", "x", "y"]],
+		["remote", ["show", "origin"]],
+		["config", ["--get", "credential.helper"]],
+		["config", ["--get", "http.https://x/.extraheader"]],
+		["config", ["--global", "--get", "credential.helper"]],
+		["config", ["--show-origin", "--get-all", "http.extraHeader"]],
+		["config", ["--global", "--local", "--list"]],
+		["config", ["--show-origin", "--show-origin", "--list"]],
+		["config", ["--file", "/etc/passwd", "--list"]],
+		["config", ["--worktree", "--list"]],
+		["config", ["user.name"]],
+		["ls-files", ["--exclude-from=f"]],
+		["rev-parse", ["--", "x"]],
+	];
+	for (const [sub, args] of cases) {
+		const res = validateInvocation(sub, args);
+		assert.equal(res.ok, false, `${sub} ${args.join(" ")} should be rejected`);
+	}
+});
+
+test("filterConfigNull parses scope/origin prefix groups and drops blocked keys", () => {
+	assert.equal(
+		filterConfigNull("user.name\nAlice\0credential.helper\nstore\0remote.origin.url\nhttps://u:tok@h/r\0", 0),
+		"user.name=Alice\nremote.origin.url=https://<redacted>@h/r\n",
+	);
+	assert.equal(
+		filterConfigNull("file:/repo/.git/config\0http.extraHeader\nsecret\0file:/repo/.git/config\0user.name\nBob\0", 1),
+		"file:/repo/.git/config\tuser.name=Bob\n",
+	);
+	assert.equal(
+		filterConfigNull("global\0file:/home/.gitconfig\0user.name\nCara\0global\0trailing", 2),
+		"global\tfile:/home/.gitconfig\tuser.name=Cara\n",
+	);
 });

@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import gitReadExtension from "../extensions/git-read/index.ts";
+import {
+	buildGitWriteArgv,
+	gitReadAdapter,
+	gitWriteAdapter,
+	normalizeGitWrite,
+} from "../extensions/git-read/adapters.ts";
+import { buildWriteEnv } from "../extensions/git-read/spawn.ts";
+import guard from "../extensions/guard/index.ts";
+
+async function gitHarness(fn: (h: {
+	cwd: string;
+	home: string;
+	ctx: any;
+	answers: string[];
+	run: (tool: "git_read" | "git_write", params: unknown) => Promise<any>;
+}) => Promise<void>) {
+	const home = mkdtempSync(join(tmpdir(), "git-write-home-"));
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "git-write-work-")));
+	const oldHome = process.env.HOME;
+	const oldUserProfile = process.env.USERPROFILE;
+	const oldGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
+	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
+	const globalCfg = join(home, ".gitconfig");
+	writeFileSync(globalCfg, "[user]\n\tname = Test User\n\temail = test@example.com\n");
+	process.env.GIT_CONFIG_GLOBAL = globalCfg;
+
+	execFileSync("git", ["init", "-q", "-b", "main"], { cwd });
+
+	const handlers: Record<string, Function[]> = {};
+	const answers: string[] = [];
+	const registered = new Map<string, any>();
+	const bus = new Map<string, Function[]>();
+	const api = {
+		on(name: string, fn: Function) { (handlers[name] ??= []).push(fn); },
+		registerTool(def: any) { registered.set(def.name, def); },
+		registerCommand() {},
+		registerShortcut() {},
+		registerFlag() {},
+		appendEntry() {},
+		sendUserMessage() {},
+		getCommands: () => [],
+		getAllTools: () => [],
+		getActiveTools: () => [],
+		events: {
+			on(name: string, fn: Function) {
+				const listeners = bus.get(name) ?? [];
+				listeners.push(fn);
+				bus.set(name, listeners);
+			},
+			emit(name: string, data: any) {
+				for (const fn of bus.get(name) ?? []) fn(data);
+			},
+		},
+	};
+	guard(api as any);
+	gitReadExtension(api as any);
+
+	const ctx: any = {
+		cwd,
+		hasUI: true,
+		mode: "rpc",
+		modelRegistry: { getAvailable: () => [], hasConfiguredAuth: () => false, find: () => undefined },
+		ui: {
+			notify() {},
+			setStatus() {},
+			theme: { fg: (_: string, s: string) => s },
+			select: async () => answers.shift(),
+			input: async () => undefined,
+		},
+	};
+	try {
+		await handlers.session_start[0]({}, ctx);
+		const run = async (toolName: "git_read" | "git_write", params: unknown) => {
+			try {
+				return await registered.get(toolName).execute("id", params, undefined, undefined, ctx);
+			} catch (err) {
+				return { block: true, reason: String(err) };
+			}
+		};
+		await fn({ cwd, home, ctx, answers, run });
+	} finally {
+		for (const shutdown of handlers.session_shutdown ?? []) await shutdown({}, ctx);
+		if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+		if (oldUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldUserProfile;
+		if (oldGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = oldGitConfigGlobal;
+		rmSync(cwd, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+
+test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and resolve cwd", () => {
+	const cwd = resolve("/work/repo");
+	const sub = resolve("/work/repo/sub");
+	assert.deepEqual(gitReadAdapter({ subcommand: "status", cwd: "sub" }, cwd).effects, [
+		{ kind: "local-read", path: sub, subject: `status:${sub}` },
+	]);
+	assert.deepEqual(gitReadAdapter({ subcommand: "status", cwd: "~/other" }, cwd).effects, [
+		{ kind: "local-read", path: join(homedir(), "other"), subject: `status:${join(homedir(), "other")}` },
+	]);
+
+	assert.deepEqual(gitWriteAdapter({ action: "stage", all: true }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `stage:${cwd}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `push:${cwd}` },
+		{ kind: "remote-write", subject: `push:${cwd}:origin:main` },
+	]);
+	assert.deepEqual(
+		gitWriteAdapter({ action: "push", remote: "origin", ref: "main", forceWithLease: true }, cwd).effects,
+		[
+			{ kind: "local-write", path: cwd, subject: `push:${cwd}` },
+			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main` },
+		],
+	);
+	const wt = resolve("/work/wt");
+	assert.deepEqual(gitWriteAdapter({ action: "worktree_add", path: "../wt", branch: "feat" }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `worktree_add:${cwd}` },
+		{ kind: "local-write", path: wt, subject: `worktree_add:target:${wt}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt" }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `worktree_remove:${cwd}` },
+		{ kind: "local-write", path: wt, subject: `worktree_remove:target:${wt}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt", force: true }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `worktree_remove-force:${cwd}` },
+		{ kind: "local-write", path: wt, subject: `worktree_remove-force:target:${wt}` },
+	]);
+	assert.deepEqual(
+		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old" }, cwd).effects,
+		[{ kind: "local-write", path: cwd, subject: `branch:${cwd}` }],
+	);
+	assert.deepEqual(
+		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old", force: true }, cwd).effects,
+		[{ kind: "local-write", path: cwd, subject: `branch-force:${cwd}` }],
+	);
+});
+
+test("normalizeGitWrite rejects unsafe remotes, refs, branches, pathspecs, and invalid combinations", () => {
+	const cwd = resolve("/work/repo");
+	for (const remote of ["ext::sh -c x", "fd::3", "--upload-pack=x", "https://u@h/x"]) {
+		assert.throws(() => normalizeGitWrite({ action: "push", remote, ref: "main" }, cwd));
+	}
+	for (const ref of ["-c", "+main", ":main"]) {
+		assert.throws(() => normalizeGitWrite({ action: "push", remote: "origin", ref }, cwd));
+	}
+	assert.throws(() => normalizeGitWrite({ action: "switch", branch: "--exec-path=/x" }, cwd));
+	for (const paths of [["../x"], [":(top)x"], ["-f"], ["/abs"]]) {
+		assert.throws(() => normalizeGitWrite({ action: "stage", paths }, cwd));
+	}
+	assert.throws(() => normalizeGitWrite({ action: "stage", all: true, extra: 1 }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "stage" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "stage", all: true, paths: ["a"] }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "fetch", remote: "origin", all: true }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "pull", branch: "main" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "rebase", operation: "start" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "rebase", operation: "abort", upstream: "main" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "stash", operation: "push", stashRef: "stash@{0}" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "stash", operation: "pop", message: "x" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "switch", branch: "feat", startPoint: "main" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "rename", branch: "a" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "delete", branch: "a", startPoint: "HEAD" }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "create", branch: "a", force: true }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "rename", branch: "a", newName: "b", force: true }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "push", remote: "origin", ref: "main", force: true }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "worktree_remove", path: "../wt", force: "yes" }, cwd));
+});
+
+test("buildGitWriteArgv emits exact protocol-hardened argv for every action", () => {
+	const cwd = resolve("/work/repo");
+	const prefix = ["--no-pager", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never"];
+	const cases: Array<[unknown, string[]]> = [
+		[{ action: "stage", paths: ["a.ts"] }, ["add", "--", "a.ts"]],
+		[{ action: "stage", all: true }, ["add", "--all"]],
+		[{ action: "commit", message: "msg", amend: true }, ["commit", "--message=msg", "--amend"]],
+		[{ action: "push", remote: "origin", ref: "main", setUpstream: true, forceWithLease: true }, ["push", "--set-upstream", "--force-with-lease", "origin", "main"]],
+		[{ action: "fetch", all: true, prune: true }, ["fetch", "--prune", "--all"]],
+		[{ action: "pull", remote: "origin", branch: "main", rebase: true }, ["pull", "--rebase", "origin", "main"]],
+		[{ action: "rebase", upstream: "origin/main", onto: "HEAD~1" }, ["rebase", "--onto", "HEAD~1", "origin/main"]],
+		[{ action: "rebase", operation: "continue" }, ["rebase", "--continue"]],
+		[{ action: "stash", operation: "push", includeUntracked: true, message: "wip" }, ["stash", "push", "--include-untracked", "--message=wip"]],
+		[{ action: "stash", operation: "pop", stashRef: "stash@{0}" }, ["stash", "pop", "stash@{0}"]],
+		[{ action: "restore", paths: ["a.ts"], staged: true, source: "HEAD" }, ["restore", "--staged", "--source=HEAD", "--", "a.ts"]],
+		[{ action: "rm", paths: ["dir"], cached: true, recursive: true }, ["rm", "--cached", "-r", "--", "dir"]],
+		[{ action: "switch", branch: "feat", create: true, startPoint: "main" }, ["switch", "--create", "feat", "main"]],
+		[{ action: "branch", operation: "delete", branch: "old" }, ["branch", "--delete", "old"]],
+		[{ action: "branch", operation: "delete", branch: "old", force: true }, ["branch", "-D", "old"]],
+		[{ action: "branch", operation: "rename", branch: "a", newName: "b" }, ["branch", "--move", "a", "b"]],
+		[{ action: "worktree_add", path: "../wt", branch: "feat", commitish: "HEAD" }, ["worktree", "add", "-b", "feat", resolve("/work/wt"), "HEAD"]],
+		[{ action: "worktree_remove", path: "../wt" }, ["worktree", "remove", resolve("/work/wt")]],
+		[{ action: "worktree_remove", path: "../wt", force: true }, ["worktree", "remove", "--force", resolve("/work/wt")]],
+	];
+	for (const [input, tail] of cases) {
+		assert.deepEqual(buildGitWriteArgv(normalizeGitWrite(input, cwd)), [...prefix, ...tail]);
+	}
+});
+
+test("buildWriteEnv strips dangerous vars, keeps global config, and disables prompts", () => {
+	const old = {
+		GIT_DIR: process.env.GIT_DIR,
+		GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+		GIT_EXEC_PATH: process.env.GIT_EXEC_PATH,
+		GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+	};
+	process.env.GIT_DIR = "/bad";
+	process.env.GIT_CONFIG_PARAMETERS = "bad=1";
+	process.env.GIT_EXEC_PATH = "/bad/exec";
+	process.env.GIT_CONFIG_GLOBAL = "/tmp/my-gitconfig";
+	try {
+		const env = buildWriteEnv();
+		assert.equal(env.GIT_DIR, undefined);
+		assert.equal(env.GIT_CONFIG_PARAMETERS, undefined);
+		assert.equal(env.GIT_EXEC_PATH, undefined);
+		assert.equal(env.GIT_CONFIG_GLOBAL, "/tmp/my-gitconfig");
+		assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+		assert.equal(env.GIT_PAGER, "cat");
+		assert.equal(env.GIT_EDITOR, "true");
+	} finally {
+		for (const [k, v] of Object.entries(old)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
+});
+
+test("git_write integration: stage, commit, headless deny, push, symlink escape, protected path, and git_read cwd", async () => {
+	await gitHarness(async ({ cwd, answers, ctx, run }) => {
+		writeFileSync(join(cwd, "a.txt"), "hello\n");
+
+		answers.push("Allow once");
+		const staged = await run("git_write", { action: "stage", paths: ["a.txt"] });
+		assert.equal(staged.isError, undefined);
+
+		answers.push("Allow once");
+		const committed = await run("git_write", { action: "commit", message: "initial" });
+		assert.equal(committed.isError, undefined);
+		const author = execFileSync("git", ["log", "-1", "--format=%an"], { cwd, encoding: "utf8" }).trim();
+		assert.equal(author, "Test User");
+
+		// Headless deny
+		ctx.hasUI = false;
+		const headless = await run("git_write", { action: "commit", message: "blocked" });
+		assert.equal(headless.block, true);
+		assert.match(headless.reason, /headless structured prompts deny/);
+		ctx.hasUI = true;
+
+		// Push to local bare remote
+		const bare = mkdtempSync(join(tmpdir(), "git-write-bare-"));
+		try {
+			execFileSync("git", ["init", "--bare", "-q"], { cwd: bare });
+			execFileSync("git", ["remote", "add", "origin", bare], { cwd });
+			answers.push("Allow once");
+			const pushed = await run("git_write", { action: "push", remote: "origin", ref: "HEAD:refs/heads/main" });
+			assert.equal(pushed.isError, undefined);
+			const remoteHead = execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: bare, encoding: "utf8" }).trim();
+			assert.ok(remoteHead.length === 40);
+		} finally {
+			rmSync(bare, { recursive: true, force: true });
+		}
+
+		// Symlink escape on worktree_add
+		const outside = mkdtempSync(join(tmpdir(), "git-write-outside-"));
+		try {
+			symlinkSync(outside, join(cwd, "link"));
+			answers.push("Allow once");
+			const escaped = await run("git_write", { action: "worktree_add", path: "link/wt" });
+			assert.equal(escaped.isError, true);
+			assert.match(escaped.content[0].text, /resolves outside cwd and every write root/);
+			assert.equal(existsSync(join(outside, "wt")), false);
+		} finally {
+			rmSync(outside, { recursive: true, force: true });
+		}
+
+		// Protected path on worktree_add (.git/wt)
+		answers.push("Allow once");
+		const protectedRes = await run("git_write", { action: "worktree_add", path: ".git/wt" });
+		assert.equal(protectedRes.isError, true);
+		assert.match(protectedRes.content[0].text, /resolves to a protected path/);
+
+		// git_read with cwd in a subdirectory auto-allows with no prompt
+		mkdirSync(join(cwd, "sub"), { recursive: true });
+		writeFileSync(join(cwd, "sub", "b.txt"), "hi\n");
+		assert.equal(answers.length, 0);
+		const readSub = await run("git_read", { subcommand: "rev-parse", cwd: "sub", args: ["--show-prefix"] });
+		assert.equal(readSub.isError, undefined);
+		assert.equal(answers.length, 0);
+		assert.equal(readSub.content[0].text.trim(), "sub/");
+
+		// git_read config --list redacts credentialed URLs and drops credential.helper
+		execFileSync("git", ["config", "--local", "credential.helper", "store"], { cwd });
+		execFileSync("git", ["config", "--local", "remote.secret.url", "https://u:tok@example.com/r.git"], { cwd });
+		const cfg = await run("git_read", { subcommand: "config", args: ["--list"] });
+		assert.equal(cfg.isError, undefined);
+		assert.ok(!cfg.content[0].text.includes("tok"));
+		assert.ok(!cfg.content[0].text.includes("credential.helper"));
+		assert.ok(cfg.content[0].text.includes("https://<redacted>@example.com/r.git"));
+
+		// git_read config --global --show-scope --show-origin works and still drops blocked keys
+		execFileSync("git", ["config", "--global", "credential.helper", "store"], { cwd });
+		execFileSync("git", ["config", "--global", "http.extraHeader", "Authorization: secret"], { cwd });
+		const globalGet = await run("git_read", { subcommand: "config", args: ["--global", "--get", "user.name"] });
+		assert.equal(globalGet.isError, undefined);
+		assert.equal(globalGet.content[0].text.trim(), "Test User");
+		const globalList = await run("git_read", { subcommand: "config", args: ["--show-scope", "--show-origin", "--global", "--list"] });
+		assert.equal(globalList.isError, undefined);
+		assert.match(globalList.content[0].text, /^global\tfile:[^\n]+\tuser\.name=Test User/m);
+		assert.ok(!/credential\.helper/i.test(globalList.content[0].text));
+		assert.ok(!/extraheader/i.test(globalList.content[0].text));
+	});
+});

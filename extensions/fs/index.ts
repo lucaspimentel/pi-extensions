@@ -52,15 +52,15 @@ function safeReadlink(p: string): string {
 	}
 }
 
-function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, policy: PolicyState) {
+function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, policy: PolicyState | null) {
 	const refusal = readRefusal(normalized.path, policy);
 	if (refusal) return errorResult("fs_list", "ls", refusal);
 	const entries = readdirSync(normalized.path, { withFileTypes: true });
-	const hideMasked = maskReadCell(policy.profile) !== "allow";
+	const hideMasked = policy !== null && maskReadCell(policy.profile) !== "allow";
 	let maskedOmitted = 0;
 	const visible: string[] = [];
 	for (const entry of entries) {
-		if (hideMasked && maskedReadPathReason(entry.name, policy.config) !== null) {
+		if (hideMasked && policy !== null && maskedReadPathReason(entry.name, policy.config) !== null) {
 			maskedOmitted++;
 			continue;
 		}
@@ -81,7 +81,7 @@ function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, polic
 	});
 }
 
-function statAction(normalized: Extract<NormalizedFsList, { action: "stat" }>, policy: PolicyState) {
+function statAction(normalized: Extract<NormalizedFsList, { action: "stat" }>, policy: PolicyState | null) {
 	const st = lstatSync(normalized.path);
 	const refusal = readRefusal(normalized.path, policy, { allowDangling: st.isSymbolicLink() });
 	if (refusal) return errorResult("fs_list", "stat", refusal);
@@ -105,7 +105,7 @@ function isAsciiWhitespace(byte: number): boolean {
 	return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d || byte === 0x0c || byte === 0x0b;
 }
 
-function wcAction(normalized: Extract<NormalizedFsList, { action: "wc" }>, policy: PolicyState) {
+function wcAction(normalized: Extract<NormalizedFsList, { action: "wc" }>, policy: PolicyState | null) {
 	const refusal = readRefusal(normalized.path, policy);
 	if (refusal) return errorResult("fs_list", "wc", refusal);
 	const fd = openSync(normalized.path, constants.O_RDONLY);
@@ -140,7 +140,7 @@ function wcAction(normalized: Extract<NormalizedFsList, { action: "wc" }>, polic
 	return okResult(`${lines} ${words} ${total} ${normalized.path}`, { action: "wc" });
 }
 
-function runFsList(input: unknown, policy: PolicyState, cwd: string, signal?: AbortSignal) {
+function runFsList(input: unknown, policy: PolicyState | null, cwd: string, signal?: AbortSignal) {
 	const normalized = normalizeFsList(input, cwd);
 	const action = normalized.action;
 	if (signal?.aborted) return errorResult("fs_list", action, "cancelled");
@@ -153,7 +153,7 @@ function runFsList(input: unknown, policy: PolicyState, cwd: string, signal?: Ab
 	}
 }
 
-function runFsManage(input: unknown, policy: PolicyState, cwd: string, signal?: AbortSignal) {
+function runFsManage(input: unknown, policy: PolicyState | null, cwd: string, signal?: AbortSignal) {
 	const normalized = normalizeFsManage(input, cwd);
 	const action = normalized.action;
 	if (signal?.aborted) return errorResult("fs_manage", action, "cancelled");
@@ -170,7 +170,7 @@ function runFsManage(input: unknown, policy: PolicyState, cwd: string, signal?: 
 				if (readErr) return errorResult("fs_manage", action, readErr);
 				const srcWriteErr = writeRefusal(normalized.source, policy);
 				if (srcWriteErr) return errorResult("fs_manage", action, srcWriteErr);
-				if (isCwdOrAncestorOrRoot(normalized.source, policy.cwd)) {
+				if (isCwdOrAncestorOrRoot(normalized.source, policy?.cwd ?? cwd)) {
 					return errorResult("fs_manage", action, `refusing to move cwd, ancestor, or root: ${normalized.source}`);
 				}
 				const realSource = tryRealpath(normalized.source) ?? normalized.source;
@@ -219,7 +219,7 @@ function runFsManage(input: unknown, policy: PolicyState, cwd: string, signal?: 
 				return okResult(`copied ${normalized.source} -> ${normalized.destination}`, { action });
 			}
 			case "remove": {
-				if (isCwdOrAncestorOrRoot(normalized.path, policy.cwd)) {
+				if (isCwdOrAncestorOrRoot(normalized.path, policy?.cwd ?? cwd)) {
 					return errorResult("fs_manage", action, `refusing to remove cwd, ancestor, or root: ${normalized.path}`);
 				}
 				const writeErr = writeRefusal(normalized.path, policy);
@@ -338,7 +338,7 @@ export default function fsExtension(pi: ExtensionAPI) {
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
 			executeStructured(pi, "fs_list", toolCallId, params, ctx, signal, async (snapshot, grant) =>
-				runFsList(snapshot, grant.policy, ctx.cwd, signal)),
+				runFsList(snapshot, grant?.policy ?? null, ctx.cwd, signal)),
 	});
 
 	pi.registerTool({
@@ -353,6 +353,6 @@ export default function fsExtension(pi: ExtensionAPI) {
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
 			executeStructured(pi, "fs_manage", toolCallId, params, ctx, signal, async (snapshot, grant) =>
-				runFsManage(snapshot, grant.policy, ctx.cwd, signal)),
+				runFsManage(snapshot, grant?.policy ?? null, ctx.cwd, signal)),
 	});
 }

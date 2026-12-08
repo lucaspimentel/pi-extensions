@@ -90,7 +90,7 @@ const KNOWN_TOOL_FIELDS: Record<string, string[]> = {
 	fffind: ["pattern", "path"],
 	find: ["pattern", "path"],
 	bash: ["command"],
-	git_read: ["subcommand", "rev", "ref", "path", "args"],
+	git_read: ["subcommand", "cwd", "rev", "ref", "path", "args"],
 	gh_read: ["subcommand", "repo", "pr", "issue", "ref", "path", "branch", "slug", "jq", "args"],
 };
 

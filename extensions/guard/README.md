@@ -21,11 +21,19 @@ the live guard implementations.
 ## Structured-tool rule foundation
 
 Guard has an opt-in adapter and effect authorization path for structured tools.
-`STRUCTURED_ADAPTERS` enrolls `fs_list` (`ls:<path>`, `stat:<path>`, `wc:<path>`)
-and `fs_manage` (`mkdir:<path>`, `move:source:<src>` / `move:destination:<dest>`,
+`STRUCTURED_ADAPTERS` enrolls `fs_list` (`ls:<path>`, `stat:<path>`, `wc:<path>`),
+`fs_manage` (`mkdir:<path>`, `move:source:<src>` / `move:destination:<dest>`,
 `copy:read:<src>` / `copy:write:<dest>`, `remove:<path>`, `chmod:<path>`,
-`ln:read:<target>` / `ln:write:<link>`). `toolRules` do not change permissions
-for `write`, `edit`, or unrelated tools that keep their existing routes.
+`ln:read:<target>` / `ln:write:<link>`), `git_read` (`<subcommand>:<cwd>`),
+and `git_write` (`<action>:<cwd>`, `branch-force:<cwd>`,
+`worktree_remove-force:<cwd>`, plus `push:<cwd>:<remote>:<ref>` /
+`push-force-with-lease:<cwd>:<remote>:<ref>` as `remote-write`, and
+`worktree_add:target:<path>` / `worktree_remove:target:<path>` /
+`worktree_remove-force:target:<path>`). `toolRules` do not change permissions
+for `write`, `edit`, or unrelated tools that keep their existing routes. When
+Guard is not loaded in the process, `executeStructured` passes `grant = null`
+so tools run without Guard-derived safeguards; once Guard is loaded, missing or
+invalid authorization fails closed.
 
 For an enrolled tool, `toolRules` has `deny`, `ask`, and `allow` arrays of
 objects such as `{ "tool": "fs_manage", "subject": "mkdir:/repo/*", "match": "glob" }`.
@@ -47,9 +55,10 @@ does not match an alias). They do not establish physical containment or prevent
 symlink replacement and check/use races. Each enrolled tool binds its validated
 input snapshot to execution via `executeStructured`, receives the authorized
 `PolicyState` grant, and enforces synchronous `realpath` symlink, secret-mask,
-and protected-path safeguards before running (`fs_manage` always refuses
-protected paths at execution time, even in `yolo`/`unrestricted`, with the
-residual interprocess symlink-swap window documented in `extensions/fs/safety.ts`).
+and protected-path safeguards before running (when Guard is loaded, `fs_manage`
+always refuses protected paths at execution time, even in `yolo`/`unrestricted`,
+with the residual interprocess symlink-swap window documented in
+`extensions/fs/safety.ts`).
 
 ## Tools and enforcement (step 3)
 

@@ -323,13 +323,13 @@ test("opaque authorization tokens cannot be replayed", async () => {
 	});
 });
 
-test("missing Guard or unenrolled tool fails closed without executing", async () => {
+test("Guard-loaded process fails closed when no authorizer answers or the tool is unenrolled", async () => {
 	let executed = false;
-	const absent = { events: { emit() {} } };
-	await assert.rejects(executeStructured(absent as any, "missing", "id", {}, {} as any, undefined, async () => { executed = true; }), /unavailable/);
 	await harness(async ({ api, ctx }) => {
 		await assert.rejects(executeStructured(api, "missing", "id", {}, ctx, undefined, async () => { executed = true; }), /unavailable/);
 	});
+	const absent = { events: { emit() {} } };
+	await assert.rejects(executeStructured(absent as any, "missing", "id", {}, {} as any, undefined, async () => { executed = true; }), /unavailable/);
 	assert.equal(executed, false);
 });
 

@@ -5,6 +5,7 @@ import type { ResolvedGuardConfig } from "./config.ts";
 import type { PolicyState } from "./decision.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
+import { gitReadAdapter, gitWriteAdapter } from "../../git-read/adapters.ts";
 
 export const STRUCTURED_AUTHORIZATION = "guard:structured:authorize";
 
@@ -21,6 +22,18 @@ interface StructuredAuthorizationRequest {
 }
 
 const STRUCTURED_REQUESTS_KEY = Symbol.for("pi-extensions.guard.structuredRequests.v1");
+const STRUCTURED_AUTHORIZER_KEY = Symbol.for("pi-extensions.guard.structuredAuthorizer.v1");
+
+function markAuthorizerRegistered(): void {
+	const g = globalThis as Record<symbol, unknown>;
+	if (g[STRUCTURED_AUTHORIZER_KEY] === true) return;
+	Object.defineProperty(globalThis, STRUCTURED_AUTHORIZER_KEY, {
+		value: true,
+		writable: false,
+		configurable: false,
+		enumerable: false,
+	});
+}
 
 interface PendingStructuredRequest {
 	readonly request: Readonly<StructuredAuthorizationRequest>;
@@ -48,6 +61,7 @@ function sharedRequestsMap(): WeakMap<object, PendingStructuredRequest> {
 
 /** Only Guard's registered handler receives request data; the event carries an opaque token. */
 export function structuredAuthorizationHandler(authorize: (request: StructuredAuthorizationRequest) => Promise<() => StructuredGrant>) {
+	markAuthorizerRegistered();
 	const requests = sharedRequestsMap();
 	return (token: unknown): void => {
 		if (typeof token !== "object" || token === null) return;
@@ -58,12 +72,14 @@ export function structuredAuthorizationHandler(authorize: (request: StructuredAu
 }
 
 /** Call from the tool's execute method, after Pi has run all tool_call handlers.
- * Receives the authorized StructuredGrant (including PolicyState) from handoff.
+ * Receives the authorized StructuredGrant (including PolicyState) from handoff,
+ * or null when no Guard authorizer is loaded in the process. Once Guard has
+ * registered, missing or invalid authorization fails closed.
  * Local filesystem adapters additionally need their own symlink/TOCTOU safeguards. */
 export async function executeStructured<TInput, TResult>(
 	pi: ExtensionAPI, tool: string, toolCallId: string, input: TInput,
 	ctx: ExtensionContext, signal: AbortSignal | undefined,
-	execute: (snapshot: TInput, grant: StructuredGrant) => Promise<TResult>,
+	execute: (snapshot: TInput, grant: StructuredGrant | null) => Promise<TResult>,
 ): Promise<TResult> {
 	const requests = sharedRequestsMap();
 	const snapshot = structuredClone(input);
@@ -84,7 +100,12 @@ export async function executeStructured<TInput, TResult>(
 	});
 	requests.set(token, entry);
 	try { pi.events.emit(STRUCTURED_AUTHORIZATION, token); } finally { requests.delete(token); }
-	if (!authorizePromise) throw new Error("guard: structured authorization unavailable");
+	if (!authorizePromise) {
+		if ((globalThis as Record<symbol, unknown>)[STRUCTURED_AUTHORIZER_KEY] === true) {
+			throw new Error("guard: structured authorization unavailable");
+		}
+		return execute(snapshot, null);
+	}
 	const handoff = await authorizePromise;
 	const grant = handoff();
 	if (!grant?.policy || typeof grant.policy !== "object") {
@@ -105,10 +126,12 @@ export interface StructuredCall {
 
 export type StructuredAdapter = (input: unknown, cwd: string) => StructuredCall;
 export type StructuredRegistry = ReadonlyMap<string, StructuredAdapter>;
-/** Production structured adapters enrolled in Guard (fs_list, fs_manage). */
+/** Production structured adapters enrolled in Guard. */
 export const STRUCTURED_ADAPTERS: StructuredRegistry = new Map([
 	["fs_list", fsListAdapter],
 	["fs_manage", fsManageAdapter],
+	["git_read", gitReadAdapter],
+	["git_write", gitWriteAdapter],
 ]);
 
 export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, cwd: string): StructuredCall {

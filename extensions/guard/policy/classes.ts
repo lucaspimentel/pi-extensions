@@ -82,8 +82,7 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	fs_list: "local-read",
 	fffind: "local-read",
 	ffgrep: "local-read",
-	// Reads repo data through the allowlisted read-only git spawn
-	// (extensions/git-read/); no path argument, treated as inside the roots.
+	// Authorized per effect on cwd at execute (policy/structured.ts).
 	git_read: "local-read",
 	// Reads GitHub state (PRs, issues) through the allowlisted read-only gh
 	// spawn (extensions/gh-read/); a network read on every invocation, so
@@ -100,6 +99,8 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	edit: "local-write",
 	// Authorized per effect at execute (policy/structured.ts); listed here for classification consumers.
 	fs_manage: "local-write",
+	// Authorized per effect at execute (policy/structured.ts); push also emits a remote-write effect.
+	git_write: "local-write",
 	memory_write: "local-write",
 	memory_forget: "local-write",
 	memory_restore: "local-write",

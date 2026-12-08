@@ -24,11 +24,11 @@ interface RegisteredTool {
 	renderCall?: (args: unknown, theme: unknown, context: unknown) => Component;
 }
 
-function register(extension: (pi: never) => void): RegisteredTool {
+function register(extension: (pi: never) => void, toolName?: string): RegisteredTool {
 	let captured: RegisteredTool | undefined;
 	extension({
 		registerTool: (definition: RegisteredTool) => {
-			captured = definition;
+			if (toolName === undefined || definition.name === toolName) captured = definition;
 		},
 	} as never);
 	assert.ok(captured, "extension must register a tool");
@@ -36,7 +36,7 @@ function register(extension: (pi: never) => void): RegisteredTool {
 }
 
 const ghRead = register(ghReadExtension as never);
-const gitRead = register(gitReadExtension as never);
+const gitRead = register(gitReadExtension as never, "git_read");
 
 /** `fg(role, text)` -> `<role>text</role>`, `bold(text)` -> `**text**`. */
 const theme = {

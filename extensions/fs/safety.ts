@@ -55,7 +55,8 @@ export function insideSet(p: string, set: readonly string[]): boolean {
 	return set.length > 0 && pathInsideAllowedRoots(p, set[0], set);
 }
 
-export function readRefusal(lexical: string, policy: PolicyState, options?: { allowDangling?: boolean }): string | null {
+export function readRefusal(lexical: string, policy: PolicyState | null, options?: { allowDangling?: boolean }): string | null {
+	if (policy === null) return null;
 	const real = options?.allowDangling ? (tryRealpath(lexical) ?? realExistingPrefix(lexical)) : realpathSync(lexical);
 	if (maskReadCell(policy.profile) !== "allow" && maskedReadPathReason(real, policy.config) !== null) {
 		return `${lexical} resolves to a secret-masked path (${real})`;
@@ -66,13 +67,15 @@ export function readRefusal(lexical: string, policy: PolicyState, options?: { al
 	return null;
 }
 
-export function isProtectedLexicalOrReal(target: string, policy: PolicyState): boolean {
+export function isProtectedLexicalOrReal(target: string, policy: PolicyState | null): boolean {
+	if (policy === null) return false;
 	const config = policy.config;
 	const realCwd = tryRealpath(config.cwd) ?? config.cwd;
 	return makeIsProtectedPath(config)(target) || makeIsProtectedPath({ ...config, cwd: realCwd })(target);
 }
 
-export function writeRefusal(lexical: string, policy: PolicyState): string | null {
+export function writeRefusal(lexical: string, policy: PolicyState | null): string | null {
+	if (policy === null) return null;
 	const realTarget = realExistingPrefix(lexical);
 	if (isProtectedLexicalOrReal(realTarget, policy)) {
 		return `${lexical} resolves to a protected path (${realTarget})`;
@@ -113,7 +116,8 @@ export function pathExistsLstat(p: string): boolean {
  * Walk a directory tree without following symlinks and return the first
  * protected nested entry name/path found at any depth, or null if clean.
  */
-export function containsProtectedDescendant(root: string, policy: PolicyState): string | null {
+export function containsProtectedDescendant(root: string, policy: PolicyState | null): string | null {
+	if (policy === null) return null;
 	const nested = new Set<string>(makeIsProtectedPath(policy.config).nested);
 	const stack: Array<{ dir: string; rel: string }> = [{ dir: root, rel: "" }];
 	while (stack.length > 0) {

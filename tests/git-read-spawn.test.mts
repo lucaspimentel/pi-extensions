@@ -18,6 +18,8 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { afterEach, mock, test } from "node:test";
 
+import { mergeConfig } from "../extensions/guard/policy/config.ts";
+import { STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler } from "../extensions/guard/policy/structured.ts";
 import {
 	DATE_FORMATS,
 	FORMAT_SPECIFIERS,
@@ -888,12 +890,27 @@ interface ToolResult {
 
 function register(): RegisteredTool {
 	let captured: RegisteredTool | undefined;
+	const events = new EventEmitter();
+	events.on(
+		STRUCTURED_AUTHORIZATION,
+		structuredAuthorizationHandler(async (req) => () => ({
+			policy: {
+				profile: "default",
+				config: mergeConfig({}, {}, req.ctx.cwd),
+				sandboxMode: "full",
+				cwd: req.ctx.cwd,
+				workspaceLocked: false,
+				interactive: true,
+			},
+		})),
+	);
 	gitReadExtension({
+		events,
 		registerTool: (definition: RegisteredTool) => {
-			captured = definition;
+			if (definition.name === "git_read") captured = definition;
 		},
 	} as never);
-	assert.ok(captured, "extension must register a tool");
+	assert.ok(captured, "extension must register git_read");
 	return captured!;
 }
 
@@ -1019,4 +1036,54 @@ test("registered tool: the guidelines name the full-SHA format", () => {
 		guidelines.some((line) => line.includes('["-n", "1", "--format=%H"]')),
 		`a guideline shows the concrete invocation: ${guidelines.join(" | ")}`,
 	);
+});
+
+test("registered tool: cwd resolves relative to session cwd", async () => {
+	const spawns = harness(scriptOk(path.resolve("/repo/sub"), " M file.txt\n"));
+	const result = await callTool({ subcommand: "status", cwd: "sub" }, "/repo");
+	assert.equal(result.isError, undefined);
+	assert.equal(spawns[0]!.options.cwd, path.resolve("/repo/sub"));
+	assert.equal(spawns[1]!.options.cwd, path.resolve("/repo/sub"));
+});
+
+test("registered tool: config --null --list drops credential keys and redacts URLs", async () => {
+	const rawNull = [
+		"user.name\nAlice",
+		"credential.helper\nosxkeychain",
+		"http.https://x/.extraheader\nAUTHORIZATION: basic secret",
+		"remote.origin.url\nhttps://u:tok@h/x.git",
+	].join("\0") + "\0";
+	harness(scriptOk("/repo", rawNull));
+	const result = await callTool({ subcommand: "config", args: ["--list"] });
+	assert.equal(result.isError, undefined);
+	const text = result.content[0]!.text;
+	assert.ok(!text.includes("tok"));
+	assert.ok(!text.includes("credential."));
+	assert.ok(!text.includes("extraheader"));
+	assert.ok(text.includes("user.name=Alice"));
+	assert.ok(text.includes("remote.origin.url=https://<redacted>@h/x.git"));
+});
+
+test("registered tool: remote -v redacts embedded URL credentials", async () => {
+	harness(scriptOk("/repo", "origin\thttps://user:secret@github.com/org/repo.git (fetch)\n"));
+	const result = await callTool({ subcommand: "remote", args: ["-v"] });
+	assert.equal(result.isError, undefined);
+	const text = result.content[0]!.text;
+	assert.ok(!text.includes("secret"));
+	assert.ok(text.includes("https://<redacted>@github.com/org/repo.git"));
+});
+
+test("buildChildEnv userConfig option keeps inherited global/system config", () => {
+	const oldGlobal = process.env.GIT_CONFIG_GLOBAL;
+	process.env.GIT_CONFIG_GLOBAL = "/tmp/custom-gitconfig";
+	try {
+		assert.equal(buildChildEnv().GIT_CONFIG_GLOBAL, "/dev/null");
+		assert.equal(buildChildEnv().GIT_CONFIG_SYSTEM, "/dev/null");
+		const cfgEnv = buildChildEnv({ userConfig: true });
+		assert.equal(cfgEnv.GIT_CONFIG_GLOBAL, "/tmp/custom-gitconfig");
+		assert.notEqual(cfgEnv.GIT_CONFIG_SYSTEM, "/dev/null");
+	} finally {
+		if (oldGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = oldGlobal;
+	}
 });

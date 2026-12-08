@@ -15,16 +15,23 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { normalizeInvocation, validateInvocation, type GitSubcommand } from "./validate.ts";
-import { runGit } from "./spawn.ts";
+import { readRefusal } from "../fs/safety.ts";
+import { executeStructured } from "../guard/policy/structured.ts";
 import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { gitReadCwd } from "./adapters.ts";
+import { runGit } from "./spawn.ts";
+import { gitReadStdoutTransform, normalizeInvocation, SUBCOMMANDS, validateInvocation, type GitSubcommand } from "./validate.ts";
+import { registerGitWrite } from "./write.ts";
 
 const gitReadParams = Type.Object({
 	subcommand: Type.Optional(
 		Type.Union(
-			[Type.Literal("diff"), Type.Literal("log"), Type.Literal("show"), Type.Literal("status")],
+			SUBCOMMANDS.map((s) => Type.Literal(s)),
 			{ description: "Read-only git subcommand to run. If omitted, args[0] must name the subcommand instead." },
 		),
+	),
+	cwd: Type.Optional(
+		Type.String({ description: "Repository directory (absolute, ~, or relative to session cwd); defaults to session cwd." }),
 	),
 	args: Type.Optional(
 		Type.Array(Type.String(), {
@@ -82,12 +89,12 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 		name: "git_read",
 		label: "Git Read",
 		description:
-			"Run a read-only git command (diff, log, show, status) in the current repository. Only allowlisted flags are accepted; output is capped and the command never mutates the repo. Use it to inspect diffs, history, and working-tree state instead of asking the user to paste them.",
-		promptSnippet: "Run read-only git commands (diff, log, show, status)",
+			"Run a read-only git command (diff, log, show, status, rev-parse, ls-files, remote, config, rev-list, worktree list, branch, merge-base, tag) in the target repository. Only allowlisted flags are accepted; output is capped, credentials are redacted, and the command never mutates the repo.",
+		promptSnippet: "Run read-only git commands (diff, log, show, status, rev-parse, ls-files, branch, etc.)",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		promptGuidelines: [
-			"Prefer git_read over asking the user to paste diffs or logs; it runs sandboxed read-only git in the session's cwd.",
-			"Always pass the subcommand in its dedicated `subcommand` property (diff, log, show, or status); pass revs, flags, and pathspecs in args, e.g. subcommand 'diff' with args ['HEAD~1', '--', 'src/'].",
+			"Prefer git_read over asking the user to paste diffs or logs or running git read commands in a shell; pass `cwd` instead of `cd && git`.",
+			"Always pass the subcommand in its dedicated `subcommand` property (e.g. diff, log, show, status, rev-parse, ls-files, branch, worktree, config, remote); pass revs, flags, and pathspecs in args, e.g. subcommand 'diff' with args ['HEAD~1', '--', 'src/'].",
 			"For a full commit SHA, use subcommand 'log' with args [\"-n\", \"1\", \"--format=%H\"] instead of parsing the default log output.",
 		],
 		parameters: gitReadParams,
@@ -95,47 +102,70 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 			const text = context?.expanded === true ? gitReadExpandedLine(args, theme) : gitReadCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const normalized = normalizeInvocation(params);
-			if (!normalized.ok) {
+		async execute(id, params, signal, _onUpdate, ctx) {
+			return executeStructured(pi, "git_read", id, params, ctx, signal, async (snapshot, grant) => {
+				const repoCwd = gitReadCwd(snapshot, ctx.cwd);
+				const refusal = readRefusal(repoCwd, grant?.policy ?? null, { allowDangling: true });
+				if (refusal !== null) {
+					return {
+						content: [{ type: "text", text: `git_read: ${refusal}` }],
+						details: {
+							subcommand: (snapshot.subcommand ?? "unknown") as GitSubcommand,
+							exitCode: null,
+							timedOut: false,
+							truncated: false,
+							failureReason: refusal,
+						},
+						isError: true,
+					};
+				}
+				const normalized = normalizeInvocation(snapshot);
+				if (!normalized.ok) {
+					return {
+						content: [{ type: "text", text: `git_read: ${normalized.reason}` }],
+						details: {
+							subcommand: (snapshot.subcommand ?? "unknown") as GitSubcommand,
+							exitCode: null,
+							timedOut: false,
+							truncated: false,
+							failureReason: normalized.reason,
+						},
+						isError: true,
+					};
+				}
+				const checked = validateInvocation(normalized.subcommand, normalized.args);
+				if (!checked.ok) {
+					return {
+						content: [{ type: "text", text: `git_read: ${checked.reason}` }],
+						details: {
+							subcommand: normalized.subcommand,
+							exitCode: null,
+							timedOut: false,
+							truncated: false,
+							failureReason: checked.reason,
+						},
+						isError: true,
+					};
+				}
+				const result = await runGit(
+					checked.argv,
+					repoCwd,
+					gitReadStdoutTransform(normalized.subcommand, checked.argv),
+					{ userConfig: normalized.subcommand === "config" },
+				);
 				return {
-					content: [{ type: "text", text: `git_read: ${normalized.reason}` }],
-					details: {
-						subcommand: (params.subcommand ?? "unknown") as GitSubcommand,
-						exitCode: null,
-						timedOut: false,
-						truncated: false,
-						failureReason: normalized.reason,
-					},
-					isError: true,
-				};
-			}
-			const checked = validateInvocation(normalized.subcommand, normalized.args);
-			if (!checked.ok) {
-				return {
-					content: [{ type: "text", text: `git_read: ${checked.reason}` }],
+					content: [{ type: "text", text: result.text }],
 					details: {
 						subcommand: normalized.subcommand,
-						exitCode: null,
-						timedOut: false,
-						truncated: false,
-						failureReason: checked.reason,
+						exitCode: result.exitCode,
+						timedOut: result.timedOut,
+						truncated: result.truncated,
+						...(result.failureReason !== undefined ? { failureReason: result.failureReason } : {}),
 					},
-					isError: true,
+					...(result.ok ? {} : { isError: true }),
 				};
-			}
-			const result = await runGit(checked.argv, ctx.cwd);
-			return {
-				content: [{ type: "text", text: result.text }],
-				details: {
-					subcommand: normalized.subcommand,
-					exitCode: result.exitCode,
-					timedOut: result.timedOut,
-					truncated: result.truncated,
-					...(result.failureReason !== undefined ? { failureReason: result.failureReason } : {}),
-				},
-				...(result.ok ? {} : { isError: true }),
-			};
+			});
 		},
 	});
+	registerGitWrite(pi);
 }

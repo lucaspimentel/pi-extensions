@@ -215,7 +215,8 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			return undefined;
 		}
 		case "gh_read":
-		case "git_read": {
+		case "git_read":
+		case "git_write": {
 			// Both are line-count rows (their payloads are heterogeneous, so there is
 			// no count noun), and both report a capped result the way the read row
 			// does. The suffix is for a success only: a failure line already carries

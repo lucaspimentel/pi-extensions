@@ -19,7 +19,7 @@
  * argv is consumed verbatim from validate.ts; nothing is appended here.
  */
 
-import { GLOBAL_OPTIONS } from "./validate.ts";
+import { GLOBAL_OPTIONS, redactUrlCredentials } from "./validate.ts";
 import {
 	boundedExec,
 	cwdInsideToplevel,
@@ -49,7 +49,10 @@ export const STRIPPED_ENV = [
  * Environment values injected after stripping, so they win over anything
  * inherited. Per the design's trust model: no pager, no prompts, no askpass
  * helpers, and system/global git configs nulled (repo config still applies;
- * the -c overrides from GLOBAL_OPTIONS win over it).
+ * the -c overrides from GLOBAL_OPTIONS win over it). For `config`,
+ * `buildChildEnv({ userConfig: true })` omits the `/dev/null` config overrides
+ * so `--global` and `--system` reads work while `worktreeCheckPassed` keeps
+ * them nulled.
  */
 export const INJECTED_ENV = {
 	GIT_PAGER: "cat",
@@ -81,10 +84,14 @@ export interface GitRunResult {
  * so the injected values always win. Everything else (PATH, HOME, locale) is
  * inherited untouched.
  */
-export function buildChildEnv(): Record<string, string | undefined> {
+export function buildChildEnv(options: { userConfig?: boolean } = {}): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = { ...process.env };
 	for (const key of STRIPPED_ENV) delete env[key];
 	Object.assign(env, INJECTED_ENV);
+	if (options.userConfig) {
+		env.GIT_CONFIG_SYSTEM = process.env.GIT_CONFIG_SYSTEM;
+		env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL;
+	}
 	return env;
 }
 
@@ -102,7 +109,12 @@ async function worktreeCheckPassed(cwd: string): Promise<boolean> {
  * environment and resource limits. Composes the worktree gate, the bounded
  * exec core, and the failure contract into a result that never throws.
  */
-export async function runGit(argv: readonly string[], cwd: string): Promise<GitRunResult> {
+export async function runGit(
+	argv: readonly string[],
+	cwd: string,
+	transformStdout?: (stdout: string) => string,
+	options?: { userConfig?: boolean },
+): Promise<GitRunResult> {
 	const gatePassed = await worktreeCheckPassed(cwd);
 	if (!gatePassed) {
 		return {
@@ -115,7 +127,8 @@ export async function runGit(argv: readonly string[], cwd: string): Promise<GitR
 		};
 	}
 
-	const outcome = await boundedExec("git", argv, buildChildEnv(), cwd);
+	const outcome = await boundedExec("git", argv, buildChildEnv(options), cwd);
+	const stdout = transformStdout ? transformStdout(outcome.stdout) : outcome.stdout;
 
 	let text: string;
 	let failureReason: string;
@@ -124,17 +137,85 @@ export async function runGit(argv: readonly string[], cwd: string): Promise<GitR
 		text = `git_read: ${failureReason}`;
 	} else if (outcome.timedOut) {
 		failureReason = `git timed out after ${TIMEOUT_MS} ms`;
-		const collected = [outcome.stderr, outcome.stdout].filter((part) => part.length > 0).join("\n");
+		const collected = [outcome.stderr, stdout].filter((part) => part.length > 0).join("\n");
 		text = `git_read: ${failureReason}${collected.length > 0 ? `\n${collected}` : ""}`;
 	} else if (outcome.code !== 0) {
 		failureReason = `git exited with code ${outcome.code}`;
-		text = `git_read: ${failureReason}\n${outcome.stderr}${outcome.stdout}`;
+		text = `git_read: ${failureReason}\n${outcome.stderr}${stdout}`;
 	} else {
 		failureReason = "";
-		text = outcome.stdout;
+		text = stdout;
 	}
 	if (outcome.truncated) {
 		text += `\n[git_read: output truncated, showing ${outcome.retainedBytes} of ${outcome.totalBytes} bytes]`;
+	}
+
+	const ok = outcome.code === 0 && outcome.spawnError === undefined && !outcome.timedOut;
+	return {
+		ok,
+		text,
+		exitCode: outcome.code,
+		timedOut: outcome.timedOut,
+		truncated: outcome.truncated,
+		...(ok ? {} : { failureReason }),
+	};
+}
+
+export const WRITE_STRIPPED_ENV = [...STRIPPED_ENV, "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH"] as const;
+
+export const WRITE_INJECTED_ENV = {
+	GIT_PAGER: "cat",
+	GIT_TERMINAL_PROMPT: "0",
+	GIT_EDITOR: "true",
+	GIT_SEQUENCE_EDITOR: "true",
+	GIT_MERGE_AUTOEDIT: "no",
+} as const;
+
+export const WRITE_TIMEOUT_MS = 120_000;
+
+export function buildWriteEnv(): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = { ...process.env };
+	for (const key of WRITE_STRIPPED_ENV) delete env[key];
+	Object.assign(env, WRITE_INJECTED_ENV);
+	return env;
+}
+
+export async function runGitWrite(argv: readonly string[], cwd: string): Promise<GitRunResult> {
+	const gatePassed = await worktreeCheckPassed(cwd);
+	if (!gatePassed) {
+		return {
+			ok: false,
+			text: "git_write: not inside a git worktree",
+			exitCode: null,
+			timedOut: false,
+			truncated: false,
+			failureReason: "not inside a git worktree",
+		};
+	}
+
+	const outcome = await boundedExec("git", argv, buildWriteEnv(), cwd, { timeoutMs: WRITE_TIMEOUT_MS });
+	const stdout = redactUrlCredentials(outcome.stdout);
+	const stderr = redactUrlCredentials(outcome.stderr);
+
+	let text: string;
+	let failureReason: string;
+	if (outcome.spawnError !== undefined) {
+		failureReason = `failed to run git: ${outcome.spawnError}`;
+		text = `git_write: ${failureReason}`;
+	} else if (outcome.timedOut) {
+		failureReason = `git timed out after ${WRITE_TIMEOUT_MS} ms`;
+		const collected = [stderr, stdout].filter((part) => part.length > 0).join("\n");
+		text = `git_write: ${failureReason}${collected.length > 0 ? `\n${collected}` : ""}`;
+	} else if (outcome.code !== 0) {
+		failureReason = `git exited with code ${outcome.code}`;
+		text = `git_write: ${failureReason}\n${stderr}${stdout}`;
+	} else {
+		failureReason = "";
+		const combined = [stdout, stderr].filter((part) => part.length > 0).join("\n");
+		text = combined.length > 0 ? combined : "git_write: completed";
+	}
+	if (outcome.truncated) {
+		text += `\n[git_write: output truncated, showing ${outcome.retainedBytes} of ${outcome.totalBytes} bytes]`;
 	}
 
 	const ok = outcome.code === 0 && outcome.spawnError === undefined && !outcome.timedOut;

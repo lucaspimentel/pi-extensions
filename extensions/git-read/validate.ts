@@ -14,9 +14,28 @@
  *   status:        [...GLOBAL_OPTIONS, "status", "--porcelain", ...statusFlags]
  */
 
-export const SUBCOMMANDS = ["diff", "log", "show", "status"] as const;
+export const SUBCOMMANDS = [
+	"diff",
+	"log",
+	"show",
+	"status",
+	"rev-parse",
+	"ls-files",
+	"remote",
+	"config",
+	"rev-list",
+	"worktree",
+	"branch",
+	"merge-base",
+	"tag",
+] as const;
 
 export type GitSubcommand = (typeof SUBCOMMANDS)[number];
+type CoreSubcommand = "diff" | "log" | "show" | "status" | "rev-list";
+
+export const REMOTE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const CONFIG_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(\.[^\s\u0000-\u001F]+)?$/;
+const SORT_KEY_RE = /^-?[a-z][a-z:-]*$/;
 
 /**
  * Injected global options, prepended for every subcommand (never
@@ -52,7 +71,7 @@ export const MAX_COUNT_MAX = 10000;
 /** Hardcoded flag appended to status; --porcelain is never user-suppliable. */
 const STATUS_PORCELAIN = "--porcelain";
 
-const BOOLEAN_FLAGS: Record<GitSubcommand, ReadonlySet<string>> = {
+const BOOLEAN_FLAGS: Record<CoreSubcommand, ReadonlySet<string>> = {
 	diff: new Set([
 		"--stat",
 		"--shortstat",
@@ -68,10 +87,22 @@ const BOOLEAN_FLAGS: Record<GitSubcommand, ReadonlySet<string>> = {
 	log: new Set(["-p", "--oneline", "--stat", "--no-merges", "--first-parent", "--decorate"]),
 	show: new Set(["--stat", "--no-patch", "-s", "--oneline", "-p", "--patch"]),
 	status: new Set(["--short", "--branch"]),
+	"rev-list": new Set([
+		"--count",
+		"--left-right",
+		"--first-parent",
+		"--no-merges",
+		"--merges",
+		"--reverse",
+		"--all",
+		"--branches",
+		"--tags",
+		"--remotes",
+	]),
 };
 
 /** Human-readable value-flag forms, listed in unknown-flag rejections. */
-const VALUE_FLAG_FORMS: Record<GitSubcommand, string> = {
+const VALUE_FLAG_FORMS: Record<CoreSubcommand, string> = {
 	diff: "-U<n>, --unified=<n>",
 	log:
 		"-n <n>, -n<n>, -<n>, --max-count=<n>, --format=<format>, --pretty=<format>, " +
@@ -80,6 +111,7 @@ const VALUE_FLAG_FORMS: Record<GitSubcommand, string> = {
 		"-U<n>, --unified=<n>, -n <n>, -n<n>, -<n>, --max-count=<n>, " +
 		"--format=<format>, --pretty=<format>, --date=<date>",
 	status: "none",
+	"rev-list": "-n <n>, -n<n>, -<n>, --max-count=<n>",
 };
 
 /**
@@ -208,7 +240,7 @@ export function normalizeInvocation(raw: RawInvocation): { ok: true; subcommand:
 	return { ok: true, subcommand: subcommand as GitSubcommand, args };
 }
 
-function allowedFlagsText(subcommand: GitSubcommand): string {
+function allowedFlagsText(subcommand: CoreSubcommand): string {
 	return [...BOOLEAN_FLAGS[subcommand], VALUE_FLAG_FORMS[subcommand]].join(", ");
 }
 
@@ -424,6 +456,19 @@ export function validateInvocation(
 		return { ok: true, argv: [...GLOBAL_OPTIONS, "status", STATUS_PORCELAIN, ...flags] };
 	}
 
+	if (subcommand === "config") return validateConfig(args);
+	if (
+		subcommand === "rev-parse" ||
+		subcommand === "ls-files" ||
+		subcommand === "merge-base" ||
+		subcommand === "worktree" ||
+		subcommand === "remote" ||
+		subcommand === "branch" ||
+		subcommand === "tag"
+	) {
+		return validateSimple(subcommand, args);
+	}
+
 	const validated: string[] = [];
 	let pastSeparator = false;
 	// diff-only guard state: git diff parses its pre-`--` arguments as range
@@ -478,10 +523,280 @@ export function validateInvocation(
 		validated.push(token);
 	}
 
+	const prefix = subcommand === "rev-list" ? [] : DIFF_LOG_SHOW_OPTIONS;
 	return {
 		ok: true,
-		argv: [...GLOBAL_OPTIONS, subcommand, ...DIFF_LOG_SHOW_OPTIONS, ...validated],
+		argv: [...GLOBAL_OPTIONS, subcommand, ...prefix, ...validated],
 	};
+}
+
+function isBlockedConfigKey(key: string): boolean {
+	const lower = key.toLowerCase();
+	return lower.startsWith("credential.") || lower.endsWith(".extraheader");
+}
+
+const CONFIG_SCOPE_FLAGS = new Set(["--local", "--global", "--system"]);
+const CONFIG_DISPLAY_FLAGS = new Set(["--show-origin", "--show-scope"]);
+
+function validateConfig(args: readonly string[]): ValidInvocation | InvalidInvocation {
+	const validated: string[] = [];
+	let scope: string | undefined;
+	const seenDisplay = new Set<string>();
+	let index = 0;
+	while (index < args.length) {
+		const token = args[index]!;
+		if (CONFIG_SCOPE_FLAGS.has(token)) {
+			if (scope !== undefined) {
+				return { ok: false, reason: `git config accepts at most one scope flag; got '${scope}' and '${token}'` };
+			}
+			scope = token;
+			validated.push(token);
+			index += 1;
+			continue;
+		}
+		if (CONFIG_DISPLAY_FLAGS.has(token)) {
+			if (seenDisplay.has(token)) {
+				return { ok: false, reason: `duplicate git config flag '${token}'` };
+			}
+			seenDisplay.add(token);
+			validated.push(token);
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	const mode = args[index];
+	if (mode === undefined) {
+		return { ok: false, reason: "git config requires --list, --get <key>, --get-all <key>, or --get-regexp <pattern>" };
+	}
+	if (mode === "--list" || mode === "-l") {
+		if (args.length > index + 1) {
+			return { ok: false, reason: `unexpected argument '${args[index + 1]}' after git config ${mode}` };
+		}
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "config", "--null", ...validated, mode] };
+	}
+	if (mode === "--get" || mode === "--get-all") {
+		const key = args[index + 1];
+		if (key === undefined || args.length > index + 2) {
+			return { ok: false, reason: `git config ${mode} requires exactly one config key` };
+		}
+		if (!CONFIG_KEY_RE.test(key)) {
+			return { ok: false, reason: `invalid config key '${key}'` };
+		}
+		if (isBlockedConfigKey(key)) {
+			return { ok: false, reason: `config key '${key}' is blocked: credential keys are never returned` };
+		}
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "config", ...validated, mode, key] };
+	}
+	if (mode === "--get-regexp") {
+		const pattern = args[index + 1];
+		if (pattern === undefined || args.length > index + 2) {
+			return { ok: false, reason: "git config --get-regexp requires exactly one pattern" };
+		}
+		const err = checkTextValue("--get-regexp", pattern);
+		if (err !== null) return { ok: false, reason: err };
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "config", "--null", ...validated, mode, pattern] };
+	}
+	return {
+		ok: false,
+		reason: `unsupported git config argument '${mode}'; allowed: [--local | --global | --system] [--show-origin] [--show-scope] (--list | -l | --get <key> | --get-all <key> | --get-regexp <pattern>)`,
+	};
+}
+
+const REV_PARSE_FLAGS = new Set([
+	"--show-toplevel",
+	"--git-dir",
+	"--git-common-dir",
+	"--absolute-git-dir",
+	"--is-inside-work-tree",
+	"--is-bare-repository",
+	"--show-prefix",
+	"--show-cdup",
+	"--abbrev-ref",
+	"--symbolic-full-name",
+	"--verify",
+	"--quiet",
+	"--short",
+]);
+
+const LS_FILES_FLAGS = new Set([
+	"--cached",
+	"--modified",
+	"--others",
+	"--deleted",
+	"--exclude-standard",
+	"--directory",
+	"--stage",
+	"--unmerged",
+	"--full-name",
+	"--error-unmatch",
+]);
+
+const MERGE_BASE_FLAGS = new Set(["--is-ancestor", "--fork-point", "--all", "--octopus", "--independent"]);
+
+const BRANCH_LIST_FLAGS = new Set(["--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current"]);
+const REV_ATTACHED_FLAGS = ["--merged", "--no-merged", "--contains", "--no-contains", "--points-at"];
+
+function checkRevAttachedFlag(token: string): string | null | undefined {
+	for (const flag of REV_ATTACHED_FLAGS) {
+		if (token === flag) return null;
+		if (token.startsWith(`${flag}=`)) {
+			const rev = token.slice(flag.length + 1);
+			return isValidRev(rev) ? null : `flag ${flag} requires a valid rev, got '${rev}'`;
+		}
+	}
+	if (token.startsWith("--sort=")) {
+		const key = token.slice("--sort=".length);
+		return SORT_KEY_RE.test(key) ? null : `flag --sort requires a valid sort key, got '${key}'`;
+	}
+	return undefined;
+}
+
+function validateSimple(
+	subcommand: "rev-parse" | "ls-files" | "merge-base" | "worktree" | "remote" | "branch" | "tag",
+	args: readonly string[],
+): ValidInvocation | InvalidInvocation {
+	if (subcommand === "worktree") {
+		if (args[0] !== "list") {
+			return { ok: false, reason: "git worktree only allows the 'list' sub-action" };
+		}
+		for (let i = 1; i < args.length; i++) {
+			const token = args[i]!;
+			if (token !== "--porcelain" && token !== "-v" && token !== "--verbose") {
+				return { ok: false, reason: `unknown argument '${token}' for git worktree list` };
+			}
+		}
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "worktree", ...args] };
+	}
+
+	if (subcommand === "remote") {
+		if (args.length === 0 || (args.length === 1 && (args[0] === "-v" || args[0] === "--verbose"))) {
+			return { ok: true, argv: [...GLOBAL_OPTIONS, "remote", ...args] };
+		}
+		if (args[0] === "get-url") {
+			let i = 1;
+			while (i < args.length && (args[i] === "--push" || args[i] === "--all")) i += 1;
+			const name = args[i];
+			if (name !== undefined && i === args.length - 1 && REMOTE_NAME_RE.test(name)) {
+				return { ok: true, argv: [...GLOBAL_OPTIONS, "remote", ...args] };
+			}
+		}
+		return { ok: false, reason: "git remote only allows [], ['-v'|'--verbose'], or ['get-url', (--push|--all)*, <name>]" };
+	}
+
+	if (subcommand === "rev-parse") {
+		for (const token of args) {
+			if (token === "--") return { ok: false, reason: "git rev-parse does not allow '--'" };
+			if (token.startsWith("-")) {
+				if (REV_PARSE_FLAGS.has(token)) continue;
+				if (token.startsWith("--short=")) {
+					const err = checkIntFlag("--short", token.slice("--short=".length), 4, 40);
+					if (err !== null) return { ok: false, reason: err };
+					continue;
+				}
+				return { ok: false, reason: `unknown flag '${token}' for git rev-parse` };
+			}
+			if (!isValidRev(token)) return { ok: false, reason: `invalid argument '${token}' for git rev-parse` };
+		}
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "rev-parse", ...args] };
+	}
+
+	if (subcommand === "ls-files") {
+		let pastSeparator = false;
+		for (const token of args) {
+			if (!pastSeparator && token === "--") {
+				pastSeparator = true;
+				continue;
+			}
+			if (!pastSeparator && token.startsWith("-")) {
+				if (!LS_FILES_FLAGS.has(token)) {
+					return { ok: false, reason: `unknown flag '${token}' for git ls-files` };
+				}
+				continue;
+			}
+			if (!isValidPath(token)) {
+				return { ok: false, reason: `invalid pathspec '${token}' for git ls-files` };
+			}
+		}
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "ls-files", ...args] };
+	}
+
+	if (subcommand === "merge-base") {
+		let revCount = 0;
+		for (const token of args) {
+			if (token === "--") return { ok: false, reason: "git merge-base does not allow '--'" };
+			if (token.startsWith("-")) {
+				if (!MERGE_BASE_FLAGS.has(token)) {
+					return { ok: false, reason: `unknown flag '${token}' for git merge-base` };
+				}
+				continue;
+			}
+			if (!isValidRev(token)) return { ok: false, reason: `invalid rev '${token}' for git merge-base` };
+			revCount += 1;
+		}
+		if (revCount === 0) return { ok: false, reason: "git merge-base requires at least one rev" };
+		return { ok: true, argv: [...GLOBAL_OPTIONS, "merge-base", ...args] };
+	}
+
+	// branch or tag (read-only forms only)
+	const hasListFlag = args.includes("--list") || args.includes("-l");
+	for (const token of args) {
+		if (token.startsWith("-")) {
+			const isAllowed = subcommand === "branch" ? BRANCH_LIST_FLAGS.has(token) : token === "-l" || token === "--list";
+			if (isAllowed) continue;
+			const attachedErr = checkRevAttachedFlag(token);
+			if (attachedErr !== undefined) {
+				if (attachedErr !== null) return { ok: false, reason: attachedErr };
+				continue;
+			}
+			return { ok: false, reason: `unknown or mutating flag '${token}' for git ${subcommand}` };
+		}
+		if (!hasListFlag) {
+			return { ok: false, reason: `git ${subcommand} pattern '${token}' requires --list or -l` };
+		}
+		if (!isValidRev(token)) {
+			return { ok: false, reason: `invalid pattern '${token}' for git ${subcommand}` };
+		}
+	}
+	return { ok: true, argv: [...GLOBAL_OPTIONS, subcommand, ...args] };
+}
+
+/** Redacts embedded credentials (https://user:token@host) in git output. */
+export function redactUrlCredentials(text: string): string {
+	return text.replace(/(https?:\/\/)[^\/\s@]+@/gi, "$1<redacted>@");
+}
+
+/**
+ * Parses `git config --null` stdout, drops `credential.*` and `*.extraheader`
+ * entries before rendering `key=value` lines, and redacts URL credentials.
+ */
+export function filterConfigNull(stdout: string, prefixFields = 0): string {
+	const tokens = stdout.split("\0");
+	const out: string[] = [];
+	for (let i = 0; i + prefixFields < tokens.length; i += prefixFields + 1) {
+		const entry = tokens[i + prefixFields]!;
+		if (entry === "") continue;
+		const nl = entry.indexOf("\n");
+		const key = nl === -1 ? entry : entry.slice(0, nl);
+		if (isBlockedConfigKey(key)) continue;
+		const rendered = nl === -1 ? key : `${key}=${entry.slice(nl + 1)}`;
+		const prefix = prefixFields > 0 ? tokens.slice(i, i + prefixFields) : [];
+		out.push([...prefix, rendered].join("\t"));
+	}
+	return redactUrlCredentials(out.join("\n") + (out.length > 0 ? "\n" : ""));
+}
+
+export function gitReadStdoutTransform(
+	subcommand: GitSubcommand,
+	argv: readonly string[],
+): ((stdout: string) => string) | undefined {
+	if (subcommand === "config") {
+		if (!argv.includes("--null")) return redactUrlCredentials;
+		const prefixFields = Number(argv.includes("--show-scope")) + Number(argv.includes("--show-origin"));
+		return (stdout: string) => filterConfigNull(stdout, prefixFields);
+	}
+	if (subcommand === "remote") return redactUrlCredentials;
+	return undefined;
 }
 
 /**
@@ -503,7 +818,7 @@ interface FlagHandling {
  * format, and date forms, and author is log-only.
  */
 function handleFlag(
-	subcommand: GitSubcommand,
+	subcommand: CoreSubcommand,
 	token: string,
 	args: readonly string[],
 	index: number,
@@ -528,7 +843,7 @@ function handleFlag(
 		}
 	}
 
-	if (subcommand === "log" || subcommand === "show") {
+	if (subcommand === "log" || subcommand === "show" || subcommand === "rev-list") {
 		if (token === "-n") {
 			return consumeIntValue("-n", args, index, 1, MAX_COUNT_MAX);
 		}
@@ -544,6 +859,9 @@ function handleFlag(
 			const raw = token.slice("--max-count=".length);
 			return { tokens: [token], consumed: 0, error: checkIntFlag("--max-count", raw, 1, MAX_COUNT_MAX) };
 		}
+	}
+
+	if (subcommand === "log" || subcommand === "show") {
 		if (token === "--format" || token === "--pretty") {
 			// git rejects a bare --format outright and treats a bare --pretty as
 			// --pretty=medium, which would reinterpret the next token as a rev.

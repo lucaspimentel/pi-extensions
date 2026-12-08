@@ -85,6 +85,7 @@ test("every built-in tool name maps to its class", () => {
 		["write", "local-write"],
 		["edit", "local-write"],
 		["fs_manage", "local-write"],
+		["git_write", "local-write"],
 		["memory_write", "local-write"],
 		["memory_forget", "local-write"],
 		["memory_restore", "local-write"],

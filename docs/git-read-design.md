@@ -149,8 +149,16 @@ dangerous, and git's own rev-vs-path disambiguation then applies).
 
 ## Allowlists
 
-- Subcommands: `diff`, `log`, `show`, `status`. Anything else is rejected,
-  naming the allowed set.
+- Subcommands: `diff`, `log`, `show`, `status`, `rev-parse`, `ls-files`,
+  `remote`, `config`, `rev-list`, `worktree` (`list` only), `branch`
+  (read-only list/show flags), `merge-base`, `tag` (read-only `-l`/`--list`).
+  Anything else is rejected, naming the allowed set.
+- `config` grammar: `[--local | --global | --system] [--show-origin]
+  [--show-scope] (--list | -l | --get <key> | --get-all <key> | --get-regexp
+  <pattern>)`. `--list` and `--get-regexp` inject `--null` and parse
+  NUL-delimited prefix groups (`--show-scope`/`--show-origin`) before rendering
+  tab-joined `key=value` lines; `credential.*` and `*.extraheader` are blocked
+  case-insensitively on every path, and URL credentials are redacted.
 - Flags, per subcommand; unknown flags are rejected, not ignored:
   - `diff`: `--stat`, `--shortstat`, `--numstat`, `--name-only`,
     `--name-status`, `--cached`, `--staged`, `--check`,
@@ -231,7 +239,10 @@ injected by the tool and never user-suppliable:
 - Environment for the child: `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`,
   `GIT_ASKPASS=echo`; `GIT_CONFIG_SYSTEM=/dev/null`,
   `GIT_CONFIG_GLOBAL=/dev/null` (repo config still applies, which is
-  intended; the `-c` overrides above win over it). Stripped from the
+  intended; the `-c` overrides above win over it). Exception: `config` runs
+  with `buildChildEnv({ userConfig: true })`, omitting the `/dev/null` config
+  overrides so `--global` and `--system` reads work while `worktreeCheckPassed`
+  keeps both nulled. Stripped from the
   inherited environment before spawn: `GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
   `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`,
@@ -338,6 +349,40 @@ exclude it leave the agents without it.
 - Main-session opt-in works via `--tools git_read` / `defaultTools` without
   registering it globally.
 - The guard treats `git_read` as `local-read` in every profile.
+
+## `git_write`
+
+Bundled in `extensions/git-read/` (`adapters.ts`, `write.ts`) and enrolled in
+Guard (`STRUCTURED_ADAPTERS` and `BUILTIN_CLASSES` as `local-write`):
+
+- **Typed actions:** `stage`, `commit`, `push`, `rebase`, `fetch`, `pull`,
+  `stash`, `restore`, `rm`, `switch`, `branch`, `worktree_add`,
+  `worktree_remove`, with optional `cwd` defaulting to `ctx.cwd`. `branch`
+  (`delete`) and `worktree_remove` accept `force: true` (`-D` / `--force`);
+  `push` only supports `forceWithLease`.
+- **No raw flags or transport URLs:** `normalizeGitWrite` builds every argv
+  token from typed fields, prepends `--no-pager -c protocol.ext.allow=never
+  -c protocol.fd.allow=never`, rejects leading `-` or `:` pathspecs, leading
+  `+`/`:` push refspecs, and `ext::`/`fd::`/URL remotes.
+- **Environment & timeout:** `buildWriteEnv` inherits user/system git config
+  (for `user.name`, `user.email`, `includeIf`, credential helpers) and allows
+  repo hooks, while stripping `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_EXEC_PATH`, etc., and forcing `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`,
+  `GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`.
+  `WRITE_TIMEOUT_MS` is 120,000 ms.
+- **Guard effects & safeguards:** every action emits `local-write` on `cwd`
+  (`branch-force:<cwd>` and `worktree_remove-force:<cwd>` when `force: true`);
+  `push` also emits `remote-write` (`push:<cwd>:<remote>:<ref>` or
+  `push-force-with-lease:<cwd>:<remote>:<ref>`); `worktree_add` and
+  `worktree_remove` also emit `local-write` on the target path
+  (`worktree_remove-force:target:<path>` when `force: true`). When Guard is
+  loaded (`grant !== null`), execution enforces `writeRefusal` on `cwd` and
+  worktree targets; `pathExistsLstat` (`worktree_add`) and
+  `isCwdOrAncestorOrRoot` (`worktree_remove`) always run. When Guard is not
+  loaded, `executeStructured` passes `grant = null` so `git_read` and
+  `git_write` still operate without Guard. Residual limit: `realExistingPrefix`
+  checks are synchronous, while `git` spawns asynchronously afterwards (wider
+  TOCTOU window than `fs_manage`).
 
 ## Original handoff notes
 

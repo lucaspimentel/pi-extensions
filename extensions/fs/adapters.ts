@@ -22,20 +22,20 @@ export type NormalizedFsManage =
 	| { action: "chmod"; path: string; mode: number }
 	| { action: "ln"; target: string; link: string };
 
-function asPlainObject(input: unknown, tool: string): Record<string, unknown> {
+export function asPlainObject(input: unknown, tool: string): Record<string, unknown> {
 	if (!input || typeof input !== "object" || Array.isArray(input)) {
 		throw new Error(`${tool}: input must be an object`);
 	}
 	return input as Record<string, unknown>;
 }
 
-function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[], tool: string): void {
+export function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[], tool: string): void {
 	for (const key of Object.keys(obj)) {
 		if (!allowed.includes(key)) throw new Error(`${tool}: unexpected parameter '${key}'`);
 	}
 }
 
-function optionalBool(obj: Record<string, unknown>, key: string, tool: string): boolean {
+export function optionalBool(obj: Record<string, unknown>, key: string, tool: string): boolean {
 	const value = obj[key];
 	if (value === undefined) return false;
 	if (typeof value !== "boolean") throw new Error(`${tool}: '${key}' must be a boolean`);
