@@ -47,3 +47,4 @@ node --test --test-name-pattern="<substring>" tests/<name>.test.mts   # single t
 - Source files use tabs for indentation.
 - Extensions are TypeScript with `strict` and `verbatimModuleSyntax: false`; imports use explicit `.ts` extensions (`allowImportingTsExtensions`).
 - The operation/subcommand count should not be written in prose or test names (they go stale); use count-free wording.
+- New tools should define custom TUI formatting (`renderCall` and `extensions/compact-tool-view/` gists where applicable, plus Guard permission-prompt formatting once `enforceStructured` supports it) rather than relying on raw JSON fallbacks.
