@@ -35,7 +35,8 @@ function register(extension: (pi: never) => void, toolName?: string): Registered
 	return captured!;
 }
 
-const ghRead = register(ghReadExtension as never);
+const ghRead = register(ghReadExtension as never, "gh_read");
+const ghWrite = register(ghReadExtension as never, "gh_write");
 const gitRead = register(gitReadExtension as never, "git_read");
 
 /** `fg(role, text)` -> `<role>text</role>`, `bold(text)` -> `**text**`. */
@@ -262,4 +263,24 @@ test("quoting is minimal and joining preserves order", () => {
 	assert.equal(quoteArg("back\\slash"), '"back\\\\slash"');
 	assert.equal(joinCallArgs([]), "");
 	assert.equal(joinCallArgs(["diff", "HEAD~1", "--", "src/"]), "diff HEAD~1 -- src/");
+});
+
+test("gh_write renders action, target, flags, account tag, and expanded view", () => {
+	assert.equal(ghWrite.name, "gh_write");
+	assert.equal(
+		line(ghWrite, { action: "reply", repo: "o/r", pr: 5, comment_id: 9, body: "Done", account: "lucas" }),
+		`${title("gh_write")} reply o/r#5 [lucas]`,
+	);
+	assert.equal(
+		line(ghWrite, { action: "pr_create", repo: "o/r", title: "T", head: "feat/a", base: "main" }),
+		`${title("gh_write")} pr_create o/r:feat/a->main`,
+	);
+	assert.equal(
+		line(ghWrite, { action: "run_rerun", repo: "o/r", run_id: 99, failed_only: true }),
+		`${title("gh_write")} run_rerun o/r#run-99 [failed-only]`,
+	);
+	assert.equal(
+		line(ghWrite, { pr: 5, repo: "o/r", action: "submit_review", event: "APPROVE" }, { expanded: true }),
+		`${title("gh_write")}\n${muted("  action: submit_review\n  repo: o/r\n  pr: 5\n  event: APPROVE")}`,
+	);
 });

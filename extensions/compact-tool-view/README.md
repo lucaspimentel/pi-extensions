@@ -108,7 +108,7 @@ to.
 This matters for every table entry whose tool registers no `renderResult`:
 pi supplies built-in renderers for only `read`, `bash`, `powershell`, `edit`,
 `write`, `grep`, `find`, and `ls`, so `web_fetch` (the `Fetch <url>` row),
-`web_search`, `gh_read`, `git_read`, `git_write`, `jira_read`, `jira_update`,
+`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `jira_read`, `jira_update`,
 `session_search`, `session_excerpt`, `subagent_list`, `request_read_access`,
 `python`, `node`, the MCP resource tools, and the config-only names
 (`gitlab_read`, the `pup_*` and `memory_*` families) all rely on it.

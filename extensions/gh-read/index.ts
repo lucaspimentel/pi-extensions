@@ -33,6 +33,7 @@ import { runGh } from "./spawn.ts";
 import { runGhLog } from "./log-spawn.ts";
 import { runApiOperation } from "./api.ts";
 import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { registerGhWrite } from "./write.ts";
 
 const SUBCOMMAND_SCHEMAS = [
 	Type.Literal("pr view"),
@@ -326,7 +327,7 @@ export default function ghReadExtension(pi: ExtensionAPI): void {
 			"Issue conversation comments: use API operation 'issue comments' with repo + issue (positive safe-integer issue number, not a branch or URL). For both issues and PRs this returns the conversation-comment array from repos/{owner}/{repo}/issues/{issue}/comments, not the inline review comments/replies that 'pr comments' returns. It accepts optional jq and continuation; return the continuation unchanged with the same subcommand + repo + issue. Each call returns only its newly fetched batch; the listing is mutable and offset-paged, so it may miss or duplicate items, and completion describes the observed traversal, not a historical snapshot. Never emits pr or review-thread state. For timeline events on the same issue or PR number, use 'issue timeline', which reads repos/{owner}/{repo}/issues/{issue}/timeline.",
 			"PR, issue, and thread reads page independently: return each continuation unchanged with the same subcommand + repo + pr (the PR operations, including 'pr threads') or repo + issue (issue comments, issue timeline); a token from one target or operation is rejected by another. A continuation is also bound to the `account` it was started under, so return it unchanged with the same `account`: a token from an account-scoped call resumes only under that account, and an account-less token resumes only with no `account`. API operations report target and source completeness; repo contents/tree and commit checks also report a resolved commit SHA. Pass continuation back with the same subcommand and repo/ref (commit checks), id/type (CVE), repo/pr (PR comments/reviews/threads), or repo/issue (issue comments, issue timeline) to fetch remaining pages.",
 			"Shapes with no dedicated operation. Changed-file list: use subcommand 'pr diff' with args ['--name-only', '<pr number>'] (add '-R', 'OWNER/REPO' outside the worktree), or 'pr view' with args ['--json', 'files,changedFiles', '<pr number>'] when you need per-file additions/deletions or change type; compare the length of files with changedFiles to detect a truncated list. One review's own comments: 'pr comments' with jq '.[] | select(.pull_request_review_id == <review id>)'; jq applies to each fetched batch, so an empty filtered batch proves nothing until source_complete is true. Review bodies are separate: use 'pr reviews' for those. A comment by id: take the PR or issue number from the comment's html_url (review comments also expose pull_request_url) and run 'pr comments' (or 'issue comments') on that number with jq '.[] | select(.id == <comment id>)'. The REST comment reads ('pr comments', 'pr reviews', 'issue comments') provide no resolved/outdated thread state; use 'pr threads' for that and never derive it from comment line fields. PR commits are `pr view` with `--json commits`, and gh caps that list at 100 commits so a larger PR needs the timeline's committed events; push, force-push, and review-request events appear only in `issue timeline`, which also serves the `issues/{n}/events` URL.",
-			"gh_read never writes. Posting review replies or comments, resolving threads, and submitting reviews require the host shell (host_bash); the sandboxed bash tool has no network or gh credentials. Guard may prompt before running host_bash commands, so state the exact command and target.",
+			"gh_read never writes. Use gh_write for PR review replies, resolving threads, submitting reviews, PR/issue comments, creating/editing/merging PRs, and rerunning Actions runs; any uncovered GitHub write requires the host shell (host_bash) since the sandboxed bash tool has no network or gh credentials.",
 			"Reading several pull requests across repositories: use subcommand 'pr batch' with targets such as ['owner/repo#123', 'other/repo#45'] instead of a `for` loop over `gh pr view` in host_bash, because any loop, conditional, or block is treated as one command that always prompts. It returns one envelope per target in input order and defaults to a compact scalar field set.",
 		],
 		parameters: ghReadParams,
@@ -366,4 +367,5 @@ export default function ghReadExtension(pi: ExtensionAPI): void {
 			};
 		},
 	});
+	registerGhWrite(pi);
 }

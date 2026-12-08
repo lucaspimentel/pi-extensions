@@ -473,7 +473,7 @@ export const API_OPERATIONS = ["repo contents", "repo tree", "commit checks", "a
 export type ApiOperation = (typeof API_OPERATIONS)[number];
 
 /** Exact OWNER/REPO on github.com: no host prefix (that is the legacy -R form). */
-const API_REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
+export const API_REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/;
 
 /** Bare GitHub organization login; the permissive API_REPO_RE owner precedent. */
 const API_ORG_RE = /^[A-Za-z0-9-]+$/;
@@ -487,10 +487,10 @@ const ORG_MAX_CHARS = 39;
  * shape is only a cheap filter: whether the login exists on github.com is
  * decided by `gh auth status --json hosts` at request time (api.ts).
  */
-const API_ACCOUNT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$/;
+export const API_ACCOUNT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$/;
 
 /** GitHub logins cap at 39 characters before an EMU shortcode suffix lengthens them. */
-const ACCOUNT_MAX_CHARS = 64;
+export const ACCOUNT_MAX_CHARS = 64;
 
 /** Bare team slug: letters, digits, underscore, dot, hyphen. No '@' or '/'. */
 const API_TEAM_SLUG_RE = /^[A-Za-z0-9_.-]+$/;
@@ -515,7 +515,7 @@ export type AdvisoryType = (typeof ADVISORY_TYPES)[number];
 export const CONTINUATION_MAX_CHARS = 4096;
 
 /** Ref values: branch, tag, or SHA. Whitespace/control chars are rejected. */
-const REF_MAX_CHARS = 512;
+export const REF_MAX_CHARS = 512;
 
 /** Repository-relative paths: segments encoded individually by api.ts. */
 const PATH_MAX_CHARS = 4096;
@@ -540,7 +540,7 @@ const PR_BATCH_FIELD_RE = /^[A-Za-z0-9_]+$/;
 const PR_BATCH_TARGET_RE = /^([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 
 /** Positive int64 job ids as a digits string (1..19 digits, no leading zero). */
-const JOB_ID_RE = /^[1-9][0-9]{0,18}$/;
+export const JOB_ID_RE = /^[1-9][0-9]{0,18}$/;
 
 /**
  * The fields each operation accepts. `account` is on every operation: it

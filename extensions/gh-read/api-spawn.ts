@@ -124,6 +124,8 @@ export interface GhApiError {
 	stderr?: string;
 	/** True when the response was cut off (budget, deadline, or cancel). */
 	interrupted?: boolean;
+	/** False when refused/failed before a child spawned; true once spawned. */
+	dispatched?: boolean;
 	window?: BodyWindow;
 }
 
@@ -276,6 +278,24 @@ export interface ApiRequester {
 	deadline(): number;
 }
 
+export type WriteHttpMethod = "POST" | "PATCH" | "PUT";
+
+export interface WriteApiRequester extends ApiRequester {
+	/**
+	 * Issues one non-retried REST mutation (`POST`, `PATCH`, `PUT`) against
+	 * github.com. When `body` is defined, it is serialized as JSON on stdin via
+	 * `--input -`; when `body` is undefined, `--input -` is omitted.
+	 */
+	mutate(method: WriteHttpMethod, pathAndQuery: string, body?: unknown): Promise<ApiRequestOutcome>;
+	/**
+	 * Issues one non-retried GraphQL POST via `--input -` JSON stdin
+	 * (`{"query", "variables?"}`). Avoids argv size/exposure and the 512-char
+	 * `-f` limit.
+	 */
+	graphqlJson(query: string, variables?: Record<string, unknown>): Promise<ApiRequestOutcome>;
+	useEnv(env: Record<string, string | undefined>): WriteApiRequester;
+}
+
 const COMMON_ARGV = [
 	"api",
 	"--hostname",
@@ -345,7 +365,7 @@ function isJsonObject(text: string): boolean {
 	}
 }
 
-export class GhApiRunner implements ApiRequester {
+export class GhApiRunner implements WriteApiRequester {
 	readonly deadlineAt: number;
 	private bytes = 0;
 	private stderrRetained: string[] = [];
@@ -382,7 +402,7 @@ export class GhApiRunner implements ApiRequester {
 	}
 
 	/** Attaches the overrides to every later child; see the interface comment. */
-	useEnv(env: Record<string, string | undefined>): ApiRequester {
+	useEnv(env: Record<string, string | undefined>): WriteApiRequester {
 		this.env = { ...this.env, ...env };
 		return this;
 	}
@@ -400,16 +420,97 @@ export class GhApiRunner implements ApiRequester {
 			return { kind: "stop", reason: `captured-output budget of ${API_STDOUT_BUDGET} bytes exhausted` };
 		}
 		if (this.signal?.aborted) {
-			return { kind: "error", reason: "cancelled before request", interrupted: true };
+			return { kind: "error", reason: "cancelled before request", interrupted: true, dispatched: false };
 		}
 		if (this.remainingMs() <= 0) {
-			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded before request`, interrupted: true };
+			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded before request`, interrupted: true, dispatched: false };
 		}
 		return null;
 	}
 
 	async request(pathAndQuery: string, options?: ApiRequestOptions): Promise<ApiRequestOutcome> {
 		return await this.executeArgv([...COMMON_ARGV, pathAndQuery], "rest", options?.retention ?? "full");
+	}
+
+	/**
+	 * Non-retried REST mutation (`POST`, `PATCH`, `PUT`). Never uses `-f`/`-F`
+	 * placeholder expansion and never writes temp files; sends JSON over stdin
+	 * when `body` is defined.
+	 */
+	async mutate(method: WriteHttpMethod, pathAndQuery: string, body?: unknown): Promise<ApiRequestOutcome> {
+		let stdinText: string | undefined;
+		if (body !== undefined) {
+			try {
+				stdinText = JSON.stringify(body);
+			} catch (err) {
+				return {
+					kind: "error",
+					reason: `failed to serialize request body: ${err instanceof Error ? err.message : String(err)}`,
+					dispatched: false,
+				};
+			}
+		}
+		const argv: string[] = [
+			"api",
+			"--hostname",
+			"github.com",
+			"--method",
+			method,
+			"--header",
+			"Accept: application/vnd.github+json",
+			"--header",
+			"X-GitHub-Api-Version: 2022-11-28",
+			"--include",
+		];
+		if (stdinText !== undefined) argv.push("--input", "-");
+		argv.push(pathAndQuery);
+		return await this.executeArgv(argv, "rest", "full", stdinText);
+	}
+
+	/**
+	 * Non-retried GraphQL POST via `--input -` JSON stdin. Validated before
+	 * any spawn so invalid queries/variables never reach a child process.
+	 */
+	async graphqlJson(query: string, variables?: Record<string, unknown>): Promise<ApiRequestOutcome> {
+		if (typeof query !== "string" || query.length === 0) {
+			return { kind: "error", reason: "graphql query must be a non-empty string", dispatched: false };
+		}
+		if (GRAPHQL_CONTROL_RE.test(query)) {
+			return { kind: "error", reason: "graphql query must not contain control characters", dispatched: false };
+		}
+		if (variables !== undefined) {
+			for (const name of Object.keys(variables)) {
+				if (!GRAPHQL_NAME_RE.test(name) || name === "query") {
+					return { kind: "error", reason: `graphql variable name '${name}' is not valid`, dispatched: false };
+				}
+			}
+		}
+		let stdinText: string;
+		try {
+			stdinText = JSON.stringify(variables !== undefined ? { query, variables } : { query });
+		} catch (err) {
+			return {
+				kind: "error",
+				reason: `failed to serialize graphql payload: ${err instanceof Error ? err.message : String(err)}`,
+				dispatched: false,
+			};
+		}
+		const argv: string[] = [
+			"api",
+			"graphql",
+			"--hostname",
+			"github.com",
+			"--method",
+			"POST",
+			"--header",
+			"Accept: application/vnd.github+json",
+			"--header",
+			"X-GitHub-Api-Version: 2022-11-28",
+			"--include",
+			"--input",
+			"-",
+		];
+		return await this.executeArgv(argv, "graphql", "full", stdinText);
 	}
 
 	/**
@@ -458,10 +559,15 @@ export class GhApiRunner implements ApiRequester {
 		return this.interpretPlain(await this.runChild([...argv], env, false));
 	}
 
-	private async executeArgv(argv: string[], mode: "rest" | "graphql", retention: RetentionMode = "full"): Promise<ApiRequestOutcome> {
+	private async executeArgv(
+		argv: string[],
+		mode: "rest" | "graphql",
+		retention: RetentionMode = "full",
+		stdin?: string,
+	): Promise<ApiRequestOutcome> {
 		const preflight = this.preflightOutcome();
 		if (preflight !== null) return preflight;
-		const capture = await this.runChild(argv, undefined, true, retention);
+		const capture = await this.runChild(argv, undefined, true, retention, stdin);
 		return retention === "window" ? this.interpretWindowed(capture) : this.interpretApi(capture, mode);
 	}
 
@@ -478,6 +584,7 @@ export class GhApiRunner implements ApiRequester {
 		env: Record<string, string | undefined> | undefined,
 		splitHeaders: boolean,
 		retention: RetentionMode = "full",
+		stdin?: string,
 	): Promise<ChildCapture> {
 		const spawnFn = spawnOverride ?? spawn;
 		let child: ReturnType<typeof spawn>;
@@ -485,7 +592,7 @@ export class GhApiRunner implements ApiRequester {
 			child = spawnFn("gh", argv, {
 				cwd: this.cwd,
 				shell: false,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: [stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
 				env: { ...buildGhEnv(), ...this.env, ...(env ?? {}) },
 				windowsHide: true,
 			});
@@ -501,6 +608,13 @@ export class GhApiRunner implements ApiRequester {
 				bodyChunks: [],
 				stderr: "",
 			};
+		}
+
+		if (stdin !== undefined && child.stdin) {
+			// Attach the error listener before writing so an early exit / EPIPE
+			// never crashes the process or masks the child's exit code/stderr.
+			child.stdin.on("error", () => {});
+			child.stdin.end(stdin);
 		}
 
 		return await new Promise<ChildCapture>((resolvePromise) => {
@@ -646,11 +760,11 @@ export class GhApiRunner implements ApiRequester {
 		const { code, signal, spawnError, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr } = capture;
 		if (spawnError !== undefined) {
 			this.poisoned = true;
-			return { kind: "error", reason: `failed to run gh api: ${spawnError}`, stderr };
+			return { kind: "error", reason: `failed to run gh api: ${spawnError}`, stderr, dispatched: false };
 		}
-		if (cancelled) return { kind: "error", reason: "cancelled mid-request", stderr, interrupted: true };
+		if (cancelled) return { kind: "error", reason: "cancelled mid-request", stderr, interrupted: true, dispatched: true };
 		if (timedOut) {
-			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded mid-request`, stderr, interrupted: true };
+			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded mid-request`, stderr, interrupted: true, dispatched: true };
 		}
 		if (overflow) {
 			this.poisoned = true;
@@ -659,6 +773,7 @@ export class GhApiRunner implements ApiRequester {
 				reason: `cumulative captured-output budget of ${API_STDOUT_BUDGET} bytes exceeded mid-response`,
 				stderr,
 				interrupted: true,
+				dispatched: true,
 			};
 		}
 
@@ -687,7 +802,7 @@ export class GhApiRunner implements ApiRequester {
 		// stream arrived; interrupted responses are rejected even when the
 		// retained bytes would parse.
 		if (signal !== null && signal !== undefined) {
-			return { kind: "error", reason: `gh api terminated by signal ${signal}`, stderr, interrupted: true };
+			return { kind: "error", reason: `gh api terminated by signal ${signal}`, stderr, interrupted: true, dispatched: true };
 		}
 		let bodyText: string;
 		try {
@@ -695,7 +810,7 @@ export class GhApiRunner implements ApiRequester {
 			// rather than silently substituting replacement characters into JSON.
 			bodyText = new TextDecoder("utf-8", { fatal: true }).decode(bodyBuf);
 		} catch {
-			return { kind: "error", reason: "response body contained malformed UTF-8", stderr, interrupted: true };
+			return { kind: "error", reason: "response body contained malformed UTF-8", stderr, interrupted: true, dispatched: true };
 		}
 		// GraphQL tolerance: GitHub's `api graphql` exits 1 even when the
 		// response carries usable data beside an `errors` array. Accept that
@@ -710,12 +825,13 @@ export class GhApiRunner implements ApiRequester {
 					reason: `gh api exited with code ${code}`,
 					httpStatus,
 					stderr: stderr.length > 0 ? stderr : bodyText.slice(0, 512),
+					dispatched: true,
 				};
 			}
-			return { kind: "error", reason: `gh api exited with code ${code}`, stderr: stderr || bodyText.slice(0, 512) };
+			return { kind: "error", reason: `gh api exited with code ${code}`, stderr: stderr || bodyText.slice(0, 512), dispatched: true };
 		}
 		if (httpStatus < 200 || httpStatus >= 300) {
-			return { kind: "error", reason: `unexpected HTTP status ${httpStatus}`, httpStatus, stderr };
+			return { kind: "error", reason: `unexpected HTTP status ${httpStatus}`, httpStatus, stderr, dispatched: true };
 		}
 		return {
 			kind: "response",

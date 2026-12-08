@@ -2,11 +2,15 @@
 // process where Guard has not registered its structured authorizer yet.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import fsExtension from "../extensions/fs/index.ts";
+import ghReadExtension from "../extensions/gh-read/index.ts";
+import { setApiSpawnOverride } from "../extensions/gh-read/api-spawn.ts";
 import gitReadExtension from "../extensions/git-read/index.ts";
 import { executeStructured, structuredAuthorizationHandler } from "../extensions/guard/policy/structured.ts";
 
@@ -92,6 +96,36 @@ test("git_read and git_write run without Guard while keeping cwd/ancestor/root r
 		else process.env.GIT_CONFIG_GLOBAL = oldGitConfigGlobal;
 		rmSync(cwd, { recursive: true, force: true });
 		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("gh_write runs without Guard while keeping validation and outcome reporting", async () => {
+	const { api, registered } = makePlainApi();
+	ghReadExtension(api as any);
+	const ghWrite = registered.get("gh_write");
+	assert.ok(ghWrite, "ghReadExtension must register gh_write");
+	const invalid = await ghWrite.execute("1", { action: "pr_comment", repo: "bad", pr: 1, body: "hi" }, undefined, undefined, { cwd: "/tmp" });
+	assert.equal(invalid.isError, true);
+	assert.equal(invalid.details.outcome, "not_applied");
+
+	setApiSpawnOverride((() => {
+		const child = new EventEmitter() as any;
+		child.stdin = new PassThrough();
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		child.kill = () => true;
+		queueMicrotask(() => {
+			child.stdout.emit("data", Buffer.from(`HTTP/1.1 201 Created\r\n\r\n${JSON.stringify({ id: 5, html_url: "https://github.com/o/r/pull/1#issuecomment-5" })}`));
+			child.emit("close", 0, null);
+		});
+		return child;
+	}) as never);
+	try {
+		const ok = await ghWrite.execute("2", { action: "pr_comment", repo: "o/r", pr: 1, body: "hi" }, undefined, undefined, { cwd: "/tmp" });
+		assert.equal(ok.isError, undefined);
+		assert.equal(ok.details.outcome, "applied");
+	} finally {
+		setApiSpawnOverride(null);
 	}
 });
 

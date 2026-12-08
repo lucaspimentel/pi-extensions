@@ -1720,11 +1720,13 @@ window-mode `api-spawn` coverage (`tests/gh-read-api-spawn.test.mts`,
   reviewer/scout/planner agents reach `gh_read` through their `tools:`
   lines.
 
-## Non-goals
+## Non-goals (for `gh_read`)
 
-- No write or write-adjacent commands, even "usually harmless" ones
-  (`pr edit`, `issue comment` are out; so is `pr checkout`, which mutates
-  the worktree).
+- No write or write-adjacent commands in `gh_read`, even "usually harmless"
+  ones (`pr edit`, `issue comment` are out; so is `pr checkout`, which mutates
+  the worktree). GitHub write mutations live in the bundled `gh_write`
+  companion tool (`extensions/gh-read/write.ts`), keeping `gh_read` strictly
+  read-only.
 - No `gh api` in the `gh_read` allowlist (direct, with caller flags), no
   `gh search`, no `gh release` (the 2026-11-03 corpus refresh measures 13
   release and tag reads across 6 sessions); this scopes the tool's allowlist,
@@ -1758,3 +1760,39 @@ window-mode `api-spawn` coverage (`tests/gh-read-api-spawn.test.mts`,
 - Do not bypass the user's guard/sandbox policies: `remote-read` classification
   means guard profiles still decide, per profile, whether network reads are
   allowed at all.
+
+## Bundled `gh_write` tool (`extensions/gh-read/write.ts`, `adapters.ts`)
+
+`extensions/gh-read/` also registers `gh_write` (matching `git_write` in
+`extensions/git-read/`), enrolled in Guard's `STRUCTURED_ADAPTERS` and
+classified as `remote-write` (`Allow once` / `Deny` only in prompting profiles;
+denied in `research`; allowed in `trusted` / `yolo` / `unrestricted`;
+Guard-absent passthrough when Guard is unregistered).
+
+- **Actions:** `reply`, `resolve`, `submit_review`, `pr_comment`, `pr_edit`
+  (single atomic `PATCH`), `pr_create`, `pr_merge`, and `run_rerun`.
+- **Targets and account:** every action requires explicit `repo`
+  (`OWNER/REPO` on `github.com`, no cwd git-remote inference) and accepts an
+  optional `account` resolved through `extensions/gh-read/account.ts`
+  (`gh auth status` + `gh auth token --user`, scrubbed on every result path).
+- **Membership verification:** `reply` verifies the comment belongs to
+  `repo` + `pr` (`node(id)` GraphQL for `PRRC_...` or `GET pulls/comments/{id}`
+  for numeric IDs) before posting; `resolve` verifies the `PRRT_...` thread
+  belongs to `repo` + `pr` and returns `outcome: "already_resolved"` without
+  mutating if already resolved.
+- **Transport and serialization:** `GhApiRunner.mutate` and `graphqlJson`
+  send JSON over stdin via `gh api --method ... --input -` (omitting
+  `--input -` on bodiless `run_rerun`) with no temp files, no `-f`/`-F`
+  placeholder expansion, and zero retries. `GhWriteQueue` serializes concurrent
+  mutations per remote target (keyed without `account`) and cancels queued
+  calls cleanly on `AbortSignal` before dispatch.
+- **Outcome classification (`details.outcome`):**
+  - `applied`: 2xx parsed cleanly (or GraphQL mutation returned a populated
+    `thread` payload).
+  - `already_resolved`: `resolve` pre-check confirmed `isResolved: true`.
+  - `not_applied`: validation failure, account/membership pre-check failure,
+    pre-dispatch or queued abort, spawn failure, HTTP 4xx, or GraphQL `errors`
+    with null mutation payload.
+  - `unknown` (`isError: true`): HTTP 5xx, post-dispatch abort/timeout/overflow/signal
+    kill, or unparseable 2xx body; returns action-specific `gh_read`
+    verification guidance and never retries automatically.

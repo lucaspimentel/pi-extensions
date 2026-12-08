@@ -39,8 +39,8 @@ test("general glob rules match whole subjects case-sensitively including newline
 	assert.equal(toolRuleMatches(rule, "a", "x[z]\n"), false);
 });
 
-test("structured adapters reject malformed output and production enrolls the fs and git tools", () => {
-	assert.deepEqual([...STRUCTURED_ADAPTERS.keys()].sort(), ["fs_list", "fs_manage", "git_read", "git_write"]);
+test("structured adapters reject malformed output and production enrolls the fs, git, and gh tools", () => {
+	assert.deepEqual([...STRUCTURED_ADAPTERS.keys()].sort(), ["fs_list", "fs_manage", "gh_write", "git_read", "git_write"]);
 	for (const call of [null, {}, { identity: "x", effects: [] }, { identity: "x", effects: [{ kind: "local-write", path: "", subject: "x" }] }]) {
 		assert.throws(() => adaptStructuredCall(() => call as any, {}, "/work"));
 	}

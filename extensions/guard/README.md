@@ -29,7 +29,9 @@ and `git_write` (`<action>:<cwd>`, `branch-force:<cwd>`,
 `worktree_remove-force:<cwd>`, plus `push:<cwd>:<remote>:<ref>` /
 `push-force-with-lease:<cwd>:<remote>:<ref>` as `remote-write`, and
 `worktree_add:target:<path>` / `worktree_remove:target:<path>` /
-`worktree_remove-force:target:<path>`). `toolRules` do not change permissions
+`worktree_remove-force:target:<path>`), and `gh_write` (`<action>:<repo>#<pr>[:<account>]`,
+`pr_create:<repo>:<head>-><base>[:<account>]`, and `run_rerun:<repo>#run-<run_id>[:<account>]`
+as `remote-write`). `toolRules` do not change permissions
 for `write`, `edit`, or unrelated tools that keep their existing routes. When
 Guard is not loaded in the process, `executeStructured` passes `grant = null`
 so tools run without Guard-derived safeguards; once Guard is loaded, missing or

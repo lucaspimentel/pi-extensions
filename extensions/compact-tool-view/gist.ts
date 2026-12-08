@@ -215,6 +215,7 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			return undefined;
 		}
 		case "gh_read":
+		case "gh_write":
 		case "git_read":
 		case "git_write": {
 			// Both are line-count rows (their payloads are heterogeneous, so there is

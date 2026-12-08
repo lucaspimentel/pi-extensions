@@ -38,11 +38,11 @@ function register(): RegisteredTool {
 	let captured: RegisteredTool | undefined;
 	const pi = {
 		registerTool: (definition: RegisteredTool) => {
-			captured = definition;
+			if (definition.name === "gh_read") captured = definition;
 		},
 	};
 	ghReadExtension(pi as never);
-	assert.ok(captured, "extension must register a tool");
+	assert.ok(captured, "extension must register gh_read");
 	return captured!;
 }
 
@@ -682,7 +682,7 @@ test("gh_read guidance steers away from raw gh api and states the write boundary
 	assert.ok(has("source_complete"), "per-batch jq caveat");
 	assert.ok(has("html_url", "select(.id =="), "comment by id via html_url and jq");
 	assert.ok(has("do not derive it"), "thread-state unavailability");
-	assert.ok(has("never writes", "host_bash"), "write boundary");
+	assert.ok(has("never writes", "gh_write"), "write boundary");
 	assert.equal(new Set(tool.promptGuidelines).size, tool.promptGuidelines.length, "no duplicate guidelines");
 	assert.ok(tool.promptGuidelines.every((line) => line.trim().length > 0), "no empty guidelines");
 	assert.ok(has("codemode", "Promise.allSettled", "tools.gh_read"), "multi-endpoint fan-out guidance");

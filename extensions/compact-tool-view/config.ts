@@ -39,6 +39,7 @@ export const DEFAULT_MODES: Record<string, Mode> = {
 	python: "gist",
 	node: "gist",
 	gh_read: "gist",
+	gh_write: "gist",
 	git_read: "gist",
 	git_write: "gist",
 	web_fetch: "gist",

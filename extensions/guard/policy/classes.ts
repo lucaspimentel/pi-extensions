@@ -101,6 +101,8 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	fs_manage: "local-write",
 	// Authorized per effect at execute (policy/structured.ts); push also emits a remote-write effect.
 	git_write: "local-write",
+	// Authorized per effect at execute (policy/structured.ts); emits a remote-write effect.
+	gh_write: "remote-write",
 	memory_write: "local-write",
 	memory_forget: "local-write",
 	memory_restore: "local-write",

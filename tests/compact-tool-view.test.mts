@@ -399,6 +399,11 @@ test("a capped gh_read or git_read success says so, like the read row", () => {
 	assert.deepEqual(gistFor("gh_read", success({ subcommand: "repo contents", output_truncated: false }, "a\nb"), {}), normal("2 lines"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "show", truncated: true }, "a\nb"), {}), normal("2 lines, truncated"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "status", truncated: false }, "a\nb"), {}), normal("2 lines"));
+	assert.deepEqual(gistFor("gh_write", success({ action: "pr_comment", outcome: "applied" }, "gh_write: pr_comment o/r#1\noutcome: applied"), {}), normal("2 lines"));
+	assert.deepEqual(
+		gistFor("gh_write", { content: [{ type: "text", text: "gh_write: boom" }], details: { action: "pr_comment", outcome: "unknown", failureReason: "outcome uncertain (HTTP 502)" }, isError: true }, {}),
+		normal("error: outcome uncertain (HTTP 502)"),
+	);
 	// Another tool's cap flag does not leak into its gist.
 	assert.deepEqual(gistFor("unknown_tool", success({ output_truncated: true }, "a\nb"), {}), normal("2 lines"));
 	// A failure keeps its reason even when the payload was capped.
