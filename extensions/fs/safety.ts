@@ -67,11 +67,26 @@ export function readRefusal(lexical: string, policy: PolicyState | null, options
 	return null;
 }
 
+type ProtectedMatcher = ReturnType<typeof makeIsProtectedPath>;
+const protectedMatchersCache = new WeakMap<PolicyState["config"], { lexical: ProtectedMatcher; real: ProtectedMatcher }>();
+
+function getProtectedMatchers(config: PolicyState["config"]): { lexical: ProtectedMatcher; real: ProtectedMatcher } {
+	let cached = protectedMatchersCache.get(config);
+	if (!cached) {
+		const realCwd = tryRealpath(config.cwd) ?? config.cwd;
+		cached = {
+			lexical: makeIsProtectedPath(config),
+			real: realCwd === config.cwd ? makeIsProtectedPath(config) : makeIsProtectedPath({ ...config, cwd: realCwd }),
+		};
+		protectedMatchersCache.set(config, cached);
+	}
+	return cached;
+}
+
 export function isProtectedLexicalOrReal(target: string, policy: PolicyState | null): boolean {
 	if (policy === null) return false;
-	const config = policy.config;
-	const realCwd = tryRealpath(config.cwd) ?? config.cwd;
-	return makeIsProtectedPath(config)(target) || makeIsProtectedPath({ ...config, cwd: realCwd })(target);
+	const { lexical, real } = getProtectedMatchers(policy.config);
+	return lexical(target) || real(target);
 }
 
 export function writeRefusal(lexical: string, policy: PolicyState | null): string | null {

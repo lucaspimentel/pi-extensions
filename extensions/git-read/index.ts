@@ -104,48 +104,30 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 		},
 		async execute(id, params, signal, _onUpdate, ctx) {
 			return executeStructured(pi, "git_read", id, params, ctx, signal, async (snapshot, grant) => {
+				const readError = (subcommand: GitSubcommand, reason: string) => ({
+					content: [{ type: "text" as const, text: `git_read: ${reason}` }],
+					details: {
+						subcommand,
+						exitCode: null,
+						timedOut: false,
+						truncated: false,
+						failureReason: reason,
+					},
+					isError: true as const,
+				});
+				const policy = grant?.policy ?? null;
 				const repoCwd = gitReadCwd(snapshot, ctx.cwd);
-				const refusal = readRefusal(repoCwd, grant?.policy ?? null, { allowDangling: true });
+				const refusal = readRefusal(repoCwd, policy, { allowDangling: true });
 				if (refusal !== null) {
-					return {
-						content: [{ type: "text", text: `git_read: ${refusal}` }],
-						details: {
-							subcommand: (snapshot.subcommand ?? "unknown") as GitSubcommand,
-							exitCode: null,
-							timedOut: false,
-							truncated: false,
-							failureReason: refusal,
-						},
-						isError: true,
-					};
+					return readError((snapshot.subcommand ?? "unknown") as GitSubcommand, refusal);
 				}
 				const normalized = normalizeInvocation(snapshot);
 				if (!normalized.ok) {
-					return {
-						content: [{ type: "text", text: `git_read: ${normalized.reason}` }],
-						details: {
-							subcommand: (snapshot.subcommand ?? "unknown") as GitSubcommand,
-							exitCode: null,
-							timedOut: false,
-							truncated: false,
-							failureReason: normalized.reason,
-						},
-						isError: true,
-					};
+					return readError((snapshot.subcommand ?? "unknown") as GitSubcommand, normalized.reason);
 				}
 				const checked = validateInvocation(normalized.subcommand, normalized.args);
 				if (!checked.ok) {
-					return {
-						content: [{ type: "text", text: `git_read: ${checked.reason}` }],
-						details: {
-							subcommand: normalized.subcommand,
-							exitCode: null,
-							timedOut: false,
-							truncated: false,
-							failureReason: checked.reason,
-						},
-						isError: true,
-					};
+					return readError(normalized.subcommand, checked.reason);
 				}
 				const result = await runGit(
 					checked.argv,
@@ -154,11 +136,11 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 					{
 						userConfig: normalized.subcommand === "config",
 						checkToplevel: (toplevel) =>
-							toplevel !== repoCwd ? readRefusal(toplevel, grant?.policy ?? null, { allowDangling: true }) : null,
+							toplevel !== repoCwd ? readRefusal(toplevel, policy, { allowDangling: true }) : null,
 					},
 				);
 				return {
-					content: [{ type: "text", text: result.text }],
+					content: [{ type: "text" as const, text: result.text }],
 					details: {
 						subcommand: normalized.subcommand,
 						exitCode: result.exitCode,

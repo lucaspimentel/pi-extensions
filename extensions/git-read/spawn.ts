@@ -104,33 +104,36 @@ async function worktreeToplevel(cwd: string): Promise<string | null> {
 	return cwdInsideToplevel(cwd, toplevel) ? toplevel : null;
 }
 
-/**
- * Runs one validated git argv in `cwd` under the design's sanitized
- * environment and resource limits. Composes the worktree gate, the bounded
- * exec core, and the failure contract into a result that never throws.
- */
-export async function runGit(
-	argv: readonly string[],
-	cwd: string,
-	transformStdout?: (stdout: string) => string,
-	options?: { userConfig?: boolean; checkToplevel?: (toplevel: string) => string | null },
-): Promise<GitRunResult> {
+interface ExecGitOptions {
+	label: "git_read" | "git_write";
+	env: Record<string, string | undefined>;
+	timeoutMs: number;
+	signal?: AbortSignal;
+	detached?: boolean;
+	transformStdout?: (stdout: string) => string;
+	transformStderr?: (stderr: string) => string;
+	emptySuccessText?: string;
+	combineSuccessStreams?: boolean;
+	checkToplevel?: (toplevel: string) => string | null;
+}
+
+async function execGitWithGate(argv: readonly string[], cwd: string, opts: ExecGitOptions): Promise<GitRunResult> {
 	const toplevel = await worktreeToplevel(cwd);
 	if (toplevel === null) {
 		return {
 			ok: false,
-			text: "git_read: not inside a git worktree",
+			text: `${opts.label}: not inside a git worktree`,
 			exitCode: null,
 			timedOut: false,
 			truncated: false,
 			failureReason: "not inside a git worktree",
 		};
 	}
-	const toplevelRefusal = options?.checkToplevel?.(toplevel) ?? null;
+	const toplevelRefusal = opts.checkToplevel?.(toplevel) ?? null;
 	if (toplevelRefusal !== null) {
 		return {
 			ok: false,
-			text: `git_read: ${toplevelRefusal}`,
+			text: `${opts.label}: ${toplevelRefusal}`,
 			exitCode: null,
 			timedOut: false,
 			truncated: false,
@@ -138,27 +141,37 @@ export async function runGit(
 		};
 	}
 
-	const outcome = await boundedExec("git", argv, buildChildEnv(options), cwd);
-	const stdout = transformStdout ? transformStdout(outcome.stdout) : outcome.stdout;
+	const outcome = await boundedExec("git", argv, opts.env, cwd, {
+		timeoutMs: opts.timeoutMs,
+		...(opts.signal ? { signal: opts.signal } : {}),
+		...(opts.detached ? { detached: true } : {}),
+	});
+	const stdout = opts.transformStdout ? opts.transformStdout(outcome.stdout) : outcome.stdout;
+	const stderr = opts.transformStderr ? opts.transformStderr(outcome.stderr) : outcome.stderr;
 
 	let text: string;
 	let failureReason: string;
 	if (outcome.spawnError !== undefined) {
 		failureReason = `failed to run git: ${outcome.spawnError}`;
-		text = `git_read: ${failureReason}`;
+		text = `${opts.label}: ${failureReason}`;
 	} else if (outcome.timedOut) {
-		failureReason = `git timed out after ${TIMEOUT_MS} ms`;
-		const collected = [outcome.stderr, stdout].filter((part) => part.length > 0).join("\n");
-		text = `git_read: ${failureReason}${collected.length > 0 ? `\n${collected}` : ""}`;
+		failureReason = `git timed out after ${opts.timeoutMs} ms`;
+		const collected = [stderr, stdout].filter((part) => part.length > 0).join("\n");
+		text = `${opts.label}: ${failureReason}${collected.length > 0 ? `\n${collected}` : ""}`;
 	} else if (outcome.code !== 0) {
 		failureReason = `git exited with code ${outcome.code}`;
-		text = `git_read: ${failureReason}\n${outcome.stderr}${stdout}`;
+		text = `${opts.label}: ${failureReason}\n${stderr}${stdout}`;
 	} else {
 		failureReason = "";
-		text = stdout;
+		if (opts.combineSuccessStreams) {
+			const combined = [stdout, stderr].filter((part) => part.length > 0).join("\n");
+			text = combined.length > 0 ? combined : (opts.emptySuccessText ?? "");
+		} else {
+			text = stdout;
+		}
 	}
 	if (outcome.truncated) {
-		text += `\n[git_read: output truncated, showing ${outcome.retainedBytes} of ${outcome.totalBytes} bytes]`;
+		text += `\n[${opts.label}: output truncated, showing ${outcome.retainedBytes} of ${outcome.totalBytes} bytes]`;
 	}
 
 	const ok = outcome.code === 0 && outcome.spawnError === undefined && !outcome.timedOut;
@@ -172,11 +185,31 @@ export async function runGit(
 	};
 }
 
+/**
+ * Runs one validated git argv in `cwd` under the design's sanitized
+ * environment and resource limits. Composes the worktree gate, the bounded
+ * exec core, and the failure contract into a result that never throws.
+ */
+export async function runGit(
+	argv: readonly string[],
+	cwd: string,
+	transformStdout?: (stdout: string) => string,
+	options?: { userConfig?: boolean; checkToplevel?: (toplevel: string) => string | null },
+): Promise<GitRunResult> {
+	return execGitWithGate(argv, cwd, {
+		label: "git_read",
+		env: buildChildEnv(options),
+		timeoutMs: TIMEOUT_MS,
+		transformStdout,
+		checkToplevel: options?.checkToplevel,
+	});
+}
+
 export const WRITE_STRIPPED_ENV = [...STRIPPED_ENV, "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH"] as const;
 
 export const WRITE_INJECTED_ENV = {
-	GIT_PAGER: "cat",
-	GIT_TERMINAL_PROMPT: "0",
+	GIT_PAGER: INJECTED_ENV.GIT_PAGER,
+	GIT_TERMINAL_PROMPT: INJECTED_ENV.GIT_TERMINAL_PROMPT,
 	GIT_EDITOR: "true",
 	GIT_SEQUENCE_EDITOR: "true",
 	GIT_MERGE_AUTOEDIT: "no",
@@ -197,65 +230,16 @@ export async function runGitWrite(
 	cwd: string,
 	options?: { signal?: AbortSignal; checkToplevel?: (toplevel: string) => string | null },
 ): Promise<GitRunResult> {
-	const toplevel = await worktreeToplevel(cwd);
-	if (toplevel === null) {
-		return {
-			ok: false,
-			text: "git_write: not inside a git worktree",
-			exitCode: null,
-			timedOut: false,
-			truncated: false,
-			failureReason: "not inside a git worktree",
-		};
-	}
-	const toplevelRefusal = options?.checkToplevel?.(toplevel) ?? null;
-	if (toplevelRefusal !== null) {
-		return {
-			ok: false,
-			text: `git_write: ${toplevelRefusal}`,
-			exitCode: null,
-			timedOut: false,
-			truncated: false,
-			failureReason: toplevelRefusal,
-		};
-	}
-
-	const outcome = await boundedExec("git", argv, buildWriteEnv(), cwd, {
+	return execGitWithGate(argv, cwd, {
+		label: "git_write",
+		env: buildWriteEnv(),
 		timeoutMs: WRITE_TIMEOUT_MS,
 		signal: options?.signal,
 		detached: process.platform !== "win32",
+		transformStdout: redactUrlCredentials,
+		transformStderr: redactUrlCredentials,
+		combineSuccessStreams: true,
+		emptySuccessText: "git_write: completed",
+		checkToplevel: options?.checkToplevel,
 	});
-	const stdout = redactUrlCredentials(outcome.stdout);
-	const stderr = redactUrlCredentials(outcome.stderr);
-
-	let text: string;
-	let failureReason: string;
-	if (outcome.spawnError !== undefined) {
-		failureReason = `failed to run git: ${outcome.spawnError}`;
-		text = `git_write: ${failureReason}`;
-	} else if (outcome.timedOut) {
-		failureReason = `git timed out after ${WRITE_TIMEOUT_MS} ms`;
-		const collected = [stderr, stdout].filter((part) => part.length > 0).join("\n");
-		text = `git_write: ${failureReason}${collected.length > 0 ? `\n${collected}` : ""}`;
-	} else if (outcome.code !== 0) {
-		failureReason = `git exited with code ${outcome.code}`;
-		text = `git_write: ${failureReason}\n${stderr}${stdout}`;
-	} else {
-		failureReason = "";
-		const combined = [stdout, stderr].filter((part) => part.length > 0).join("\n");
-		text = combined.length > 0 ? combined : "git_write: completed";
-	}
-	if (outcome.truncated) {
-		text += `\n[git_write: output truncated, showing ${outcome.retainedBytes} of ${outcome.totalBytes} bytes]`;
-	}
-
-	const ok = outcome.code === 0 && outcome.spawnError === undefined && !outcome.timedOut;
-	return {
-		ok,
-		text,
-		exitCode: outcome.code,
-		timedOut: outcome.timedOut,
-		truncated: outcome.truncated,
-		...(ok ? {} : { failureReason }),
-	};
 }

@@ -323,7 +323,7 @@ function checkIntFlag(flag: string, raw: string, min: number, max: number): stri
  * C0 control characters and DEL. Unlike CONTROL_RE this does not reject
  * whitespace: spaces are legitimate inside format strings and author patterns.
  */
-const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+export const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
 
 /**
  * Returns the first `%` sequence in `value` that is not allowlisted, or null

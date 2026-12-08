@@ -1,13 +1,12 @@
 /** Guard-enforced git_write tool, bundled inside extensions/git-read/. */
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { resolve } from "node:path";
 import { Type } from "typebox";
 import { isCwdOrAncestorOrRoot, pathExistsLstat, readRefusal, writeRefusal } from "../fs/safety.ts";
 import type { PolicyState } from "../guard/policy/decision.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
-import { buildGitWriteArgv, normalizeGitWrite, type GitWriteAction, type NormalizedGitWrite } from "./adapters.ts";
+import { buildGitWriteArgv, normalizeGitWrite, writeTargetPaths, type GitWriteAction, type NormalizedGitWrite } from "./adapters.ts";
 import { runGitWrite } from "./spawn.ts";
 
 const gitWriteParams = Type.Object({
@@ -130,9 +129,8 @@ async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: 
 		}
 		const targetRefusal = writeRefusal(n.path, policy);
 		if (targetRefusal) return writeError(n.action, targetRefusal);
-	} else if ((n.action === "stage" && !n.all) || n.action === "restore" || n.action === "rm") {
-		for (const p of n.paths) {
-			const target = resolve(n.cwd, p);
+	} else {
+		for (const target of writeTargetPaths(n)) {
 			const refusal = writeRefusal(target, policy);
 			if (refusal) return writeError(n.action, refusal);
 			if (n.action === "stage") {
@@ -159,6 +157,8 @@ async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: 
 	};
 }
 
+const CALL_SUMMARY_FIELDS = ["operation", "remote", "ref", "branch", "upstream", "path"] as const;
+
 function gitWriteCallLine(args: unknown, theme: Theme): string {
 	const title = toolTitle("git_write", theme);
 	if (!args || typeof args !== "object" || Array.isArray(args)) return `${title} ${theme.fg("toolOutput", "...")}`;
@@ -166,15 +166,12 @@ function gitWriteCallLine(args: unknown, theme: Theme): string {
 	const action = typeof rec.action === "string" && rec.action !== "" ? rec.action : undefined;
 	if (!action) return `${title} ${theme.fg("toolOutput", "...")}`;
 	const parts: string[] = [];
-	if (typeof rec.operation === "string" && rec.operation !== "") parts.push(rec.operation);
-	if (typeof rec.remote === "string" && rec.remote !== "") parts.push(rec.remote);
-	if (typeof rec.ref === "string" && rec.ref !== "") parts.push(rec.ref);
-	if (typeof rec.branch === "string" && rec.branch !== "") parts.push(rec.branch);
-	if (typeof rec.upstream === "string" && rec.upstream !== "") parts.push(rec.upstream);
-	if (typeof rec.path === "string" && rec.path !== "") parts.push(rec.path);
+	for (const key of CALL_SUMMARY_FIELDS) {
+		const val = rec[key];
+		if (typeof val === "string" && val !== "") parts.push(val);
+	}
 	if (Array.isArray(rec.paths)) {
-		const paths = rec.paths.filter((p): p is string => typeof p === "string");
-		if (paths.length > 0) parts.push(...paths);
+		parts.push(...rec.paths.filter((p): p is string => typeof p === "string"));
 	}
 	if (rec.all === true) parts.push("--all");
 	if (typeof rec.message === "string" && rec.message !== "") parts.push(rec.message);

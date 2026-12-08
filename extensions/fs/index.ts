@@ -56,11 +56,11 @@ function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, polic
 	const refusal = readRefusal(normalized.path, policy);
 	if (refusal) return errorResult("fs_list", "ls", refusal);
 	const entries = readdirSync(normalized.path, { withFileTypes: true });
-	const hideMasked = policy !== null && maskReadCell(policy.profile) !== "allow";
+	const maskConfig = policy !== null && maskReadCell(policy.profile) !== "allow" ? policy.config : null;
 	let maskedOmitted = 0;
 	const visible: string[] = [];
 	for (const entry of entries) {
-		if (hideMasked && policy !== null && maskedReadPathReason(entry.name, policy.config) !== null) {
+		if (maskConfig !== null && maskedReadPathReason(entry.name, maskConfig) !== null) {
 			maskedOmitted++;
 			continue;
 		}

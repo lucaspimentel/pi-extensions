@@ -1,14 +1,16 @@
 /** Pure input normalization, argv construction, and Guard adapters for git_read and git_write. */
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../fs/adapters.ts";
+import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
-import { isValidRev, normalizeInvocation, REMOTE_NAME_RE, type RawInvocation } from "./validate.ts";
+import { CONTROL_CHARS_RE, isValidRev, normalizeInvocation, REMOTE_NAME_RE, type RawInvocation } from "./validate.ts";
+
+function resolveCwd(obj: Record<string, unknown>, cwd: string): string {
+	return obj.cwd === undefined ? resolve(cwd) : resolveInputPath(obj.cwd, cwd, "cwd");
+}
 
 export function gitReadCwd(input: unknown, cwd: string): string {
-	const obj = asPlainObject(input, "git_read");
-	if (obj.cwd === undefined) return resolve(cwd);
-	return resolveInputPath(obj.cwd, cwd, "cwd");
+	return resolveCwd(asPlainObject(input, "git_read"), cwd);
 }
 
 export function gitReadAdapter(input: unknown, cwd: string): StructuredCall {
@@ -78,7 +80,6 @@ export type NormalizedGitWrite = { cwd: string } & (
 
 const BRANCH_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const STASH_REF_RE = /^stash@\{\d+\}$/;
-const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
 
 function checkRemoteName(value: unknown, field = "remote"): string {
 	if (typeof value !== "string" || value.length === 0) throw new Error(`git_write: '${field}' must be a non-empty string`);
@@ -193,7 +194,7 @@ export function normalizeGitWrite(input: unknown, cwd: string): NormalizedGitWri
 	}
 	const typedAction = action as GitWriteAction;
 	rejectUnknownKeys(obj, ALLOWED_KEYS[typedAction], "git_write");
-	const repoCwd = obj.cwd === undefined ? resolve(cwd) : resolveInputPath(obj.cwd, cwd, "cwd");
+	const repoCwd = resolveCwd(obj, cwd);
 
 	switch (typedAction) {
 		case "stage": {
@@ -493,6 +494,13 @@ function writeSubjectLabel(n: NormalizedGitWrite): string {
 	}
 }
 
+export function writeTargetPaths(n: NormalizedGitWrite): string[] {
+	if ((n.action === "stage" && !n.all) || n.action === "restore" || n.action === "rm") {
+		return n.paths.map((p) => resolve(n.cwd, p));
+	}
+	return [];
+}
+
 export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 	const n = normalizeGitWrite(input, cwd);
 	const c = n.cwd;
@@ -503,9 +511,8 @@ export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}` });
 	} else if (n.action === "worktree_add" || n.action === "worktree_remove") {
 		effects.push({ kind: "local-write", path: n.path, subject: `${label}:target:${n.path}` });
-	} else if ((n.action === "stage" && !n.all) || n.action === "restore" || n.action === "rm") {
-		for (const p of n.paths) {
-			const target = resolve(c, p);
+	} else {
+		for (const target of writeTargetPaths(n)) {
 			effects.push({ kind: "local-write", path: target, subject: `${label}:${target}` });
 		}
 	}

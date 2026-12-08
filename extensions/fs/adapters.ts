@@ -1,7 +1,9 @@
 /** Pure input normalization and Guard structured-tool adapters for fs_list and fs_manage. */
-import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
+import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
+
+export { resolveInputPath };
 
 export const LS_DEFAULT_LIMIT = 500;
 export const LS_MAX_LIMIT = 5000;
@@ -21,39 +23,6 @@ export type NormalizedFsManage =
 	| { action: "remove"; path: string; recursive: boolean }
 	| { action: "chmod"; path: string; mode: number }
 	| { action: "ln"; target: string; link: string };
-
-export function asPlainObject(input: unknown, tool: string): Record<string, unknown> {
-	if (!input || typeof input !== "object" || Array.isArray(input)) {
-		throw new Error(`${tool}: input must be an object`);
-	}
-	return input as Record<string, unknown>;
-}
-
-export function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[], tool: string): void {
-	for (const key of Object.keys(obj)) {
-		if (!allowed.includes(key)) throw new Error(`${tool}: unexpected parameter '${key}'`);
-	}
-}
-
-export function optionalBool(obj: Record<string, unknown>, key: string, tool: string): boolean {
-	const value = obj[key];
-	if (value === undefined) return false;
-	if (typeof value !== "boolean") throw new Error(`${tool}: '${key}' must be a boolean`);
-	return value;
-}
-
-export function resolveInputPath(value: unknown, cwd: string, field: string): string {
-	if (typeof value !== "string") throw new Error(`${field} must be a string`);
-	const trimmed = value.trim();
-	if (!trimmed) throw new Error(`${field} must not be empty`);
-	if (trimmed.includes("\0")) throw new Error(`${field} must not contain NUL bytes`);
-	const expanded = trimmed === "~"
-		? homedir()
-		: trimmed.startsWith("~/") || trimmed.startsWith("~\\")
-			? resolve(homedir(), trimmed.slice(2))
-			: trimmed;
-	return resolve(cwd, expanded);
-}
 
 export function normalizeFsList(input: unknown, cwd: string): NormalizedFsList {
 	const obj = asPlainObject(input, "fs_list");
