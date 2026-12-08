@@ -1,12 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import guard from "../extensions/guard/index.ts";
+import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import { executeStructured, STRUCTURED_AUTHORIZATION } from "../extensions/guard/policy/structured.ts";
 import { ExtensionRunner } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
+
+const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
+
+function lockHolder(home: string, cwd: string) {
+	const source = `
+		import { withGuardConfigTransaction } from ${JSON.stringify(configModule)};
+		const [home, cwd] = process.argv.slice(1);
+		withGuardConfigTransaction(cwd, home, (tx) => {
+			process.stdout.write("locked\\n");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+			tx.write("user", { ...tx.user, toolRules: { deny: [{ tool: "test_copy" }] } });
+		});
+	`;
+	const child = spawn(process.execPath, ["--input-type=module", "-e", source, home, cwd], { stdio: ["ignore", "pipe", "pipe"] });
+	let stderr = "";
+	child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+	const done = new Promise<void>((resolve, reject) => {
+		child.once("error", reject);
+		child.once("close", (code) => (code === 0 ? resolve() : reject(new Error(`lockHolder exit ${code}: ${stderr}`))));
+	});
+	return { child, done };
+}
 
 const adapter = (input: any) => {
 	if (!input || typeof input.source !== "string" || typeof input.destination !== "string") throw new Error("bad input");
@@ -14,6 +39,11 @@ const adapter = (input: any) => {
 		{ kind: "local-read" as const, path: input.source, subject: `read:${input.source}` },
 		{ kind: "local-write" as const, path: input.destination, subject: `write:${input.destination}` },
 	] };
+};
+
+const readAdapter = (input: any) => {
+	if (!input || typeof input.path !== "string") throw new Error("bad input");
+	return { identity: JSON.stringify(input), effects: [{ kind: "local-read" as const, path: input.path, subject: input.path }] };
 };
 
 async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void) {
@@ -131,11 +161,32 @@ test("concurrent configuration edit cancels a reviewed save", async () => {
 	});
 });
 
+test("an interprocess revocation after the final comparison refuses a structured save under the lock", async () => {
+	await harness(async ({ call, ctx, cwd, home, executed }) => {
+		let stage = 0;
+		let holder: ReturnType<typeof lockHolder> | undefined;
+		ctx.ui.select = async () => {
+			if (stage++ === 0) return "Save allow (project)";
+			holder = lockHolder(home, cwd);
+			await Promise.race([
+				once(holder.child.stdout, "data"),
+				holder.done.then(() => { throw new Error("holder exited before locking"); }),
+			]);
+			return "Confirm";
+		};
+		const blocked = await call({ path: join(cwd, "file") });
+		await holder!.done;
+		assert.equal(blocked.block, true);
+		assert.match(blocked.reason, /guard config changed before save/);
+		assert.deepEqual(executed, []);
+		assert.deepEqual(JSON.parse(readFileSync(userConfigPath(home), "utf8")).toolRules.deny, [{ tool: "test_copy" }]);
+		assert.equal(existsSync(join(cwd, ".pi", "guard.local.json")), false);
+		assert.equal(existsSync(`${userConfigPath(home)}.lock`), false);
+		assert.equal(existsSync(`${projectConfigPath(cwd)}.lock`), false);
+	}, readAdapter);
+});
+
 test("exact allow save survives reload and does not cover a different subject", async () => {
-	const readAdapter = (input: any) => {
-		if (!input || typeof input.path !== "string") throw new Error("bad input");
-		return { identity: JSON.stringify(input), effects: [{ kind: "local-read" as const, path: input.path, subject: input.path }] };
-	};
 	await harness(async ({ call, answers, cwd, handlers, ctx }) => {
 		const path = join(cwd, "literal*?");
 		answers.push("Save allow (project)", "Confirm");
