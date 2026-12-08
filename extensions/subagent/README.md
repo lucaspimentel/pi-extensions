@@ -111,12 +111,12 @@ where this fork diverges.
   listings is a SHA-pinned snapshot; only `pr threads` provides
   resolved/outdated thread state. Native `pr view --comments` and
   `issue comments` cover conversation comments instead of inline discussions.
-- **Workflow prompt names**: upstream's `/implement`, `/scout-and-plan`, and
-  `/implement-and-review` are renamed to `/scout-plan-implement`,
-  `/scout-plan`, and `/implement-review`, so each name lists its chain's stages.
-  The chains themselves are unchanged. `/scout-grill-plan-implement` is not one
-  of the renamed chains: it lists its stages and runs the interview and the
-  implementation in the main session instead of a `worker` child.
+- **Workflow prompt names**: upstream's `/implement` and `/scout-and-plan` are
+  replaced by `/plan-implement` and `/plan` (dropping the separate `scout` stage
+  since `planner` already does its own research), upstream's
+  `/implement-and-review` is dropped in favor of `/plan-implement-review`, and
+  `/scout-grill` is added for scouting followed by a main-session design
+  interview.
 
 ## Agents
 
@@ -394,11 +394,12 @@ Single-agent example:
 
 Each command name lists its stages, so what a command skips is visible:
 
-- `/scout-plan <task>`: scout → planner. Gathers context and returns a plan; no implementation
-- `/scout-plan-implement <task>`: scout → planner → worker. Gathers context, plans, implements
-- `/implement-review <task>`: worker → reviewer → worker. Implements, reviews, applies feedback; no scouting or planning, for well-specified tasks
-- `/scout-plan-implement-review <task>`: scout → planner → worker → reviewer → worker. Full pipeline: context, plan, implement, review, apply feedback; the review-and-fix loop runs unattended (no human checkpoint between implement and fix)
-- `/scout-grill-plan-implement <task>`: scout → grill → planner → main agent. Scouts as a subagent, interviews me about the design (the `grill-me` skill, falling back to the same loop inline) until the frontier is empty, plans as a subagent, then implements in the main session. Verification is not delegated: the only subagents are scout and planner, and implementation never runs as a `worker` child.
+- `/scout-grill [<task>]`: scout → interactive design interview in the main session (`grill-me` when listed, else inline). Ends with the settled design and one question to stop or run planning (`Plan only`, `Plan + implement`, or `Plan + implement + review`) with the task, scout report, and settled design
+- `/plan [<task>]`: planner. Creates an implementation plan in single mode; no implementation
+- `/plan-implement [<task>]`: planner → worker. Plans and implements
+- `/plan-implement-review [<task>]`: planner → worker → reviewer → worker. Plans, implements, reviews against the task and any settled design, and applies feedback; the review-and-fix loop runs unattended (no human checkpoint between implement and fix)
 - `/review-panel [<PR>] [focus]`: runs the `review` panel preset on one PR, the current branch's PR when no argument names one. Any text after a PR number or URL is extra review focus for the panel task. The panel fetches the PR itself, and the merge reports findings in the review findings format; the merged result is reproduced as returned and no fixes are applied.
 
-The first four run as subagent chains, passing output between steps via `{previous}`. `/scout-grill-plan-implement` is not a chain, because the interview and the implementation must run in the main session; it calls the `subagent` tool in single mode twice. `/review-panel` is not a chain either: it is one `subagent({panel, task})` call, so its reviewers run in parallel and a judge merges them.
+When `<task>` is omitted on `/scout-grill` or any `/plan*` prompt, it falls back to the task already under discussion in the session when clear (otherwise it asks). The `/plan*` prompts also pass any relevant scout report or settled design from the session into `planner` (and into `reviewer` on `/plan-implement-review`).
+
+`/plan` runs `subagent` in single mode, while `/plan-implement` and `/plan-implement-review` run as subagent chains passing output between steps via `{previous}`. `/scout-grill` runs `scout` in single mode, interviews you in the main session, and gates planning or implementation behind your confirmation choice. `/review-panel` is not a chain: it is one `subagent({panel, task})` call, so its reviewers run in parallel and a judge merges them.

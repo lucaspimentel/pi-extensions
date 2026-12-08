@@ -2192,18 +2192,6 @@ test("panel template requires preset and task and uses positional expansion with
 	assert.ok(template.includes("subagent.json"), "the no-preset path says where presets are configured");
 });
 
-test("scout-grill-plan-implement template delegates only recon and planning and implements in the main session", () => {
-	const template = readPromptTemplate("scout-grill-plan-implement.md");
-	assert.ok(template.includes('argument-hint: "<task>"'));
-	assert.ok(template.includes("Task: $@"), "expands the whole argument list as the task");
-	assert.ok(template.includes("agent `scout`"), "scouts as a subagent");
-	assert.ok(template.includes("agent `planner`"), "plans as a subagent");
-	assert.ok(template.includes("grill-me"), "names the grill-me skill");
-	assert.ok(template.includes("ask_user_question"), "falls back to ask_user_question when the skill is absent");
-	assert.ok(template.includes("no `subagent` call with agent `worker`"), "forbids delegating the implementation");
-	assert.ok(template.includes("wait for my explicit confirmation"), "gates planning and implementing on design confirmation");
-});
-
 test("review-panel template targets the review preset, resolves the current PR, and stops at the review", () => {
 	const template = readPromptTemplate("review-panel.md");
 	assert.ok(template.includes('argument-hint: "[<PR number or URL>] [focus]"'));
@@ -2225,6 +2213,74 @@ test("review-panel template targets the review preset, resolves the current PR, 
 	assert.ok(template.includes("Stay read-only"), "panelists cannot build or test");
 	assert.ok(template.includes("do not add a verdict line"), "no verdict, because the merge emits findings");
 	assert.ok(template.includes("Do not start fixing anything"), "the command stops at the review");
+});
+
+test("scout-grill template scouts first, interviews via grill-me, and gates planning behind confirmation", () => {
+	const template = readPromptTemplate("scout-grill.md");
+	assert.ok(template.includes('argument-hint: "[<task>]"'));
+	assert.ok(template.includes("Task: $@"));
+	assert.ok(template.includes("If the task above is empty"), "handles omitted task argument");
+	assert.ok(template.includes("already under discussion in this session"), "uses clear session task when omitted");
+	assert.ok(template.includes('agent: "scout"'), "scouts as a subagent in single mode");
+	assert.ok(template.includes("grill-me"), "follows the grill-me skill");
+	assert.ok(template.includes("SKILL.md"), "reads SKILL.md when listed");
+	assert.ok(template.includes("ask_user_question"), "interviews and confirms via ask_user_question");
+	assert.ok(template.includes("`scout` or `researcher`"), "dispatches read-only subagents for new factual gaps");
+	assert.ok(template.includes("Do NOT dispatch `planner` or `worker` until"), "gates planner and worker before selection");
+	for (const option of ["Plan only", "Plan + implement", "Plan + implement + review", "Stop here"]) {
+		assert.ok(template.includes(option), `offers ${option} option`);
+	}
+	assert.ok(template.includes("checking `{previous}` against the task and settled design"), "review option checks against settled design");
+	assert.ok(template.includes("free-text feedback"), "revises and re-asks on free-text feedback");
+});
+
+test("plan workflow templates drop scout, share session handoff, and match single or chain structure", () => {
+	for (const retired of ["scout-plan.md", "scout-plan-implement.md", "scout-plan-implement-review.md"]) {
+		assert.equal(
+			fs.existsSync(new URL(`../extensions/subagent/prompts/${retired}`, import.meta.url)),
+			false,
+			`retired prompt ${retired} is removed`,
+		);
+	}
+
+	const plan = readPromptTemplate("plan.md");
+	const planImplement = readPromptTemplate("plan-implement.md");
+	const planImplementReview = readPromptTemplate("plan-implement-review.md");
+
+	for (const [name, template] of [
+		["plan.md", plan],
+		["plan-implement.md", planImplement],
+		["plan-implement-review.md", planImplementReview],
+	] as const) {
+		assert.ok(template.includes('argument-hint: "[<task>]"'), `${name} declares optional task argument-hint`);
+		assert.ok(template.includes("Task: $@"), `${name} expands task`);
+		assert.ok(template.includes("If the task above is empty"), `${name} falls back when task is empty`);
+		assert.ok(template.includes("scout report or settled design"), `${name} hands off session context`);
+		assert.equal(template.includes('agent: "scout"'), false, `${name} does not invoke scout`);
+		assert.equal(/\bthe `scout` agent\b/i.test(template), false, `${name} has no scout step`);
+	}
+
+	assert.ok(plan.includes('{agent: "planner", task}'), "plan.md uses single mode with planner");
+	assert.ok(plan.includes("Do NOT implement: return the plan only."), "plan.md stops after planning");
+	assert.equal(plan.includes("chain"), false, "plan.md is not a chain");
+	assert.equal(plan.includes("worker"), false, "plan.md does not invoke worker");
+
+	assert.ok(planImplement.includes("chain"), "plan-implement.md runs a chain");
+	assert.ok(planImplement.includes("{previous}"), "plan-implement.md passes plan via {previous}");
+	assert.ok(planImplement.includes("`planner` agent"), "plan-implement.md includes planner");
+	assert.ok(planImplement.includes("`worker` agent"), "plan-implement.md includes worker");
+	assert.equal(planImplement.includes("reviewer"), false, "plan-implement.md has no reviewer");
+
+	assert.ok(planImplementReview.includes("chain"), "plan-implement-review.md runs a chain");
+	assert.ok(planImplementReview.includes("{previous}"), "plan-implement-review.md uses {previous}");
+	assert.ok(planImplementReview.includes("every `{previous}` occurrence"), "plan-implement-review.md notes literal {previous} substitution");
+	assert.ok(planImplementReview.includes("`planner` agent"), "plan-implement-review.md includes planner");
+	assert.ok(planImplementReview.includes("`worker` agent"), "plan-implement-review.md includes worker");
+	assert.ok(planImplementReview.includes("`reviewer` agent"), "plan-implement-review.md includes reviewer");
+	assert.ok(
+		planImplementReview.includes("against the task and any settled design"),
+		"plan-implement-review.md checks against task and settled design",
+	);
 });
 
 test("failure evidence lists every distinct diagnosis, and nothing when there is none", () => {
