@@ -220,7 +220,7 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			// no count noun), and both report a capped result the way the read row
 			// does. The suffix is for a success only: a failure line already carries
 			// its reason, and appending `, truncated` to `timed out` would read badly.
-			const capped = details?.output_truncated === true || details?.truncated === true;
+			const capped = details?.output_truncated === true || details?.truncated === true || details?.windowed === true;
 			return one(`${lineCount(firstText(result.content))} lines${capped ? ", truncated" : ""}`);
 		}
 		case "read": {

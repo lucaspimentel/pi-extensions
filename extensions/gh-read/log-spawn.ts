@@ -31,7 +31,7 @@
 import { spawn } from "node:child_process";
 import { buildGhEnv, worktreeCheckPassed, type GhRunResult } from "./spawn.ts";
 import { KILL_ESCALATION_MS, OUTPUT_CAP } from "../shared/bounded-spawn.ts";
-import { defaultClock, type ApiClock } from "./api-spawn.ts";
+import { defaultClock, trimLeadingContinuation, trimTrailingIncomplete, windowOmissionNotice, type ApiClock } from "./api-spawn.ts";
 
 /** Log runs may need gh's zip fetch plus the per-job API fallback. */
 export const LOG_TIMEOUT_MS = 30_000;
@@ -49,27 +49,6 @@ let spawnOverride: SpawnFunction | null = null;
 /** Test seam: capture child argv/env/options and control spawn timing. */
 export function setLogSpawnOverride(fn: SpawnFunction | null): void {
 	spawnOverride = fn;
-}
-
-/** Removes trailing bytes of an incomplete multibyte UTF-8 sequence. */
-function trimTrailingIncomplete(buf: Buffer): Buffer {
-	if (buf.length === 0) return buf;
-	let start = buf.length - 1;
-	const limit = Math.max(0, buf.length - 4);
-	while (start > limit && (buf[start]! & 0xc0) === 0x80) start -= 1;
-	const lead = buf[start]!;
-	if ((lead & 0xc0) === 0xc0) {
-		const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
-		if (buf.length - start < expected) return buf.subarray(0, start);
-	}
-	return buf;
-}
-
-/** Removes leading continuation bytes of a character split at the window edge. */
-function trimLeadingContinuation(buf: Buffer): Buffer {
-	let start = 0;
-	while (start < buf.length && start < 3 && (buf[start]! & 0xc0) === 0x80) start += 1;
-	return buf.subarray(start);
 }
 
 /**
@@ -206,7 +185,7 @@ export async function runGhLog(argv: readonly string[], cwd: string, signal: Abo
 				const headText = trimTrailingIncomplete(headBuf.subarray(0, headLen)).toString("utf8");
 				const tailWindow = trimTrailingIncomplete(trimLeadingContinuation(tailBuf.subarray(tailBuf.length - tailLen)));
 				const tailText = tailWindow.toString("utf8");
-				stdoutText = `${headText}\n[gh_read: ${dropped} bytes omitted, showing first and last 50 KiB]\n${tailText}`;
+				stdoutText = `${headText}\n${windowOmissionNotice(dropped)}\n${tailText}`;
 			}
 
 			const stderr = Buffer.concat(stderrChunks).toString("utf8");

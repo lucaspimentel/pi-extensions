@@ -1222,3 +1222,72 @@ test("execute: a rejected invocation is a tool error with a prefix-free reason",
 	assert.ok(!String(result.details["failureReason"]).startsWith("gh_read"), String(result.details["failureReason"]));
 	assert.ok(String(result.details["failureReason"]).includes("pr wiew"), String(result.details["failureReason"]));
 });
+
+test("schema & guidance: job logs literal, job_id union, and prompt guidance", () => {
+	const tool = register();
+	const subs = tool.parameters.properties.subcommand.anyOf.map((s: { const: string }) => s.const);
+	assert.ok(subs.includes("job logs"));
+	const jobIdTypes = tool.parameters.properties.job_id.anyOf.map((s: { type: string }) => s.type);
+	assert.deepEqual(jobIdTypes, ["string", "number"]);
+	assert.ok(tool.description.includes("'job logs'"));
+	assert.ok(tool.promptSnippet.includes("job logs"));
+	const joined = tool.promptGuidelines.join("\n");
+	assert.ok(joined.includes("actions/jobs/{id}/logs"));
+	assert.ok(joined.includes("only once it completes"));
+	assert.ok(joined.includes("run view -j <job id> --log"));
+});
+
+test("execute api job logs: string and safe-integer job_id run gh api without git gate", async () => {
+	const tool = register();
+	setSpawnOverride((() => {
+		throw new Error("no git spawn expected for job logs");
+	}) as never);
+	const argvs: string[][] = [];
+	setApiSpawnOverride(((command: string, args: string[]) => {
+		void command;
+		argvs.push([...args]);
+		const child = fakeChild();
+		queueMicrotask(() => {
+			child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n2026-10-26T00:00:00.0000000Z hello\n"));
+			child.emit("close", 0, null);
+		});
+		return child;
+	}) as never);
+	const r1 = await tool.execute("id1", { subcommand: "job logs", repo: "o/r", job_id: "121616708699" }, undefined, null, { cwd: "/not-a-worktree" });
+	const r2 = await tool.execute("id2", { subcommand: "job logs", repo: "o/r", job_id: 121616708699 }, undefined, null, { cwd: "/not-a-worktree" });
+	setApiSpawnOverride(null);
+	setSpawnOverride(null);
+
+	assert.equal(argvs.length, 2);
+	for (const argv of argvs) {
+		assert.equal(argv[0], "api");
+		assert.equal(argv.at(-1), "repos/o/r/actions/jobs/121616708699/logs");
+	}
+	for (const r of [r1, r2]) {
+		assert.equal(r.isError, undefined);
+		assert.equal(r.details["subcommand"], "job logs");
+		assert.equal(r.details["job_id"], "121616708699");
+		assert.equal("output_truncated" in r.details, false);
+	}
+});
+
+test("execute api job logs: rejected params fail closed with zero spawns", async () => {
+	const tool = register();
+	let spawned = 0;
+	setApiSpawnOverride((() => {
+		spawned++;
+		return fakeChild();
+	}) as never);
+	for (const bad of [
+		{ subcommand: "job logs", repo: "o/r", job_id: "abc" },
+		{ subcommand: "job logs", repo: "o/r", job_id: 2 ** 53 + 2 },
+		{ subcommand: "job logs", repo: "o/r", job_id: "123", jq: "." },
+		{ subcommand: "job logs", repo: "o/r", job_id: "123", args: [] },
+		{ subcommand: "job logs", repo: "o/r" },
+	]) {
+		const res = await tool.execute("id", bad, undefined, null, { cwd: "/not-a-worktree" });
+		assert.equal(res.isError, true, JSON.stringify(bad));
+	}
+	setApiSpawnOverride(null);
+	assert.equal(spawned, 0);
+});

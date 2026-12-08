@@ -92,17 +92,20 @@ where this fork diverges.
   comments), `issue timeline` (conversation-adjacent events for an issue or PR
   number), `pr threads` (GraphQL review threads, resolved and outdated
   included, paged by cursor), `org team` (one organization team by bare
-  org login and team slug, a single unpaged object), and `pr batch` (one
+  org login and team slug, a single unpaged object), `pr batch` (one
   call reads up to 15 pull requests across repositories, each target exactly
   `OWNER/REPO#N`, by running one plain `gh pr view` per target and returning
-  per-target envelopes in input order) as structured API
-  operations. Every one of them is a network read (guard class
+  per-target envelopes in input order), and `job logs` (one GitHub Actions
+  job's raw log text by `repo` + `job_id`, keeping the first and last 50 KiB
+  with an omitted-bytes notice; logs exist only once the job completes) as
+  structured API operations. Every one of them is a network read (guard class
   `remote-read`), and the API operations work outside a git worktree. The PR
   API operations require explicit `repo` + a positive safe-integer `pr`
   number and `issue comments`/`issue timeline` require explicit `repo` + a
   positive safe-integer `issue` number; all accept optional jq and independent
   continuation tokens bound to the same operation/repo/target, except
-  `org team`, which is one request with no continuation.
+  `org team` (one request, no continuation) and `job logs` (one request, no jq
+  or continuation).
   The REST comment and review reads return verbatim arrays, `pr threads`
   returns the GraphQL `reviewThreads` nodes, and none of these mutable
   listings is a SHA-pinned snapshot; only `pr threads` provides

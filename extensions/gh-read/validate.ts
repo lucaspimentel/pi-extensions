@@ -7,7 +7,7 @@
  * structured validation for the narrowly scoped GitHub API operations
  * (repo contents, repo tree, commit checks, advisory view, check annotations,
  * repo metadata, pr comments, pr reviews, issue comments, issue timeline,
- * pr threads, org team, pr batch).
+ * pr threads, org team, pr batch, job logs).
  *
  * This module is pure (no pi imports) so the argv layout can be unit-tested
  * directly; spawn.ts consumes `ValidInvocation.argv` as a cross-step contract.
@@ -468,7 +468,7 @@ function appendToolAuthoredTokens(subcommand: GhSubcommand, argv: string[]): str
 // array, never gh api with caller flags). They target github.com only and
 // are exempt from the worktree gate; api-spawn.ts owns the transport.
 
-export const API_OPERATIONS = ["repo contents", "repo tree", "commit checks", "advisory view", "check annotations", "repo metadata", "pr comments", "pr reviews", "issue comments", "issue timeline", "pr threads", "org team", "pr batch"] as const;
+export const API_OPERATIONS = ["repo contents", "repo tree", "commit checks", "advisory view", "check annotations", "repo metadata", "pr comments", "pr reviews", "issue comments", "issue timeline", "pr threads", "org team", "pr batch", "job logs"] as const;
 
 export type ApiOperation = (typeof API_OPERATIONS)[number];
 
@@ -539,6 +539,9 @@ const PR_BATCH_FIELD_RE = /^[A-Za-z0-9_]+$/;
 /** ``pr batch`` targets: exactly OWNER/REPO#N, no host prefix, no URL, no bare number. */
 const PR_BATCH_TARGET_RE = /^([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 
+/** Positive int64 job ids as a digits string (1..19 digits, no leading zero). */
+const JOB_ID_RE = /^[1-9][0-9]{0,18}$/;
+
 /**
  * The fields each operation accepts. `account` is on every operation: it
  * selects which authenticated gh account issues the reads (see api.ts
@@ -558,6 +561,7 @@ const OPERATION_FIELDS: Record<ApiOperation, ReadonlySet<string>> = {
 	"pr threads": new Set(["repo", "pr", "jq", "continuation", "account"]),
 	"org team": new Set(["org", "slug", "jq", "account"]),
 	"pr batch": new Set(["targets", "fields", "account", "jq"]),
+	"job logs": new Set(["repo", "job_id", "account"]),
 };
 
 export interface ValidApiInvocation {
@@ -584,6 +588,8 @@ export interface ValidApiInvocation {
 	continuation?: string;
 	/** Check annotations: the check run id whose annotations are fetched. */
 	checkRunId?: number;
+	/** Job logs: positive int64 job id normalized to a digits string. */
+	jobId?: string;
 	/** PR comments/reviews/threads: positive safe integer pull request number. */
 	pr?: number;
 	/** Issue comments/issue timeline: positive safe integer issue number. */
@@ -817,6 +823,29 @@ export function validateApiInvocation(params: unknown): ValidApiInvocation | { o
 		const idError = checkLineNumber(rawId, "check_run_id");
 		if (idError !== null) return apiInvalid(idError);
 		result.checkRunId = rawId as number;
+	}
+
+	if (op === "job logs") {
+		const rawJobId = record["job_id"];
+		if (rawJobId === undefined) return apiInvalid("job_id is required and must be a digits string");
+		if (typeof rawJobId === "number") {
+			if (Number.isSafeInteger(rawJobId) && rawJobId >= 1) {
+				result.jobId = String(rawJobId);
+			} else if (Number.isInteger(rawJobId) && rawJobId > 0) {
+				return apiInvalid(`job_id ${rawJobId} exceeds 2^53 as a JSON number; pass it as a digits string`);
+			} else {
+				return apiInvalid("job_id must be a digits string or a safe integer >= 1");
+			}
+		} else if (typeof rawJobId === "string") {
+			const strError = checkPlainString(rawJobId, "job_id", 64);
+			if (strError !== null) return apiInvalid(strError);
+			if (!JOB_ID_RE.test(rawJobId)) {
+				return apiInvalid(`job_id must be a digits string (no URL, branch, or sign), got '${rawJobId}'`);
+			}
+			result.jobId = rawJobId;
+		} else {
+			return apiInvalid("job_id must be a digits string or a safe integer >= 1");
+		}
 	}
 
 	if (op === "org team") {

@@ -109,6 +109,14 @@ test("an API operation names its target in the short form the call used", () => 
 		line(ghRead, { subcommand: "check annotations", repo: "o/r", check_run_id: 12345678 }),
 		`${head("check annotations")} ${value("o/r 12345678")}`,
 	);
+	assert.equal(
+		line(ghRead, { subcommand: "job logs", repo: "o/r", job_id: "121616708699" }),
+		`${head("job logs")} ${value("o/r 121616708699")}`,
+	);
+	assert.equal(
+		line(ghRead, { subcommand: "job logs", repo: "o/r", job_id: 121616708699 }),
+		`${head("job logs")} ${value("o/r 121616708699")}`,
+	);
 	assert.equal(line(ghRead, { subcommand: "advisory view", id: "CVE-2026-1234" }), `${head("advisory view")} ${value("CVE-2026-1234")}`);
 	assert.equal(line(ghRead, { subcommand: "org team", org: "DataDog", slug: "serverless" }), `${head("org team")} ${value("DataDog serverless")}`);
 	assert.equal(line(ghRead, { subcommand: "pr comments", repo: "o/r", pr: 9623 }), `${head("pr comments")} ${value("o/r#9623")}`);

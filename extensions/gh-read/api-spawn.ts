@@ -19,25 +19,56 @@
  *
  * Unlike the native commands, API requests name an explicit github.com
  * repository, so no git worktree gate runs anywhere in this module. Two
- * transports share one runner: `request` issues a REST GET, `graphql` issues
- * a tool-authored GraphQL POST (validated before any spawn, with the same
- * deadline, budget, and teardown).
+ * transports share one runner: `request` issues a REST GET (in either `"full"`
+ * retention mode or `"window"` retention mode for `job logs`, which keeps the
+ * first and last 50 KiB of the body without tripping the 8 MiB budget), and
+ * `graphql` issues a tool-authored GraphQL POST (validated before any spawn,
+ * with the same deadline, budget, and teardown).
  *
  * Injectable seams (spawn function, clock) keep the whole module testable
  * network-free.
  */
 
 import { spawn } from "node:child_process";
+import { OUTPUT_CAP } from "../shared/bounded-spawn.ts";
 import { buildGhEnv } from "./spawn.ts";
 
 export const API_DEADLINE_MS = 30_000;
 export const API_STDOUT_BUDGET = 8 * 1024 * 1024;
+/** Dual-window cap per edge (first and last 50 KiB) for window retention mode. */
+export const API_WINDOW_BYTES = OUTPUT_CAP;
 /** Per-response retained header block cap (headers count against the budget). */
 export const API_HEADERS_CAP = 64 * 1024;
 /** Cumulative retained stderr diagnostics cap across all children. */
 export const API_STDERR_CAP = 16 * 1024;
 /** SIGTERM -> SIGKILL escalation delay during teardown. */
 export const TEARDOWN_GRACE_MS = 5_000;
+
+/** Removes trailing bytes of an incomplete multibyte UTF-8 sequence. */
+export function trimTrailingIncomplete(buf: Buffer): Buffer {
+	if (buf.length === 0) return buf;
+	let start = buf.length - 1;
+	const limit = Math.max(0, buf.length - 4);
+	while (start > limit && (buf[start]! & 0xc0) === 0x80) start -= 1;
+	const lead = buf[start]!;
+	if ((lead & 0xc0) === 0xc0) {
+		const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+		if (buf.length - start < expected) return buf.subarray(0, start);
+	}
+	return buf;
+}
+
+/** Removes leading continuation bytes of a character split at the window edge. */
+export function trimLeadingContinuation(buf: Buffer): Buffer {
+	let start = 0;
+	while (start < buf.length && start < 3 && (buf[start]! & 0xc0) === 0x80) start += 1;
+	return buf.subarray(start);
+}
+
+/** Shared omission notice inserted between dual-window head and tail. */
+export function windowOmissionNotice(omitted: number): string {
+	return `[gh_read: ${omitted} bytes omitted, showing first and last 50 KiB]`;
+}
 
 /** Monotonic-enough clock seam: tests inject a controllable implementation. */
 export interface ApiClock {
@@ -60,6 +91,20 @@ export function setApiSpawnOverride(fn: SpawnFunction | null): void {
 	spawnOverride = fn;
 }
 
+export type RetentionMode = "full" | "window";
+
+export interface ApiRequestOptions {
+	retention?: RetentionMode;
+}
+
+export interface BodyWindow {
+	text: string;
+	bodyBytes: number;
+	retainedBytes: number;
+	omittedBytes: number;
+	windowed: boolean;
+}
+
 /** A successfully captured response. Headers are the retained header block. */
 export interface GhApiResponse {
 	kind: "response";
@@ -68,6 +113,7 @@ export interface GhApiResponse {
 	headers: string;
 	body: string;
 	bodyBytes: number;
+	window?: BodyWindow;
 }
 
 /** A failed request. `interrupted` marks bytes dropped mid-response. */
@@ -78,6 +124,7 @@ export interface GhApiError {
 	stderr?: string;
 	/** True when the response was cut off (budget, deadline, or cancel). */
 	interrupted?: boolean;
+	window?: BodyWindow;
 }
 
 export type GhApiOutcome = GhApiResponse | GhApiError;
@@ -110,6 +157,73 @@ export interface GhPlainResult {
 	stderr: string;
 }
 
+/** Dual-window body collector for `retention: "window"`. */
+class BodyWindowCollector {
+	private readonly headChunks: Buffer[] = [];
+	private headBytes = 0;
+	private readonly tailChunks: Buffer[] = [];
+	private tailBytes = 0;
+	private total = 0;
+
+	push(chunk: Buffer): void {
+		if (chunk.length === 0) return;
+		this.total += chunk.length;
+		if (this.headBytes < API_WINDOW_BYTES) {
+			const keep = chunk.subarray(0, API_WINDOW_BYTES - this.headBytes);
+			this.headChunks.push(keep);
+			this.headBytes += keep.length;
+		}
+		this.tailChunks.push(chunk);
+		this.tailBytes += chunk.length;
+		while (this.tailBytes > API_WINDOW_BYTES) {
+			const first = this.tailChunks[0]!;
+			const excess = this.tailBytes - API_WINDOW_BYTES;
+			if (first.length <= excess) {
+				this.tailChunks.shift();
+				this.tailBytes -= first.length;
+			} else {
+				this.tailChunks[0] = first.subarray(excess);
+				this.tailBytes = API_WINDOW_BYTES;
+			}
+		}
+	}
+
+	assemble(interrupted: boolean): BodyWindow | null {
+		const cap = Math.min(this.total, API_WINDOW_BYTES);
+		const headBuf = Buffer.concat(this.headChunks);
+		const tailBuf = Buffer.concat(this.tailChunks);
+		const strict = new TextDecoder("utf-8", { fatal: true });
+		try {
+			if (this.total <= 2 * cap) {
+				const overlap = 2 * cap - this.total;
+				const full = Buffer.concat([headBuf.subarray(0, cap), tailBuf.subarray(overlap)]);
+				const text = strict.decode(interrupted ? trimTrailingIncomplete(full) : full);
+				return {
+					text,
+					bodyBytes: this.total,
+					retainedBytes: this.total,
+					omittedBytes: 0,
+					windowed: false,
+				};
+			}
+			const omitted = this.total - 2 * cap;
+			const headText = strict.decode(trimTrailingIncomplete(headBuf.subarray(0, cap)));
+			let tailSlice = trimLeadingContinuation(tailBuf.subarray(tailBuf.length - cap));
+			if (interrupted) tailSlice = trimTrailingIncomplete(tailSlice);
+			const tailText = strict.decode(tailSlice);
+			return {
+				text: `${headText}\n${windowOmissionNotice(omitted)}\n${tailText}`,
+				bodyBytes: this.total,
+				retainedBytes: 2 * cap,
+				omittedBytes: omitted,
+				windowed: true,
+			};
+		} catch {
+			return null;
+		}
+	}
+}
+
 /** Raw result of one bounded child, before any transport interpretation. */
 interface ChildCapture {
 	code: number | null;
@@ -120,16 +234,18 @@ interface ChildCapture {
 	overflow: boolean;
 	headerChunks: Buffer[];
 	bodyChunks: Buffer[];
+	window?: BodyWindowCollector;
 	stderr: string;
 }
 
 export interface ApiRequester {
 	/**
 	 * Issues one REST GET against github.com; pathAndQuery is already encoded.
+	 * Pass `{ retention: "window" }` for dual-window raw log retention.
 	 * `graphql` issues a tool-authored GraphQL POST instead; both share the
 	 * same deadline, captured-output budget, and teardown behavior.
 	 */
-	request(pathAndQuery: string): Promise<ApiRequestOutcome>;
+	request(pathAndQuery: string, options?: ApiRequestOptions): Promise<ApiRequestOutcome>;
 	/**
 	 * Issues a tool-authored GraphQL POST. The query and variables are
 	 * validated before any spawn; variables are transported as `-f`
@@ -292,8 +408,8 @@ export class GhApiRunner implements ApiRequester {
 		return null;
 	}
 
-	async request(pathAndQuery: string): Promise<ApiRequestOutcome> {
-		return await this.executeArgv([...COMMON_ARGV, pathAndQuery], "rest");
+	async request(pathAndQuery: string, options?: ApiRequestOptions): Promise<ApiRequestOutcome> {
+		return await this.executeArgv([...COMMON_ARGV, pathAndQuery], "rest", options?.retention ?? "full");
 	}
 
 	/**
@@ -342,10 +458,11 @@ export class GhApiRunner implements ApiRequester {
 		return this.interpretPlain(await this.runChild([...argv], env, false));
 	}
 
-	private async executeArgv(argv: string[], mode: "rest" | "graphql"): Promise<ApiRequestOutcome> {
+	private async executeArgv(argv: string[], mode: "rest" | "graphql", retention: RetentionMode = "full"): Promise<ApiRequestOutcome> {
 		const preflight = this.preflightOutcome();
 		if (preflight !== null) return preflight;
-		return this.interpretApi(await this.runChild(argv, undefined, true), mode);
+		const capture = await this.runChild(argv, undefined, true, retention);
+		return retention === "window" ? this.interpretWindowed(capture) : this.interpretApi(capture, mode);
 	}
 
 	/**
@@ -360,6 +477,7 @@ export class GhApiRunner implements ApiRequester {
 		argv: string[],
 		env: Record<string, string | undefined> | undefined,
 		splitHeaders: boolean,
+		retention: RetentionMode = "full",
 	): Promise<ChildCapture> {
 		const spawnFn = spawnOverride ?? spawn;
 		let child: ReturnType<typeof spawn>;
@@ -388,6 +506,7 @@ export class GhApiRunner implements ApiRequester {
 		return await new Promise<ChildCapture>((resolvePromise) => {
 			const headerChunks: Buffer[] = [];
 			const bodyChunks: Buffer[] = [];
+			const windowCollector = retention === "window" ? new BodyWindowCollector() : undefined;
 			let headerBytes = 0;
 			let headersDone = false;
 			let overflow = false;
@@ -429,15 +548,25 @@ export class GhApiRunner implements ApiRequester {
 				this.stderrRetained.push(keep.toString("utf8"));
 			};
 
+			const tripOverflow = (): void => {
+				overflow = true;
+				teardown(false);
+				escalation = schedule(() => teardown(true), TEARDOWN_GRACE_MS);
+			};
+
+			const pushBody = (buf: Buffer): void => {
+				if (windowCollector) windowCollector.push(buf);
+				else bodyChunks.push(buf);
+			};
+
 			child.stdout?.on("data", (chunk: Buffer) => {
 				// Count every byte against the cumulative budget, then retain
-				// only what fits. Bytes past the budget are dropped, never
-				// buffered, and mark the response interrupted.
+				// only what fits. In full mode, bytes past the budget are
+				// dropped and mark the response interrupted.
 				this.bytes += chunk.length;
-				if (this.bytes > API_STDOUT_BUDGET) {
-					overflow = true;
-					teardown(false);
-					escalation = schedule(() => teardown(true), TEARDOWN_GRACE_MS);
+				if (overflow) return;
+				if (retention === "full" && this.bytes > API_STDOUT_BUDGET) {
+					tripOverflow();
 					return;
 				}
 				if (splitHeaders && !headersDone) {
@@ -450,12 +579,11 @@ export class GhApiRunner implements ApiRequester {
 					const alt = sep === -1 ? joined.indexOf("\n\n") : -1;
 					const at = sep !== -1 ? sep + 4 : alt !== -1 ? alt + 2 : -1;
 					if (at !== -1) {
-						if (headerBytes > API_HEADERS_CAP) {
+						const headerCheck = retention === "window" ? at : headerBytes;
+						if (headerCheck > API_HEADERS_CAP) {
 							// Header block larger than its cap cannot carry a
 							// trustworthy Link header; treat as interrupted.
-							overflow = true;
-							teardown(false);
-							escalation = schedule(() => teardown(true), TEARDOWN_GRACE_MS);
+							tripOverflow();
 							return;
 						}
 						headersDone = true;
@@ -463,11 +591,13 @@ export class GhApiRunner implements ApiRequester {
 						const bodyPart = joined.subarray(at);
 						headerChunks.length = 0;
 						headerChunks.push(headerPart);
-						if (bodyPart.length > 0) bodyChunks.push(bodyPart);
+						if (bodyPart.length > 0) pushBody(bodyPart);
+					} else if (retention === "window" && headerBytes > API_HEADERS_CAP) {
+						tripOverflow();
 					}
 					return;
 				}
-				bodyChunks.push(chunk);
+				pushBody(chunk);
 			});
 			child.stderr?.on("data", retainStderr);
 
@@ -479,25 +609,22 @@ export class GhApiRunner implements ApiRequester {
 				this.signal?.removeEventListener("abort", onAbort);
 
 				const stderr = this.stderrRetained.join("").trim();
+				const base = { headerChunks, bodyChunks, window: windowCollector, stderr };
 				if (spawnError !== undefined) {
 					this.poisoned = true;
-					resolvePromise({ code: null, signal: null, spawnError, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr });
+					resolvePromise({ code: null, signal: null, spawnError, timedOut, cancelled, overflow, ...base });
 					return;
 				}
-				if (cancelled) {
-					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr });
-					return;
-				}
-				if (timedOut) {
-					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr });
+				if (cancelled || timedOut) {
+					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, ...base });
 					return;
 				}
 				if (overflow) {
-					this.poisoned = true;
-					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr });
+					if (retention === "full") this.poisoned = true;
+					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, ...base });
 					return;
 				}
-				resolvePromise({ code, signal, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr });
+				resolvePromise({ code, signal, timedOut, cancelled, overflow, ...base });
 			};
 
 			child.on("error", (err: Error) => {
@@ -596,6 +723,76 @@ export class GhApiRunner implements ApiRequester {
 			headers,
 			body: bodyText,
 			bodyBytes: bodyBuf.length,
+		};
+	}
+
+	/**
+	 * Interprets one captured `--include` child in window retention mode.
+	 * Preserves the retained dual-window body on deadline, cancel, and HTTP
+	 * error outcomes without tripping the 8 MiB budget or poisoning the runner.
+	 */
+	private interpretWindowed(capture: ChildCapture): ApiRequestOutcome {
+		const { code, signal, spawnError, timedOut, cancelled, overflow, headerChunks, window: collector, stderr } = capture;
+		if (spawnError !== undefined) {
+			this.poisoned = true;
+			return { kind: "error", reason: `failed to run gh api: ${spawnError}`, stderr };
+		}
+		const interrupted = cancelled || timedOut || signal !== null;
+		const window = collector?.assemble(interrupted) ?? null;
+		if (cancelled) {
+			return { kind: "error", reason: "cancelled mid-request", stderr, interrupted: true, ...(window ? { window } : {}) };
+		}
+		if (timedOut) {
+			return {
+				kind: "error",
+				reason: `shared ${API_DEADLINE_MS} ms deadline exceeded mid-request`,
+				stderr,
+				interrupted: true,
+				...(window ? { window } : {}),
+			};
+		}
+		if (overflow) {
+			return {
+				kind: "error",
+				reason: `response header block exceeded ${API_HEADERS_CAP} bytes`,
+				stderr,
+				interrupted: true,
+			};
+		}
+		const headers = Buffer.concat(headerChunks).toString("utf8");
+		const statusMatch = /HTTP\/[\d.]+ (\d{3})/.exec(headers);
+		const httpStatus = statusMatch !== null ? Number(statusMatch[1]) : 0;
+		if (signal !== null && signal !== undefined) {
+			return {
+				kind: "error",
+				reason: `gh api terminated by signal ${signal}`,
+				stderr,
+				interrupted: true,
+				...(window ? { window } : {}),
+			};
+		}
+		if (window === null) {
+			return { kind: "error", reason: "response body contained malformed UTF-8", stderr, interrupted: true };
+		}
+		if (code !== 0) {
+			return {
+				kind: "error",
+				reason: `gh api exited with code ${code}`,
+				...(httpStatus >= 400 ? { httpStatus } : {}),
+				stderr: stderr.length > 0 ? stderr : window.text.slice(0, 512),
+				window,
+			};
+		}
+		if (httpStatus < 200 || httpStatus >= 300) {
+			return { kind: "error", reason: `unexpected HTTP status ${httpStatus}`, httpStatus, stderr, window };
+		}
+		return {
+			kind: "response",
+			httpStatus,
+			headers,
+			body: window.text,
+			bodyBytes: window.bodyBytes,
+			window,
 		};
 	}
 

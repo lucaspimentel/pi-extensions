@@ -3,8 +3,9 @@
  * commit checks, exact advisory lookup, check-run annotations, repository
  * metadata, mutable PR comments/reviews and issue comments/issue timeline,
  * PR review threads (resolved and outdated included) over a tool-authored
- * GraphQL POST, one organization team by org + slug, and a batched
- * multi-target PR read that runs one plain `gh pr view` per target.
+ * GraphQL POST, one organization team by org + slug, a batched multi-target
+ * PR read that runs one plain `gh pr view` per target, and one GitHub Actions
+ * job's raw log text (`job logs`).
  * Operation orchestration and result rendering live together in this module.
  *
  * Contract highlights (docs/gh-read-design.md, "GitHub API operations"):
@@ -29,8 +30,9 @@
  * - The displayed result is capped at API_DISPLAY_CAP bytes including
  *   metadata, escaping, diagnostics, and notices; overflow produces an
  *   explicitly incomplete UTF-8-safe prefix preview plus narrowing guidance.
- *   The head always carries `output_truncated: true|false`. No hidden full
- *   payload is retained in details or on disk.
+ *   The head always carries `output_truncated: true|false` (except
+ *   `job logs`, the text-mode exception). No hidden full payload is retained
+ *   in details or on disk.
  */
 
 import {
@@ -181,6 +183,15 @@ function annotationsEndpoint(repo: string, checkRunId: number): string {
  */
 function teamEndpoint(org: string, slug: string): string {
 	return `orgs/${encodeSegment(org)}/teams/${encodeSegment(slug)}`;
+}
+
+/**
+ * Endpoint for one GitHub Actions job's raw log text: one GET request,
+ * no pagination, no Link parsing. `jobId` is a validated digits string.
+ */
+function jobLogsEndpoint(repo: string, jobId: string): string {
+	const [owner, name] = splitRepo(repo);
+	return `repos/${owner}/${name}/actions/jobs/${jobId}/logs`;
 }
 
 /**
@@ -714,6 +725,33 @@ function failedResult(
 		failureReason: reason,
 		clipNotice: standings.clipNotice,
 	});
+}
+
+/**
+ * Renders the `job logs` text-mode exception: keeps the metadata/notice head
+ * and `data:` boundary, omits `output_truncated`, and never clips the already
+ * dual-windowed log body at API_DISPLAY_CAP.
+ */
+function renderLogResult(
+	summary: string,
+	metadata: ReadonlyArray<[string, string | number | boolean | null]>,
+	text: string,
+	options: { isError: boolean; notices: string[]; failureReason?: string },
+): ApiToolResult {
+	const lines: string[] = [summary];
+	for (const [key, value] of metadata) {
+		lines.push(`${key}: ${String(value)}`);
+	}
+	const notices = options.notices.map((notice) => `\nnotice: ${notice}`).join("");
+	const fullText = `${lines.join("\n")}${notices}\ndata:\n${text}`;
+	const details: Record<string, unknown> = {};
+	for (const [key, value] of metadata) details[key] = value;
+	if (options.isError && options.failureReason !== undefined) details["failureReason"] = options.failureReason;
+	return {
+		content: [{ type: "text", text: fullText }],
+		details,
+		...(options.isError ? { isError: true } : {}),
+	};
 }
 
 /** UTF-8-safe prefix: never splits a multibyte sequence or a surrogate pair. */
@@ -2111,6 +2149,39 @@ function hideAccountToken(result: ApiToolResult, token: string, login: string): 
 	};
 }
 
+async function opJobLogs(invocation: ValidApiInvocation, requester: ApiRequester): Promise<ApiToolResult> {
+	const repo = invocation.repo!;
+	const jobId = invocation.jobId!;
+	const summary = `gh_read api: job logs ${repo} ${jobId}`;
+	const standing = "one job's raw log with runner timestamps; unlike run view --log, lines carry no job or step name prefixes";
+	const outcome = await requester.request(jobLogsEndpoint(repo, jobId), { retention: "window" });
+	const win = outcome.kind === "stop" ? undefined : outcome.window;
+	const httpStatus = outcome.kind === "stop" ? null : (outcome.httpStatus ?? null);
+	const metadata: Array<[string, string | number | boolean | null]> = [
+		["repo", repo],
+		["job_id", jobId],
+		["http_status", httpStatus],
+		["body_bytes", win?.bodyBytes ?? null],
+		["retained_bytes", win?.retainedBytes ?? null],
+		["omitted_bytes", win?.omittedBytes ?? null],
+		["windowed", win?.windowed ?? null],
+	];
+	if (outcome.kind !== "response") {
+		const reason = describeRequestFailure("job logs read", outcome);
+		return renderLogResult(summary, metadata, win?.text ?? "", {
+			isError: true,
+			notices: [standing, reason],
+			failureReason: reason,
+		});
+	}
+	const notices = [standing];
+	if ((win?.bodyBytes ?? outcome.bodyBytes) === 0) notices.push("no log output for this job");
+	return renderLogResult(summary, metadata, win?.text ?? outcome.body, {
+		isError: false,
+		notices,
+	});
+}
+
 async function dispatchOperation(
 	invocation: ValidApiInvocation,
 	requester: ApiRequester,
@@ -2142,5 +2213,7 @@ async function dispatchOperation(
 			return await opOrgTeam(invocation, requester, deps);
 		case "pr batch":
 			return await opPrBatch(invocation, requester, deps, accountLogin);
+		case "job logs":
+			return await opJobLogs(invocation, requester);
 	}
 }

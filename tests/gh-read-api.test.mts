@@ -20,7 +20,7 @@ import {
 	type ApiToolResult,
 	runApiOperation,
 } from "../extensions/gh-read/api.ts";
-import type { ApiRequester, ApiRequestOutcome, GhApiResponse, GhPlainResult } from "../extensions/gh-read/api-spawn.ts";
+import type { ApiRequestOptions, ApiRequester, ApiRequestOutcome, BodyWindow, GhApiResponse, GhPlainResult } from "../extensions/gh-read/api-spawn.ts";
 import { validateToolParams } from "../extensions/gh-read/validate.ts";
 
 // ── Harness ──────────────────────────────────────────────────────────────────
@@ -35,12 +35,24 @@ function response(body: string, headers = ""): Extract<ApiRequestOutcome, { kind
 	} satisfies GhApiResponse;
 }
 
+function logResponse(text: string, window: BodyWindow): Extract<ApiRequestOutcome, { kind: "response" }> {
+	return {
+		kind: "response",
+		httpStatus: 200,
+		headers: "HTTP/1.1 200 OK\r\n\r\n",
+		body: text,
+		bodyBytes: window.bodyBytes,
+		window,
+	} satisfies GhApiResponse;
+}
+
 function error(reason: string, httpStatus?: number): ApiRequestOutcome {
 	return { kind: "error", reason, ...(httpStatus !== undefined ? { httpStatus } : {}), interrupted: httpStatus !== undefined };
 }
 
 interface ScriptedRequester extends ApiRequester {
 	requests: string[];
+	requestOptions: Array<ApiRequestOptions | undefined>;
 	/** Separate record so every REST test also proves it makes no GraphQL call. */
 	graphqlCalls: Array<{ query: string; variables: Array<readonly [string, string | number]> }>;
 	/** Plain-child calls, in order, with the env override each one received. */
@@ -57,13 +69,15 @@ interface ScriptedRequester extends ApiRequester {
 function requester(script: Array<(pathAndQuery: string) => ApiRequestOutcome>): ScriptedRequester {
 	const self: ScriptedRequester = {
 		requests: [],
+		requestOptions: [],
 		graphqlCalls: [],
 		plainCalls: [],
 		plainScript: [],
 		script,
 		attachedEnv: {},
-		async request(pathAndQuery: string) {
+		async request(pathAndQuery: string, options?: ApiRequestOptions) {
 			self.requests.push(pathAndQuery);
+			self.requestOptions.push(options);
 			const next = self.script.shift();
 			if (next === undefined) throw new Error(`unexpected request: ${pathAndQuery}`);
 			return next(pathAndQuery);
@@ -2639,4 +2653,111 @@ test("failure reason: an all-failed pr batch reports its failure count", async (
 	assert.equal(result.isError, true);
 	assert.equal(result.details["failureReason"], "2 of 2 targets failed");
 	assert.ok(result.content[0].text.includes("2 of 2 targets failed"), result.content[0].text);
+});
+
+// ── job logs ─────────────────────────────────────────────────────────────────
+
+test("job logs: single windowed request, head metadata, standing notice, no output_truncated", async () => {
+	const api = requester([
+		() => logResponse("line1\nline2\n", { text: "line1\nline2\n", bodyBytes: 12, retainedBytes: 12, omittedBytes: 0, windowed: false }),
+	]);
+	const result = await run({ subcommand: "job logs", repo: "o/r", job_id: "121616708699" }, api);
+	assert.equal(result.isError, undefined);
+	assert.deepEqual(api.requests, ["repos/o/r/actions/jobs/121616708699/logs"]);
+	assert.deepEqual(api.requestOptions, [{ retention: "window" }]);
+	assert.equal(api.graphqlCalls.length, 0);
+	assert.equal(api.plainCalls.length, 0);
+	const text = result.content[0].text;
+	assert.ok(text.startsWith("gh_read api: job logs o/r 121616708699\nrepo: o/r\njob_id: 121616708699\nhttp_status: 200\nbody_bytes: 12\nretained_bytes: 12\nomitted_bytes: 0\nwindowed: false\n"));
+	assert.ok(text.includes("notice: one job's raw log with runner timestamps; unlike run view --log, lines carry no job or step name prefixes\n"));
+	assert.ok(text.endsWith("\ndata:\nline1\nline2\n"));
+	assert.equal(text.includes("output_truncated"), false);
+	assert.equal("output_truncated" in result.details, false);
+});
+
+test("job logs: windowed response surfaces windowed and omitted_bytes", async () => {
+	const body = "HEAD\n[gh_read: 500 bytes omitted, showing first and last 50 KiB]\nTAIL";
+	const api = requester([
+		() => logResponse(body, { text: body, bodyBytes: 102900, retainedBytes: 102400, omittedBytes: 500, windowed: true }),
+	]);
+	const result = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api);
+	assert.equal(result.isError, undefined);
+	assert.equal(result.details["windowed"], true);
+	assert.equal(result.details["omitted_bytes"], 500);
+	assert.ok(result.content[0].text.endsWith(`\ndata:\n${body}`));
+});
+
+test("job logs: empty 200 body succeeds with empty-log notice", async () => {
+	const api = requester([
+		() => logResponse("", { text: "", bodyBytes: 0, retainedBytes: 0, omittedBytes: 0, windowed: false }),
+	]);
+	const result = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api);
+	assert.equal(result.isError, undefined);
+	assert.ok(result.content[0].text.includes("notice: no log output for this job"));
+});
+
+test("job logs: 404 and 403 pass through verbatim with failureReason and retained XML/body", async () => {
+	const xml = "<Error><Code>BlobNotFound</Code></Error>";
+	const api404 = requester([
+		() => ({
+			kind: "error",
+			reason: "gh api exited with code 1",
+			httpStatus: 404,
+			window: { text: xml, bodyBytes: xml.length, retainedBytes: xml.length, omittedBytes: 0, windowed: false },
+		}),
+	]);
+	const r404 = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api404);
+	assert.equal(r404.isError, true);
+	assert.equal(api404.requests.length, 1);
+	assert.equal(r404.details["http_status"], 404);
+	assert.equal(r404.details["failureReason"], "job logs read failed: gh api exited with code 1 (HTTP 404)");
+	assert.ok(r404.content[0].text.endsWith(`\ndata:\n${xml}`));
+
+	const api403 = requester([
+		() => ({
+			kind: "error",
+			reason: "gh api exited with code 1",
+			httpStatus: 403,
+			window: { text: "Forbidden", bodyBytes: 9, retainedBytes: 9, omittedBytes: 0, windowed: false },
+		}),
+	]);
+	const r403 = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api403);
+	assert.equal(r403.isError, true);
+	assert.equal(api403.requests.length, 1);
+	assert.equal(r403.details["http_status"], 403);
+	assert.equal(r403.details["failureReason"], "job logs read failed: gh api exited with code 1 (HTTP 403)");
+});
+
+test("job logs: deadline and window-less errors preserve retained text when present", async () => {
+	const api1 = requester([
+		() => ({
+			kind: "error",
+			reason: "shared 30000 ms deadline exceeded mid-request",
+			interrupted: true,
+			window: { text: "partial-log", bodyBytes: 11, retainedBytes: 11, omittedBytes: 0, windowed: false },
+		}),
+	]);
+	const r1 = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api1);
+	assert.equal(r1.isError, true);
+	assert.ok(r1.content[0].text.endsWith("\ndata:\npartial-log"));
+
+	const api2 = requester([() => error("cancelled before request")]);
+	const r2 = await run({ subcommand: "job logs", repo: "o/r", job_id: "42" }, api2);
+	assert.equal(r2.isError, true);
+	assert.ok(r2.content[0].text.endsWith("\ndata:\n"));
+});
+
+test("job logs: account resolves token once and scrubs it from log output", async () => {
+	const secret = "ghp_secret_job_log_token_123456";
+	const api = requester([
+		() => logResponse(`token=${secret}`, { text: `token=${secret}`, bodyBytes: 6 + secret.length, retainedBytes: 6 + secret.length, omittedBytes: 0, windowed: false }),
+	]);
+	api.plainScript = [
+		() => ({ exitCode: 0, stdout: JSON.stringify({ hosts: { "github.com": [{ login: "lucaspimentel", state: "success", active: true }] } }), stderr: "" }),
+		() => ({ exitCode: 0, stdout: `${secret}\n`, stderr: "" }),
+	];
+	const result = await run({ subcommand: "job logs", repo: "o/r", job_id: "42", account: "lucaspimentel" }, api);
+	assert.equal(result.isError, undefined);
+	assert.equal(result.content[0].text.includes(secret), false);
+	assert.ok(result.content[0].text.includes("token=[redacted]"));
 });

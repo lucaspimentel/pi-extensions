@@ -11,7 +11,7 @@ with resolved/outdated state, the first (and only) tool-authored GraphQL POST
 transport.
 
 Addition: `job logs` (see "job logs"). Design settled in a grill-me review on
-2026-10-26; NOT yet implemented. It is the first API operation whose response
+2026-10-26 and implemented. It is the first API operation whose response
 body is text rather than JSON, and the first to use a windowed retention mode
 in the API runner.
 
@@ -246,13 +246,11 @@ tags, `search`) and the by-id pair.
   - `pr view`, `pr diff`, `pr list`, `pr checks`, `issue view`, `issue list`,
     `auth status`, `run list`, `run view`
 - Narrowly scoped GitHub API operations share the same tool with
-  structured parameters instead of an args array (all are implemented except
-  `job logs`, which is designed but not yet implemented, see "job logs"):
+  structured parameters instead of an args array (see "GitHub API operations"):
   `repo contents`, `repo tree`, `commit checks`, `advisory view`,
   `check annotations`, `repo metadata`, `pr comments`, `pr reviews`,
   `issue comments`, `issue timeline`, `pr threads`, `org team`, `pr batch`,
-  and `job logs`
-  (see "GitHub API operations"). `pr batch` is the one structured operation
+  and `job logs`. `pr batch` is the one structured operation
   whose request is a native `gh pr view` command rather than a `gh api`
   request: it takes structured parameters and rejects `args`, and it is
   worktree-exempt like the others.
@@ -377,8 +375,7 @@ The designed structured operations (`repo contents`, `repo tree`,
 `pr comments`, `pr reviews`, `issue comments`, `issue timeline`, `pr threads`,
 `org team`, `pr batch`, `job logs`)
 make read-only requests to api.github.com ONLY, always inside `gh`, with a
-fixed tool-authored argv (see "API runner"); all are implemented except
-`job logs`, which is designed but not yet implemented. `pr batch` is the one
+fixed tool-authored argv (see "API runner"). `pr batch` is the one
 exception to the api.github.com request shape: it runs one plain
 `gh pr view` per target instead (see "pr batch"), still tool-authored and
 still structured-parameters-only. Every operation but
@@ -966,8 +963,9 @@ is a digits string, because job ids are int64 and may exceed 2^53; a JSON
 number is also accepted when it is a safe integer and is normalized to its
 string form, while a number beyond 2^53 is rejected naming the string form,
 so an id can never be silently rounded onto a different job. Only those two
-fields are accepted: `args`, `jq`, `continuation`, URLs, branches, `ref`,
-line ranges, and any other structured field are rejected before spawning.
+fields plus optional `account` are accepted: `args`, `jq`, `continuation`,
+URLs, branches, `ref`, line ranges, and any other structured field are
+rejected before spawning.
 There is no worktree gate and no rev resolution.
 
 Tool-authored GET `repos/{owner}/{repo}/actions/jobs/{job_id}/logs`. This is
@@ -978,9 +976,15 @@ filters with jq. The body is the raw job log, timestamps plus content and
 BOM-prefixed on the first line, with no job/step prefixes, unlike
 `gh run view --log`.
 
-Settled in the grill-me review (2026-10-26):
+Settled in the grill-me review (2026-10-26), with `account` added under the
+later account-selection design:
 
-- Input surface is `{repo, job_id}` only, as above.
+- Input surface is `{repo, job_id}` plus the optional `account` accepted by
+  every API operation.
+- Keeps the `data:` separator line between the metadata/notice head and the
+  raw log text (dropping `output_truncated` and display clipping).
+- Strict UTF-8 `TextDecoder` drops any leading BOM from the decoded text
+  while `body_bytes` still counts the raw source bytes.
 - Worktree-gate EXEMPT, like the other API operations and unlike
   `run view --log`, because the target repository is explicit and the common
   case is debugging CI from a directory that is not a checkout.
@@ -1068,17 +1072,18 @@ retained prefix would parse. Malformed UTF-8 bodies reject the response
 instead of silently substituting replacement characters. Spawn function
 and clock are injectable seams; tests run network-free.
 
-One per-operation retention mode is specified for `job logs` (designed but
-not implemented; see "job logs"): the default
-"full" mode above is unchanged for the other operations, while
+One per-operation retention mode is used by `job logs` (see "job logs"):
+the default "full" mode above is unchanged for the other operations, while
 "window" mode keeps the first 50 KiB and last 50 KiB of the response BODY,
-still counts every byte for the omission metadata, never poisons on growth
-past the 8 MiB budget, and carries the retained window on the error path so a
-deadline or interrupt can return it. The header/body split, the 64 KiB
-header block, the 16 KiB stderr cap, the strict UTF-8 decode, and the shared
-30 s deadline apply to both modes. The existing operations must remain
-byte-identical; their budget and poison tests are re-pinned against the
-unchanged "full" mode.
+still counts every byte for the omission metadata (and tests the 64 KiB
+header cap at the separator offset so headers plus a large body in one chunk
+do not trip it, while rejecting an unterminated header block over 64 KiB),
+never poisons on growth past the 8 MiB budget, and carries the retained window
+on the error path so a deadline or interrupt can return it. The header/body
+split, the 64 KiB header block, the 16 KiB stderr cap, the strict UTF-8
+decode, and the shared 30 s deadline apply to both modes. The existing
+operations remain byte-identical; their budget and poison tests are re-pinned
+against the unchanged "full" mode.
 
 ### External jq filtering (jq.ts)
 
@@ -1411,9 +1416,10 @@ Settled in the grill-me review:
 
 ## Tests
 
-Coverage below is described per shipped change. The `job logs` entries in it
-are the coverage to add with that operation, which is designed but not
-implemented (see "job logs").
+Coverage below is described per shipped change, including `job logs` and
+window-mode `api-spawn` coverage (`tests/gh-read-api-spawn.test.mts`,
+`tests/gh-read-api.test.mts`, `tests/gh-read-validate.test.mts`,
+`tests/gh-read-tool.test.mts`, `tests/read-tools-render-call.test.mts`).
 
 - `tests/gh-read-validate.test.mts`: argv construction for all nine
   subcommands, value-flag bounds (`--limit`, `--state`, `--color`,

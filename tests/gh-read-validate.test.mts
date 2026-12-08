@@ -1219,3 +1219,47 @@ test("pr batch: structured shape rejects args, and its fields are rejected elsew
 	apiRejects({ subcommand: "org team", org: "o", slug: "s", targets: ["o/r#1"] }, ["unknown field 'targets'"]);
 	apiRejects({ subcommand: "pr view", args: [], targets: ["o/r#1"] }, ["unknown field 'targets'"]);
 });
+
+test("job logs: required repo and digits job_id (or safe integer), optional account", () => {
+	assert.deepEqual(apiOk({ subcommand: "job logs", repo: "DataDog/datadog-lambda-extension", job_id: "121616708699" }), {
+		ok: true,
+		op: "job logs",
+		repo: "DataDog/datadog-lambda-extension",
+		jobId: "121616708699",
+	});
+	assert.deepEqual(apiOk({ subcommand: "job logs", repo: "DataDog/datadog-lambda-extension", job_id: 121616708699 }), {
+		ok: true,
+		op: "job logs",
+		repo: "DataDog/datadog-lambda-extension",
+		jobId: "121616708699",
+	});
+	assert.equal(apiOk({ subcommand: "job logs", repo: "o/r", job_id: "9223372036854775807" })["jobId"], "9223372036854775807");
+	assert.equal(apiOk({ subcommand: "job logs", repo: "o/r", job_id: "121616708699", account: "lucaspimentel" })["account"], "lucaspimentel");
+
+	apiRejects({ subcommand: "job logs", repo: "o/r", job_id: 2 ** 53 }, ["exceeds 2^53", "pass it as a digits string"]);
+	apiRejects({ subcommand: "job logs", repo: "o/r", job_id: 2 ** 53 + 2 }, ["exceeds 2^53", "pass it as a digits string"]);
+	apiRejects({ subcommand: "job logs", repo: "o/r" }, ["job_id is required"]);
+	for (const bad of ["", "0", "-1", "+1", "1.5", "12a", " 1", "1".repeat(20), "https://github.com/o/r/actions/runs/1/job/2", "main", "a/b"]) {
+		apiRejects({ subcommand: "job logs", repo: "o/r", job_id: bad }, ["job_id"]);
+	}
+	for (const bad of [0, -1, 1.5, Number.NaN, true, null, [], {}]) {
+		apiRejects({ subcommand: "job logs", repo: "o/r", job_id: bad }, ["job_id"]);
+	}
+	apiRejects({ subcommand: "job logs", job_id: "121616708699" }, ["repo is required"]);
+	apiRejects({ subcommand: "job logs", repo: "github.com/o/r", job_id: "121616708699" }, ["OWNER/REPO"]);
+	for (const f of ["jq", "continuation", "ref", "path", "start_line", "end_line", "pr", "issue", "check_run_id", "id", "run_id", "step", "page", "unknown"]) {
+		apiRejects({ subcommand: "job logs", repo: "o/r", job_id: "121616708699", [f]: "x" }, [`unknown field '${f}'`]);
+	}
+	apiRejects({ subcommand: "job logs", repo: "o/r", job_id: "121616708699", args: [] }, ["takes structured parameters"]);
+	for (const op of API_OPERATIONS) {
+		if (op === "job logs") continue;
+		const checked = validateToolParams({ subcommand: op, job_id: "121616708699" });
+		assert.equal(checked.ok, false, `${op} must reject job_id`);
+		if (!checked.ok) assert.ok(checked.reason.includes("unknown field 'job_id'"), `${op}: ${checked.reason}`);
+	}
+	for (const native of [...SUBCOMMANDS]) {
+		const checked = validateToolParams({ subcommand: native, args: [], job_id: "121616708699" });
+		assert.equal(checked.ok, false, `${native} must reject job_id`);
+		if (!checked.ok) assert.ok(checked.reason.includes("unknown field 'job_id'"), `${native}: ${checked.reason}`);
+	}
+});

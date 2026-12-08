@@ -7,8 +7,8 @@
  * never through a shell, plus narrowly scoped GitHub API operations
  * (repo contents, repo tree, commit checks, advisory view, check
  * annotations, repo metadata, pr comments, pr reviews, issue comments,
- * issue timeline, pr threads, org team, pr batch) with tool-authored, encoded
- * requests against github.com only.
+ * issue timeline, pr threads, org team, pr batch, job logs) with tool-authored,
+ * encoded requests against github.com only.
  *
  * Argument validation lives in validate.ts; the bounded, sanitized spawn
  * layer for native commands lives in spawn.ts; log-carrying invocations
@@ -57,6 +57,7 @@ const SUBCOMMAND_SCHEMAS = [
 	Type.Literal("pr threads"),
 	Type.Literal("org team"),
 	Type.Literal("pr batch"),
+	Type.Literal("job logs"),
 ] as const;
 
 const ghReadParams = Type.Object({
@@ -118,6 +119,11 @@ const ghReadParams = Type.Object({
 	),
 	fields: Type.Optional(
 		Type.Array(Type.String(), { description: "pr batch: gh --json field names applied to every target; omitted uses a default scalar set. projectCards, projectItems, and reactionGroups are rejected." }),
+	),
+	job_id: Type.Optional(
+		Type.Union([Type.String(), Type.Number()], {
+			description: "job logs: the GitHub Actions job id as a digits string, e.g. '121616708699'; a JSON number is accepted only when it is a safe integer (ids beyond 2^53 must be strings). Never used with native subcommands.",
+		}),
 	),
 	account: Type.Optional(
 		Type.String({ description: "Every API operation: optional gh account login selecting which authenticated account issues the reads; omitted uses the ambient active account. A GitHub login, including an EMU username of the form login_shortcode. It is validated, resolved through gh's own credential store, and its token is injected into the child environment, never into output. Native subcommands reject it." }),
@@ -210,6 +216,18 @@ function ghReadCallLine(args: unknown, theme: Theme): string {
 			}
 			break;
 		}
+		case "job logs": {
+			const repo = asText(record?.["repo"]);
+			const rawJobId = record?.["job_id"];
+			const numJobId = asNumber(rawJobId);
+			const jobId = asText(rawJobId) ?? (numJobId !== undefined ? String(numJobId) : undefined);
+			if (repo !== undefined && jobId !== undefined) parts.push(value(`${repo} ${jobId}`));
+			else {
+				if (repo !== undefined) parts.push(value(repo));
+				missingTarget = true;
+			}
+			break;
+		}
 		case "advisory view": {
 			const id = asText(record?.["id"]);
 			if (id === undefined) missingTarget = true;
@@ -275,7 +293,7 @@ function ghReadExpandedLine(args: unknown, theme: Theme): string {
 }
 
 const NATIVE_DESCRIPTION =
-	"Run a read-only gh command (pr view, pr diff, pr list, pr checks, issue view, issue list, auth status, run list, run view) for the current repository (or anywhere, for `auth status`), or a narrowly scoped GitHub API operation: 'repo contents' (decoded file text or directory entries at a pinned ref), 'repo tree' (recursive or shallow tree), 'commit checks' (check runs plus legacy statuses for a commit), 'advisory view' (exact CVE/GHSA lookup), or 'check annotations' (annotations of one check run), or 'repo metadata' (default branch, description, visibility, URLs, and other flat repository facts), or 'pr comments' (inline review comments and replies), or 'pr reviews' (review bodies and verdicts), or 'issue comments' (conversation comments on an issue or PR), or 'issue timeline' (conversation-adjacent events for an issue or PR; a PR number reads that PR's timeline through the same issue field), or 'pr threads' (GraphQL review threads, resolved and outdated included), or 'org team' (one organization team object by bare org login and team slug, a single unpaged object). 'pr comments', 'pr reviews', and 'issue comments' require repo plus a positive safe-integer pr (or issue) number and return verbatim REST arrays with independent bounded continuation paging but no resolved/outdated thread state; 'issue timeline' requires repo plus a positive safe-integer issue number (a PR number reads that PR's timeline) and returns the verbatim event array with bounded continuation paging, narrowable with jq, e.g. [.[] | select(.event == \"reviewed\" or .event == \"commented\") | {event, actor: (.actor.login // .user.login), at: .created_at, body}]; 'pr threads' requires repo plus a positive safe-integer pr number and returns the GraphQL reviewThreads nodes with that state and bounded cursor continuation; 'org team' requires a bare org login plus a team slug and returns one organization team object, or 'pr batch' (up to 15 pull requests across repositories named as OWNER/REPO#N targets in one call, one envelope per target, with optional fields, account, and jq). All accept optional jq, and every API operation also accepts an optional `account` naming an authenticated gh login to issue the reads (omitted means the ambient active login); native subcommands reject `account`. Native commands take flags in args; API operations take structured fields (repo, path, ref, jq, ...) and work outside a git worktree. Only allowlisted flags and fields are accepted; output is capped and nothing mutates.";
+	"Run a read-only gh command (pr view, pr diff, pr list, pr checks, issue view, issue list, auth status, run list, run view) for the current repository (or anywhere, for `auth status`), or a narrowly scoped GitHub API operation: 'repo contents' (decoded file text or directory entries at a pinned ref), 'repo tree' (recursive or shallow tree), 'commit checks' (check runs plus legacy statuses for a commit), 'advisory view' (exact CVE/GHSA lookup), or 'check annotations' (annotations of one check run), or 'repo metadata' (default branch, description, visibility, URLs, and other flat repository facts), or 'pr comments' (inline review comments and replies), or 'pr reviews' (review bodies and verdicts), or 'issue comments' (conversation comments on an issue or PR), or 'issue timeline' (conversation-adjacent events for an issue or PR; a PR number reads that PR's timeline through the same issue field), or 'pr threads' (GraphQL review threads, resolved and outdated included), or 'org team' (one organization team object by bare org login and team slug, a single unpaged object), or 'job logs' (one GitHub Actions job's raw log text by repo plus job_id, keeping the first and last 50 KiB; logs exist only once the job completes, so an in-progress or unknown job returns HTTP 404). 'pr comments', 'pr reviews', and 'issue comments' require repo plus a positive safe-integer pr (or issue) number and return verbatim REST arrays with independent bounded continuation paging but no resolved/outdated thread state; 'issue timeline' requires repo plus a positive safe-integer issue number (a PR number reads that PR's timeline) and returns the verbatim event array with bounded continuation paging, narrowable with jq, e.g. [.[] | select(.event == \"reviewed\" or .event == \"commented\") | {event, actor: (.actor.login // .user.login), at: .created_at, body}]; 'pr threads' requires repo plus a positive safe-integer pr number and returns the GraphQL reviewThreads nodes with that state and bounded cursor continuation; 'org team' requires a bare org login plus a team slug and returns one organization team object, or 'pr batch' (up to 15 pull requests across repositories named as OWNER/REPO#N targets in one call, one envelope per target, with optional fields, account, and jq). All but 'job logs' accept optional jq, and every API operation also accepts an optional `account` naming an authenticated gh login to issue the reads (omitted means the ambient active login); native subcommands reject `account`. Native commands take flags in args; API operations take structured fields (repo, path, ref, jq, ...) and work outside a git worktree. Only allowlisted flags and fields are accepted; output is capped and nothing mutates.";
 
 export default function ghReadExtension(pi: ExtensionAPI): void {
 	/**
@@ -290,17 +308,17 @@ export default function ghReadExtension(pi: ExtensionAPI): void {
 		label: "GitHub Read",
 		description: NATIVE_DESCRIPTION,
 		promptSnippet:
-			"Run read-only gh commands (pr/issue view, list, pr diff, pr checks, auth status, GitHub Actions run list/view with bounded log output) and scoped GitHub API reads (repo contents/tree, commit checks, advisories, check annotations, repo metadata, pr comments/reviews, issue comments, issue timeline, pr threads, org team, pr batch); several reads at once: call these operations from one codemode script",
+			"Run read-only gh commands (pr/issue view, list, pr diff, pr checks, auth status, GitHub Actions run list/view with bounded log output) and scoped GitHub API reads (repo contents/tree, commit checks, advisories, check annotations, repo metadata, pr comments/reviews, issue comments, issue timeline, pr threads, org team, pr batch, job logs); several reads at once: call these operations from one codemode script",
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 		promptGuidelines: [
-			"Use API operations for explicit-target, cross-repository reads outside a worktree: 'repo contents' needs repo + path (empty path = root; optional ref, line range, jq); 'repo tree' needs repo (optional ref, subtree path, recursive); 'commit checks' needs repo + ref and returns check runs plus legacy statuses with bounded continuation for more pages; 'advisory view' needs an exact id (CVE-... or GHSA-...). Do not shell out to raw `gh api` for shapes these operations already cover; name the operation instead: `pulls/{n}/reviews` is 'pr reviews', `pulls/{n}/comments` is 'pr comments', `issues/{n}/comments` is 'issue comments', `issues/{n}/timeline` is 'issue timeline', `git/trees/HEAD` is 'repo tree', `orgs/{org}/teams/{slug}` is 'org team', the default branch is 'repo metadata', and the tool-authored GraphQL review-thread read (resolved/outdated state) is 'pr threads'. Multi-endpoint GitHub collection or aggregation: fan out over the gh_read API operations from a codemode script, e.g. Promise.allSettled over tools.gh_read(...) calls, instead of building `gh api ... --paginate | jq ...` pipelines in host_bash; each call keeps its own bounded paging, caps, completeness metadata, and continuation.",
+			"Use API operations for explicit-target, cross-repository reads outside a worktree: 'repo contents' needs repo + path (empty path = root; optional ref, line range, jq); 'repo tree' needs repo (optional ref, subtree path, recursive); 'commit checks' needs repo + ref and returns check runs plus legacy statuses with bounded continuation for more pages; 'advisory view' needs an exact id (CVE-... or GHSA-...). Do not shell out to raw `gh api` for shapes these operations already cover; name the operation instead: `pulls/{n}/reviews` is 'pr reviews', `pulls/{n}/comments` is 'pr comments', `issues/{n}/comments` is 'issue comments', `issues/{n}/timeline` is 'issue timeline', `git/trees/HEAD` is 'repo tree', `orgs/{org}/teams/{slug}` is 'org team', `actions/jobs/{id}/logs` is 'job logs', the default branch is 'repo metadata', and the tool-authored GraphQL review-thread read (resolved/outdated state) is 'pr threads'. Multi-endpoint GitHub collection or aggregation: fan out over the gh_read API operations from a codemode script, e.g. Promise.allSettled over tools.gh_read(...) calls, instead of building `gh api ... --paginate | jq ...` pipelines in host_bash; each call keeps its own bounded paging, caps, completeness metadata, and continuation.",
 			"Prefer gh_read over asking the user to paste PR descriptions, review comments, or issue bodies; native commands run in the session's repository, while scoped API operations name an explicit target and work outside a worktree.",
 			"A clipped API result states `output_truncated: true` in its metadata head, and its data block is then an incomplete UTF-8-safe prefix, not the payload: re-run narrowed (jq filter, line range, subtree path, shallower recursion) rather than trusting the block. A complete result states `output_truncated: false`.",
 			"Pass flags and values in args, e.g. subcommand 'pr view' with args ['--comments'] or subcommand 'pr list' with args ['--state', 'open', '--limit', '20'].",
 			"Use subcommand 'pr checks' for PR check status: it always returns JSON (fields like name, state, bucket are appended automatically), so failed/pending checks still come back as data. 'pr checks' with -R/--repo also needs a PR number or branch selector.",
 			"Use subcommand 'auth status' to check login state and which account is active per host, e.g. args ['--hostname', 'github.com'] or args ['--active']; it works outside a git worktree and its JSON output is fetched for you (--json hosts is appended automatically, and --show-token/--template are rejected). To learn the active login, use this instead of shelling out to raw `gh api user --jq .login`; it needs no repo and no worktree.",
 			"Cross-account reads: every API operation accepts an optional `account` (an authenticated gh login, for example a work EMU account such as name_shortcode) and issues its reads with that account's token, so use it when the ambient active account cannot see the target (a work EMU login on a public repo, or a personal login on an enterprise-managed one) instead of a `GH_TOKEN=$(gh auth token -u ...) gh api ...` host command, which guard prompts for. Do not guess a login: pass one that gh holds, or read them from 'auth status'. Native subcommands take no `account`, so a native read under the wrong active account still needs the account switched on the host shell.",
-			"Run triage: use 'run list' with -b/--branch, -c/--commit, -s/--status, or --limit to find runs; 'run view' requires a numeric run id (interactive selection is unsupported); use --log-failed for failed-step logs or -j <job id> --log for one job's logs. Log output is bounded to the first and last 50 KiB; the middle is omitted and noted.",
+			"Run triage: use 'run list' with -b/--branch, -c/--commit, -s/--status, or --limit to find runs; 'run view' requires a numeric run id (interactive selection is unsupported); use --log-failed for failed-step logs or -j <job id> --log for one job's logs. Log output is bounded to the first and last 50 KiB; the middle is omitted and noted. For one job's log from a job id, prefer API operation 'job logs' with repo + job_id (a digits string): one request, no worktree, raw log with runner timestamps, first and last 50 KiB kept with windowed/omitted_bytes metadata and no output_truncated flag; a job's logs exist only once it completes. 'run view -j <job id> --log' still works but downloads the whole run's log ZIP and prefixes lines with job/step names; run-level logs stay on run view --log/--log-failed.",
 			"Annotations: 'check annotations' needs repo + check_run_id; a single page of at most 100 annotations is fetched, and results may be incomplete at exactly 100 items.",
 			"Repository facts: 'repo metadata' needs only repo and returns the flat REST repository object (default branch, description, visibility, dates, URLs, license, language, archived/fork/template flags, topics, counts, and the authenticated token's permissions) as one unpaged request; narrow with jq, e.g. .default_branch.",
 			"PR discussions: 'pr view --comments' is for conversation comments, not inline review discussions. Use API operation 'pr comments' with repo + pr (positive safe-integer PR number, not a branch or URL) for the verbatim inline review-comment array, including replies linked by in_reply_to_id; use 'pr reviews' with the same fields for the verbatim review bodies/verdicts array. Both accept optional jq and continuation. Comment line fields do not imply resolution; do not derive it. Use 'pr threads' for the GraphQL resolved/outdated review-thread state.",

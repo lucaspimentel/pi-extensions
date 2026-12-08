@@ -16,6 +16,7 @@ import {
 	API_HEADERS_CAP,
 	API_STDERR_CAP,
 	API_STDOUT_BUDGET,
+	API_WINDOW_BYTES,
 	GhApiRunner,
 	TEARDOWN_GRACE_MS,
 	defaultClock,
@@ -745,4 +746,278 @@ test("plain: an expired deadline refuses the spawn", async () => {
 	assert.equal(spawns.length, 0, "no spawn after the deadline");
 	assert.equal(result.exitCode, null);
 	assert.match(result.stderr, /deadline exceeded before request/);
+});
+
+// ── Window retention mode (job logs) ─────────────────────────────────────────
+
+test("window mode: identical REST argv and exact small body", async () => {
+	const spawns = harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\nhello log\n"));
+		spawn.child.emit("close", 0, null);
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(spawns.length, 1);
+	assert.deepEqual(spawns[0]!.args.slice(0, -1), [
+		"api",
+		"--hostname",
+		"github.com",
+		"--method",
+		"GET",
+		"--header",
+		"Accept: application/vnd.github+json",
+		"--header",
+		"X-GitHub-Api-Version: 2022-11-28",
+		"--include",
+	]);
+	assert.equal(spawns[0]!.args.at(-1), "repos/o/r/actions/jobs/1/logs");
+	assert.equal(outcome.kind, "response");
+	if (outcome.kind === "response") {
+		assert.deepEqual(outcome.window, {
+			text: "hello log\n",
+			bodyBytes: 10,
+			retainedBytes: 10,
+			omittedBytes: 0,
+			windowed: false,
+		});
+	}
+});
+
+test("window mode: 300 KiB body keeps first and last 50 KiB even when headers + 200 KiB arrive together", async () => {
+	const headMarker = "HEAD_MARKER_";
+	const tailMarker = "_TAIL_MARKER";
+	const body = Buffer.concat([
+		Buffer.from(headMarker),
+		Buffer.alloc(300 * 1024 - headMarker.length - tailMarker.length, "x"),
+		Buffer.from(tailMarker),
+	]);
+	harness((spawn) => {
+		const headerAnd200K = Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\n\r\n"), body.subarray(0, 200 * 1024)]);
+		spawn.child.stdout.emit("data", headerAnd200K);
+		spawn.child.stdout.emit("data", body.subarray(200 * 1024, 250 * 1024));
+		spawn.child.stdout.emit("data", body.subarray(250 * 1024));
+		spawn.child.emit("close", 0, null);
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "response");
+	assert.ok(outcome.window);
+	const expectedOmitted = body.length - 2 * API_WINDOW_BYTES;
+	assert.equal(outcome.window.windowed, true);
+	assert.equal(outcome.window.bodyBytes, body.length);
+	assert.equal(outcome.window.retainedBytes, 2 * API_WINDOW_BYTES);
+	assert.equal(outcome.window.omittedBytes, expectedOmitted);
+	assert.equal(outcome.window.retainedBytes + outcome.window.omittedBytes, outcome.window.bodyBytes);
+	assert.ok(outcome.window.text.startsWith(headMarker));
+	assert.ok(outcome.window.text.endsWith(tailMarker));
+	assert.ok(outcome.window.text.includes(`[gh_read: ${expectedOmitted} bytes omitted, showing first and last 50 KiB]`));
+});
+
+test("window mode: body exceeding 8 MiB budget neither kills nor poisons the runner", async () => {
+	const totalBody = API_STDOUT_BUDGET + 1024 * 1024;
+	let killed = false;
+	harness((spawn) => {
+		const origKill = spawn.child.kill.bind(spawn.child);
+		spawn.child.kill = ((sig?: NodeJS.Signals | number) => {
+			killed = true;
+			return origKill(sig);
+		}) as typeof spawn.child.kill;
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		const chunk = Buffer.alloc(1024 * 1024, "a");
+		for (let sent = 0; sent < totalBody; sent += chunk.length) {
+			spawn.child.stdout.emit("data", chunk);
+		}
+		spawn.child.emit("close", 0, null);
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(killed, false);
+	assert.equal((runner as unknown as { poisoned: boolean }).poisoned, false);
+	assert.equal(outcome.kind, "response");
+	assert.ok(outcome.window);
+	assert.equal(outcome.window.bodyBytes, totalBody);
+	assert.equal(outcome.window.windowed, true);
+});
+
+test("window mode: deadline mid-body kills child and preserves retained window", async () => {
+	const clock = new FakeClock();
+	const spawns = harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\nHEAD_BEFORE_TIMEOUT"));
+	});
+	const runner = new GhApiRunner({ clock });
+	const promise = runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	await untilSpawn(spawns, 1);
+	await Promise.resolve();
+	clock.advance(API_DEADLINE_MS);
+	assert.deepEqual(spawns[0]!.child.signals, ["SIGTERM"]);
+	spawns[0]!.child.emit("close", null, "SIGTERM");
+	const outcome = await promise;
+	assert.equal(outcome.kind, "error");
+	if (outcome.kind === "error") {
+		assert.equal(outcome.interrupted, true);
+		assert.ok(outcome.window?.text.includes("HEAD_BEFORE_TIMEOUT"));
+	}
+});
+
+test("window mode: cancellation mid-body preserves retained window", async () => {
+	const ac = new AbortController();
+	const spawns = harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\nHEAD_BEFORE_ABORT"));
+	});
+	const runner = new GhApiRunner({ clock: defaultClock, signal: ac.signal });
+	const promise = runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	await Promise.resolve();
+	ac.abort();
+	spawns[0]!.child.emit("close", null, "SIGTERM");
+	const outcome = await promise;
+	assert.equal(outcome.kind, "error");
+	if (outcome.kind === "error") {
+		assert.equal(outcome.interrupted, true);
+		assert.ok(outcome.window?.text.includes("HEAD_BEFORE_ABORT"));
+	}
+});
+
+test("window mode: malformed UTF-8 in retained head fails, while dropped middle succeeds", async () => {
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\n\r\n"), Buffer.from([0xff, 0xfe])]));
+		spawn.child.emit("close", 0, null);
+	});
+	const runner1 = new GhApiRunner({ clock: defaultClock });
+	const bad = await runner1.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(bad.kind, "error");
+	if (bad.kind === "error") assert.match(bad.reason, /malformed UTF-8/);
+
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		spawn.child.stdout.emit("data", Buffer.alloc(API_WINDOW_BYTES, "a"));
+		spawn.child.stdout.emit("data", Buffer.from([0xff, 0xfe, 0xff])); // dropped middle
+		spawn.child.stdout.emit("data", Buffer.alloc(API_WINDOW_BYTES, "z"));
+		spawn.child.emit("close", 0, null);
+	});
+	const runner2 = new GhApiRunner({ clock: defaultClock });
+	const good = await runner2.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(good.kind, "response");
+});
+
+test("window mode: multibyte characters split at window edges produce no U+FFFD and count source bytes", async () => {
+	const twoByte = Buffer.from("é", "utf8"); // 2 bytes: 0xc3 0xa9
+	const head = Buffer.concat([Buffer.alloc(API_WINDOW_BYTES - 1, "a"), twoByte.subarray(0, 1)]);
+	const middle = Buffer.concat([twoByte.subarray(1), Buffer.alloc(10, "m"), twoByte.subarray(0, 1)]);
+	const tail = Buffer.concat([twoByte.subarray(1), Buffer.alloc(API_WINDOW_BYTES - 1, "z")]);
+	const total = head.length + middle.length + tail.length;
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		spawn.child.stdout.emit("data", head);
+		spawn.child.stdout.emit("data", middle);
+		spawn.child.stdout.emit("data", tail);
+		spawn.child.emit("close", 0, null);
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "response");
+	assert.ok(outcome.window);
+	assert.equal(outcome.window.text.includes("\uFFFD"), false);
+	assert.equal(outcome.window.omittedBytes, total - 2 * API_WINDOW_BYTES);
+});
+
+test("window mode: exact 100 KiB is unwindowed and 100 KiB + 1 omits 1 byte", async () => {
+	const exactBody = Buffer.alloc(2 * API_WINDOW_BYTES, "a");
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		spawn.child.stdout.emit("data", exactBody);
+		spawn.child.emit("close", 0, null);
+	});
+	const exact = await new GhApiRunner({ clock: defaultClock }).request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(exact.kind, "response");
+	assert.ok(exact.window);
+	assert.equal(exact.window.windowed, false);
+	assert.equal(exact.window.omittedBytes, 0);
+	assert.equal(exact.window.bodyBytes, 2 * API_WINDOW_BYTES);
+
+	const plusOneBody = Buffer.alloc(2 * API_WINDOW_BYTES + 1, "b");
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		spawn.child.stdout.emit("data", plusOneBody);
+		spawn.child.emit("close", 0, null);
+	});
+	const plusOne = await new GhApiRunner({ clock: defaultClock }).request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(plusOne.kind, "response");
+	assert.ok(plusOne.window);
+	assert.equal(plusOne.window.windowed, true);
+	assert.equal(plusOne.window.omittedBytes, 1);
+	assert.equal(plusOne.window.bodyBytes, 2 * API_WINDOW_BYTES + 1);
+});
+
+test("window mode: BOM is stripped from decoded text while bodyBytes counts raw bytes", async () => {
+	const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+	const content = Buffer.from("2026-10-26T00:00:00Z hi\n", "utf8");
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.concat([Buffer.from("HTTP/1.1 200 OK\r\n\r\n"), bom, content]));
+		spawn.child.emit("close", 0, null);
+	});
+	const outcome = await new GhApiRunner({ clock: defaultClock }).request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "response");
+	assert.ok(outcome.window);
+	assert.equal(outcome.window.text, "2026-10-26T00:00:00Z hi\n");
+	assert.equal(outcome.window.bodyBytes, bom.length + content.length);
+});
+
+test("window mode: 4-byte UTF-8 character split at window edges produces no U+FFFD", async () => {
+	const fourByte = Buffer.from("🚀", "utf8"); // 4 bytes
+	const head = Buffer.concat([Buffer.alloc(API_WINDOW_BYTES - 2, "a"), fourByte.subarray(0, 2)]);
+	const middle = Buffer.concat([fourByte.subarray(2), Buffer.alloc(10, "m"), fourByte.subarray(0, 2)]);
+	const tail = Buffer.concat([fourByte.subarray(2), Buffer.alloc(API_WINDOW_BYTES - 2, "z")]);
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\n"));
+		spawn.child.stdout.emit("data", head);
+		spawn.child.stdout.emit("data", middle);
+		spawn.child.stdout.emit("data", tail);
+		spawn.child.emit("close", 0, null);
+	});
+	const outcome = await new GhApiRunner({ clock: defaultClock }).request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "response");
+	assert.ok(outcome.window);
+	assert.equal(outcome.window.text.includes("\uFFFD"), false);
+});
+
+test("window mode: terminated header block over API_HEADERS_CAP is rejected as interrupted", async () => {
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from(`HTTP/1.1 200 OK\r\nX-Big: ${"H".repeat(API_HEADERS_CAP)}\r\n\r\nbody`));
+		spawn.child.emit("close", null, "SIGTERM");
+	});
+	const outcome = await new GhApiRunner({ clock: defaultClock }).request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "error");
+	if (outcome.kind === "error") {
+		assert.equal(outcome.interrupted, true);
+		assert.match(outcome.reason, /header block exceeded/);
+	}
+});
+
+test("window mode: exit 1 with 404 preserves httpStatus and body window", async () => {
+	const xml = "<Error><Code>BlobNotFound</Code></Error>";
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.from(`HTTP/1.1 404 Not Found\r\n\r\n${xml}`));
+		spawn.child.emit("close", 1, null);
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "error");
+	if (outcome.kind === "error") {
+		assert.equal(outcome.httpStatus, 404);
+		assert.equal(outcome.window?.text, xml);
+	}
+});
+
+test("window mode: unterminated header block over API_HEADERS_CAP is rejected as interrupted", async () => {
+	harness((spawn) => {
+		spawn.child.stdout.emit("data", Buffer.alloc(API_HEADERS_CAP + 16, "H"));
+		spawn.child.emit("close", null, "SIGTERM");
+	});
+	const runner = new GhApiRunner({ clock: defaultClock });
+	const outcome = await runner.request("repos/o/r/actions/jobs/1/logs", { retention: "window" });
+	assert.equal(outcome.kind, "error");
+	if (outcome.kind === "error") {
+		assert.equal(outcome.interrupted, true);
+		assert.match(outcome.reason, /header block exceeded/);
+	}
 });
