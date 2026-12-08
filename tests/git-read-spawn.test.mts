@@ -183,6 +183,14 @@ test("buildChildEnv: stripped keys removed, injected values win, rest inherited"
 
 // ── Unit: spawn ordering, options, env ───────────────────────────────────────
 
+test("worktree toplevel passed to checkToplevel is path-resolved", async () => {
+	const cwd = path.resolve("/repo");
+	harness(scriptOk(cwd.split(path.sep).join("/") + "/", "## main\n"));
+	const seen: string[] = [];
+	await runGit(STATUS_ARGV, cwd, undefined, { checkToplevel: (t) => (seen.push(t), null) });
+	assert.equal(seen[0], cwd);
+});
+
 test("rev-parse gate runs first, then the validated argv verbatim; options sanitized for both", async () => {
 	const spawns = harness(scriptOk("/repo", "## main\n"));
 	const result = await runGit(STATUS_ARGV, "/repo");

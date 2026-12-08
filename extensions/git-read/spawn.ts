@@ -19,6 +19,7 @@
  * argv is consumed verbatim from validate.ts; nothing is appended here.
  */
 
+import { resolve } from "node:path";
 import { GLOBAL_OPTIONS, redactUrlCredentials } from "./validate.ts";
 import {
 	boundedExec,
@@ -101,7 +102,7 @@ async function worktreeToplevel(cwd: string): Promise<string | null> {
 	if (outcome.spawnError !== undefined || outcome.timedOut || outcome.code !== 0) return null;
 	const toplevel = outcome.stdout.trim();
 	if (toplevel.length === 0) return null;
-	return cwdInsideToplevel(cwd, toplevel) ? toplevel : null;
+	return cwdInsideToplevel(cwd, toplevel) ? resolve(toplevel) : null;
 }
 
 interface ExecGitOptions {
