@@ -1776,10 +1776,11 @@ Guard-absent passthrough when Guard is unregistered).
   optional `account` resolved through `extensions/gh-read/account.ts`
   (`gh auth status` + `gh auth token --user`, scrubbed on every result path).
 - **Membership verification:** `reply` verifies the comment belongs to
-  `repo` + `pr` (`node(id)` GraphQL for `PRRC_...` or `GET pulls/comments/{id}`
-  for numeric IDs) before posting; `resolve` verifies the `PRRT_...` thread
-  belongs to `repo` + `pr` and returns `outcome: "already_resolved"` without
-  mutating if already resolved.
+  `repo` + `pr` (`node(id)` GraphQL `fullDatabaseId` for `PRRC_...` or
+  `GET pulls/comments/{id}` for numeric IDs) before posting; `resolve` verifies
+  the `PRRT_...` thread belongs to `repo` + `pr` and returns
+  `outcome: "already_resolved"` without mutating if already resolved. Guard
+  subjects lowercase `repo` and `account`.
 - **Transport and serialization:** `GhApiRunner.mutate` and `graphqlJson`
   send JSON over stdin via `gh api --method ... --input -` (omitting
   `--input -` on bodiless `run_rerun`) with no temp files, no `-f`/`-F`

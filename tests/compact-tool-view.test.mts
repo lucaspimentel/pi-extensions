@@ -399,7 +399,8 @@ test("a capped gh_read or git_read success says so, like the read row", () => {
 	assert.deepEqual(gistFor("gh_read", success({ subcommand: "repo contents", output_truncated: false }, "a\nb"), {}), normal("2 lines"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "show", truncated: true }, "a\nb"), {}), normal("2 lines, truncated"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "status", truncated: false }, "a\nb"), {}), normal("2 lines"));
-	assert.deepEqual(gistFor("gh_write", success({ action: "pr_comment", outcome: "applied" }, "gh_write: pr_comment o/r#1\noutcome: applied"), {}), normal("2 lines"));
+	assert.deepEqual(gistFor("gh_write", success({ action: "pr_comment", outcome: "applied" }, "gh_write: pr_comment o/r#1\noutcome: applied"), {}), normal("applied"));
+	assert.deepEqual(gistFor("gh_write", success({ action: "resolve", outcome: "already_resolved" }, "gh_write: resolve o/r#1\noutcome: already_resolved"), {}), normal("already_resolved"));
 	assert.deepEqual(
 		gistFor("gh_write", { content: [{ type: "text", text: "gh_write: boom" }], details: { action: "pr_comment", outcome: "unknown", failureReason: "outcome uncertain (HTTP 502)" }, isError: true }, {}),
 		normal("error: outcome uncertain (HTTP 502)"),

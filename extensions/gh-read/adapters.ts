@@ -291,14 +291,15 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 }
 
 export function ghWriteSubject(n: NormalizedGhWrite): string {
-	const suffix = n.account !== undefined ? `:${n.account}` : "";
+	const repo = n.repo.toLowerCase();
+	const suffix = n.account !== undefined ? `:${n.account.toLowerCase()}` : "";
 	if (n.action === "pr_create") {
-		return `pr_create:${n.repo}:${n.head}->${n.base}${suffix}`;
+		return `pr_create:${repo}:${n.head}->${n.base}${suffix}`;
 	}
 	if (n.action === "run_rerun") {
-		return `run_rerun:${n.repo}#run-${n.runId}${suffix}`;
+		return `run_rerun:${repo}#run-${n.runId}${suffix}`;
 	}
-	return `${n.action}:${n.repo}#${n.pr}${suffix}`;
+	return `${n.action}:${repo}#${n.pr}${suffix}`;
 }
 
 /**

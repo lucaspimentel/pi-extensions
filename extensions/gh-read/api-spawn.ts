@@ -126,6 +126,8 @@ export interface GhApiError {
 	interrupted?: boolean;
 	/** False when refused/failed before a child spawned; true once spawned. */
 	dispatched?: boolean;
+	/** True when aborted due to the shared request deadline. */
+	timedOut?: boolean;
 	window?: BodyWindow;
 }
 
@@ -231,6 +233,7 @@ interface ChildCapture {
 	code: number | null;
 	signal: NodeJS.Signals | null;
 	spawnError?: string;
+	childSpawned?: boolean;
 	timedOut: boolean;
 	cancelled: boolean;
 	overflow: boolean;
@@ -423,7 +426,7 @@ export class GhApiRunner implements WriteApiRequester {
 			return { kind: "error", reason: "cancelled before request", interrupted: true, dispatched: false };
 		}
 		if (this.remainingMs() <= 0) {
-			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded before request`, interrupted: true, dispatched: false };
+			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded before request`, interrupted: true, dispatched: false, timedOut: true };
 		}
 		return null;
 	}
@@ -627,6 +630,10 @@ export class GhApiRunner implements WriteApiRequester {
 			let timedOut = false;
 			let cancelled = false;
 			let settled = false;
+			let childSpawned = typeof child.pid === "number";
+			child.once("spawn", () => {
+				childSpawned = true;
+			});
 
 			const teardown = (hard: boolean): void => {
 				try {
@@ -674,6 +681,7 @@ export class GhApiRunner implements WriteApiRequester {
 			};
 
 			child.stdout?.on("data", (chunk: Buffer) => {
+				childSpawned = true;
 				// Count every byte against the cumulative budget, then retain
 				// only what fits. In full mode, bytes past the budget are
 				// dropped and mark the response interrupted.
@@ -723,14 +731,14 @@ export class GhApiRunner implements WriteApiRequester {
 				this.signal?.removeEventListener("abort", onAbort);
 
 				const stderr = this.stderrRetained.join("").trim();
-				const base = { headerChunks, bodyChunks, window: windowCollector, stderr };
+				const base = { headerChunks, bodyChunks, window: windowCollector, stderr, childSpawned };
+				if (cancelled || timedOut) {
+					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, ...base });
+					return;
+				}
 				if (spawnError !== undefined) {
 					this.poisoned = true;
 					resolvePromise({ code: null, signal: null, spawnError, timedOut, cancelled, overflow, ...base });
-					return;
-				}
-				if (cancelled || timedOut) {
-					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, ...base });
 					return;
 				}
 				if (overflow) {
@@ -757,14 +765,14 @@ export class GhApiRunner implements WriteApiRequester {
 	 * 2xx body still carries usable data beside an `errors` array.
 	 */
 	private interpretApi(capture: ChildCapture, mode: "rest" | "graphql"): ApiRequestOutcome {
-		const { code, signal, spawnError, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr } = capture;
-		if (spawnError !== undefined) {
-			this.poisoned = true;
-			return { kind: "error", reason: `failed to run gh api: ${spawnError}`, stderr, dispatched: false };
-		}
+		const { code, signal, spawnError, childSpawned, timedOut, cancelled, overflow, headerChunks, bodyChunks, stderr } = capture;
 		if (cancelled) return { kind: "error", reason: "cancelled mid-request", stderr, interrupted: true, dispatched: true };
 		if (timedOut) {
-			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded mid-request`, stderr, interrupted: true, dispatched: true };
+			return { kind: "error", reason: `shared ${API_DEADLINE_MS} ms deadline exceeded mid-request`, stderr, interrupted: true, dispatched: true, timedOut: true };
+		}
+		if (spawnError !== undefined) {
+			this.poisoned = true;
+			return { kind: "error", reason: `failed to run gh api: ${spawnError}`, stderr, dispatched: Boolean(childSpawned) };
 		}
 		if (overflow) {
 			this.poisoned = true;

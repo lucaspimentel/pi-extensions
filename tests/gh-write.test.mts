@@ -87,11 +87,11 @@ async function withMockSpawns(
 }
 
 test("normalizeGhWrite and ghWriteAdapter validate every action and compute subjects and queue keys", () => {
-	const reply = normalizeGhWrite({ action: "reply", repo: "DataDog/dd-trace-dotnet", pr: 42, comment_id: "PRRC_kwDO1234", body: "Fixed", account: "lucas-pimentel_ddog" });
-	assert.equal(ghWriteSubject(reply), "reply:DataDog/dd-trace-dotnet#42:lucas-pimentel_ddog");
+	const reply = normalizeGhWrite({ action: "reply", repo: "DataDog/dd-trace-dotnet", pr: 42, comment_id: "PRRC_kwDO1234", body: "Fixed", account: "Lucas-Pimentel_ddog" });
+	assert.equal(ghWriteSubject(reply), "reply:datadog/dd-trace-dotnet#42:lucas-pimentel_ddog");
 
 	const resolve = normalizeGhWrite({ action: "resolve", repo: "DataDog/dd-trace-dotnet", pr: 42, thread_id: "PRRT_kwDO5678" });
-	assert.equal(ghWriteSubject(resolve), "resolve:DataDog/dd-trace-dotnet#42");
+	assert.equal(ghWriteSubject(resolve), "resolve:datadog/dd-trace-dotnet#42");
 	// Same remote PR across two accounts shares the queue key.
 	assert.equal(ghWriteQueueKey(reply), ghWriteQueueKey(resolve));
 
@@ -99,9 +99,9 @@ test("normalizeGhWrite and ghWriteAdapter validate every action and compute subj
 	assert.equal(review.body, undefined);
 	assert.equal(ghWriteSubject(review), "submit_review:o/r#7");
 
-	const create = normalizeGhWrite({ action: "pr_create", repo: "o/r", title: "Add feature", head: "feat/x", base: "main", draft: true, account: "lucaspimentel" });
-	assert.equal(ghWriteSubject(create), "pr_create:o/r:feat/x->main:lucaspimentel");
-	assert.equal(ghWriteQueueKey(create), "o/r|create:feat/x->main");
+	const create = normalizeGhWrite({ action: "pr_create", repo: "DataDog/Repo", title: "Add feature", head: "Feat/X", base: "main", draft: true, account: "LucasPimentel" });
+	assert.equal(ghWriteSubject(create), "pr_create:datadog/repo:Feat/X->main:lucaspimentel");
+	assert.equal(ghWriteQueueKey(create), "datadog/repo|create:Feat/X->main");
 
 	const rerun = normalizeGhWrite({ action: "run_rerun", repo: "o/r", run_id: "9007199254740993", failed_only: true });
 	assert.equal(rerun.runId, "9007199254740993");
@@ -181,14 +181,14 @@ test("reply verifies PRRC_ and numeric comment membership against repo + pr befo
 					data: {
 						node: {
 							__typename: "PullRequestReviewComment",
-							databaseId: 555,
+							fullDatabaseId: "2500000000",
 							pullRequest: { number: 12, repository: { nameWithOwner: "datadog/dd-trace-dotnet" } },
 						},
 					},
 				}));
 			} else {
 				assert.equal(info.argv.at(-1), "repos/DataDog/dd-trace-dotnet/pulls/12/comments");
-				assert.deepEqual(JSON.parse(child.stdinText), { body: "Done", in_reply_to: 555 });
+				assert.deepEqual(JSON.parse(child.stdinText), { body: "Done", in_reply_to: 2500000000 });
 				httpReply(child, 201, JSON.stringify({ id: 777, node_id: "PRRC_new", html_url: "https://github.com/DataDog/dd-trace-dotnet/pull/12#discussion_r777" }));
 			}
 		},
@@ -203,6 +203,33 @@ test("reply verifies PRRC_ and numeric comment membership against repo + pr befo
 			assert.equal(res.details.outcome, "applied");
 			assert.equal(spawns.length, 2);
 			assert.match(res.content[0].text, /"commentId":777/);
+		},
+	);
+
+	// Numeric comment_id belonging to matching repo + pr succeeds.
+	await withMockSpawns(
+		(child, info, idx) => {
+			if (idx === 0) {
+				assert.equal(info.argv.at(-1), "repos/o/r/pulls/comments/2500000001");
+				httpReply(child, 200, JSON.stringify({
+					id: 2500000001,
+					pull_request_url: "https://api.github.com/repos/o/r/pulls/12",
+				}));
+			} else {
+				assert.deepEqual(JSON.parse(child.stdinText), { body: "Ack", in_reply_to: 2500000001 });
+				httpReply(child, 201, JSON.stringify({ id: 778, node_id: "PRRC_num", html_url: "https://github.com/o/r/pull/12#discussion_r778" }));
+			}
+		},
+		async (spawns) => {
+			const res = await runGhWriteTool(
+				{ action: "reply", repo: "o/r", pr: 12, comment_id: 2500000001, body: "Ack" },
+				"/tmp",
+				undefined,
+				{ queue: new GhWriteQueue() },
+			);
+			assert.equal(res.isError, undefined);
+			assert.equal(res.details.outcome, "applied");
+			assert.equal(spawns.length, 2);
 		},
 	);
 
@@ -406,7 +433,7 @@ test("outcome classification: 4xx/spawn/pre-abort yield not_applied; 5xx/interru
 		},
 	);
 
-	// Signal kill / unparseable 2xx body -> unknown.
+	// Unparseable 2xx body -> unknown.
 	await withMockSpawns(
 		(child) => {
 			child.stdout.emit("data", Buffer.from("HTTP/1.1 200 OK\r\n\r\nnot-json"));
@@ -422,6 +449,88 @@ test("outcome classification: 4xx/spawn/pre-abort yield not_applied; 5xx/interru
 			assert.equal(res.isError, true);
 			assert.equal(res.details.outcome, "unknown");
 			assert.match(res.content[0].text, /Verify with gh_read \(subcommand 'pr view'/);
+		},
+	);
+
+	// Signal kill (without prior abort) -> unknown.
+	await withMockSpawns(
+		(child) => {
+			child.emit("close", null, "SIGKILL");
+		},
+		async () => {
+			const res = await runGhWriteTool(
+				{ action: "pr_edit", repo: "o/r", pr: 3, title: "Killed" },
+				"/tmp",
+				undefined,
+				{ queue: new GhWriteQueue() },
+			);
+			assert.equal(res.isError, true);
+			assert.equal(res.details.outcome, "unknown");
+			assert.match(res.content[0].text, /SIGKILL/);
+		},
+	);
+
+	// REST 2xx status with nonzero gh exit -> unknown (never silently applied).
+	await withMockSpawns(
+		(child) => httpReply(child, 200, JSON.stringify({ id: 1 }), 1, "gh exited 1"),
+		async () => {
+			const res = await runGhWriteTool(
+				{ action: "pr_comment", repo: "o/r", pr: 3, body: "hi" },
+				"/tmp",
+				undefined,
+				{ queue: new GhWriteQueue() },
+			);
+			assert.equal(res.isError, true);
+			assert.equal(res.details.outcome, "unknown");
+		},
+	);
+
+	// Pre-aborted signal on entry -> not_applied with zero spawns.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	await withMockSpawns(
+		() => {
+			assert.fail("must not spawn on pre-aborted signal");
+		},
+		async (spawns) => {
+			const res = await runGhWriteTool(
+				{ action: "pr_comment", repo: "o/r", pr: 3, body: "hi" },
+				"/tmp",
+				preAborted.signal,
+				{ queue: new GhWriteQueue() },
+			);
+			assert.equal(res.isError, true);
+			assert.equal(res.details.outcome, "not_applied");
+			assert.equal(spawns.length, 0);
+		},
+	);
+
+	// Deadline timeout -> unknown with details.timedOut === true, and fork pr_create strips owner: in verify hint.
+	let timeoutCallback: (() => void) | undefined;
+	const fakeClock = {
+		now: () => 1_000,
+		setTimeout(fn: () => void, ms: number) {
+			if (ms > 5_000) timeoutCallback = fn;
+			return 1;
+		},
+		clearTimeout() {},
+	};
+	await withMockSpawns(
+		(child) => {
+			timeoutCallback?.();
+			queueMicrotask(() => child.emit("close", null, "SIGTERM"));
+		},
+		async () => {
+			const res = await runGhWriteTool(
+				{ action: "pr_create", repo: "o/r", title: "T", head: "forkowner:feat", base: "main" },
+				"/tmp",
+				undefined,
+				{ queue: new GhWriteQueue(), clock: fakeClock },
+			);
+			assert.equal(res.isError, true);
+			assert.equal(res.details.outcome, "unknown");
+			assert.equal(res.details.timedOut, true);
+			assert.match(res.content[0].text, /'--head', 'feat'/);
 		},
 	);
 
@@ -601,7 +710,13 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 		writeFileSync(
 			join(cwd, ".pi", "guard.local.json"),
-			JSON.stringify({ toolRules: { allow: [{ tool: "gh_write", subject: "pr_comment:o/r#5" }] } }),
+			JSON.stringify({
+				toolRules: {
+					allow: [{ tool: "gh_write", subject: "pr_comment:o/r#5" }],
+					ask: [{ tool: "gh_write", subject: "pr_comment:o/r#7" }],
+					deny: [{ tool: "gh_write", subject: "pr_comment:o/r#8" }],
+				},
+			}),
 		);
 		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
 
@@ -628,7 +743,7 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 						assert.deepEqual(seenOptions, [], profile);
 					}
 				}
-				// An un-allowlisted subject still prompts once in trusted, and toolRules.deny blocks without prompting.
+				// An un-allowlisted subject still prompts once in trusted; ask rule prompts in trusted; deny rule blocks without prompting even in trusted/yolo.
 				await commands.get("guard")("profile trusted", ctx);
 				let otherOptions: string[] = [];
 				ctx.ui.select = async (_title: string, options: string[]) => {
@@ -638,6 +753,23 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 				const unruled = await ghWrite.execute("call-2", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 				assert.equal(unruled.details.outcome, "applied");
 				assert.deepEqual(otherOptions, ["Allow once", "Deny"]);
+
+				let askOptions: string[] = [];
+				ctx.ui.select = async (_title: string, options: string[]) => {
+					askOptions = options;
+					return "Allow once";
+				};
+				const asked = await ghWrite.execute("call-2b", { action: "pr_comment", repo: "o/r", pr: 7, body: "hi" }, undefined, undefined, ctx);
+				assert.equal(asked.details.outcome, "applied");
+				assert.deepEqual(askOptions, ["Allow once", "Deny"]);
+
+				ctx.ui.select = async () => {
+					assert.fail("toolRules.deny must block without opening a dialog");
+				};
+				await assert.rejects(
+					ghWrite.execute("call-2c", { action: "pr_comment", repo: "O/R", pr: 8, body: "hi" }, undefined, undefined, ctx),
+					/tool rule denies/i,
+				);
 
 				// Headless contexts (such as subagents) deny remote-write prompts in default.
 				await commands.get("guard")("profile default", ctx);

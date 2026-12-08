@@ -214,8 +214,12 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			if (typeof exitCode === "number" && exitCode !== 0) return one(`exit ${exitCode}`);
 			return undefined;
 		}
+		case "gh_write": {
+			const outcome = details?.outcome;
+			if (typeof outcome === "string" && outcome.length > 0) return one(outcome);
+			return one(`${lineCount(firstText(result.content))} lines`);
+		}
 		case "gh_read":
-		case "gh_write":
 		case "git_read":
 		case "git_write": {
 			// Both are line-count rows (their payloads are heterogeneous, so there is
