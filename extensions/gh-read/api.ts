@@ -49,7 +49,8 @@ import {
 } from "./api-spawn.ts";
 import { CONTINUATION_MAX_CHARS, type AdvisoryType, type ApiOperation, type ValidApiInvocation } from "./validate.ts";
 import { executeJq, prepareJq, type JqOutcome, type JqPrepared } from "./jq.ts";
-import { accountDiagnostic, hideAccountToken, resolveAccountToken } from "./account.ts";
+import { withAccount } from "./account.ts";
+import { isPlainObject } from "../shared/input.ts";
 
 /** Byte cap for the ENTIRE displayed API result, metadata included. */
 export const API_DISPLAY_CAP = 50 * 1024;
@@ -1617,10 +1618,6 @@ type PrThreadsPage =
 	| { kind: "page"; nodes: unknown[]; hasNextPage: boolean; endCursor: string | null; totalCount: number | undefined; url: string | undefined; cannotContinue?: string }
 	| { kind: "error"; reason: string };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Applies the one shape rule to the GraphQL data envelope of one page. */
 function parseReviewThreadsPage(raw: unknown): PrThreadsPage {
 	if (!isPlainObject(raw)) return { kind: "error", reason: "reviewThreads response was not a JSON object" };
@@ -1984,26 +1981,15 @@ export async function runApiOperation(
 ): Promise<ApiToolResult> {
 	const clock = deps?.clock ?? defaultClock;
 	const requester = deps?.requester ?? new GhApiRunner({ cwd, clock, signal });
-	if (invocation.account === undefined) return await dispatchOperation(invocation, requester, deps);
-	// The account is resolved before the operation runs. Resolution shares this
-	// requester: its 30 s deadline and the captured-output budget cover the
-	// `gh auth status --json hosts` child (itself an API call) and the
-	// `gh auth token --user` child, so an unknown login still fails before any
-	// operation child spawns. Every child the operation spawns then carries
-	// that account's token.
-	const resolved = await resolveAccountToken(requester, invocation.account);
-	if (!resolved.ok) {
-		// No token was resolved on this path, so the refusal is gh's own
-		// diagnostic: `accountDiagnostic` redacts token shapes and any token this
-		// process's environment holds, because there is no resolved token for
-		// `hideAccountToken` to match. The caller's account is shape-validated and
-		// non-secret. The resolved-token scrub runs on the success path below,
-		// where the tool itself injected a token into the child environment.
-		const summary = `gh_read api: ${invocation.op}`;
-		return failedResult(summary, [["operation", invocation.op], ["account", invocation.account]], resolved.reason);
-	}
-	const result = await dispatchOperation(invocation, requester.useEnv({ GH_TOKEN: resolved.token }), deps, resolved.login);
-	return hideAccountToken(result, resolved.token, resolved.login);
+	return await withAccount(
+		requester,
+		invocation.account,
+		async (scopedRequester, accountLogin) => await dispatchOperation(invocation, scopedRequester, deps, accountLogin),
+		(reason) => {
+			const summary = `gh_read api: ${invocation.op}`;
+			return failedResult(summary, [["operation", invocation.op], ["account", invocation.account!]], reason);
+		},
+	);
 }
 
 async function opJobLogs(invocation: ValidApiInvocation, requester: ApiRequester): Promise<ApiToolResult> {

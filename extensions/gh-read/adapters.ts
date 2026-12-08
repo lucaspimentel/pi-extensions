@@ -1,7 +1,7 @@
 /** Pure normalization and Guard structured-call adapter for `gh_write`. */
 import type { StructuredCall } from "../guard/policy/structured.ts";
-import { asPlainObject, optionalBool, rejectUnknownKeys } from "../shared/input.ts";
-import { ACCOUNT_MAX_CHARS, API_ACCOUNT_RE, API_REPO_RE, JOB_ID_RE, REF_MAX_CHARS } from "./validate.ts";
+import { asPlainObject, optionalBool, optionalDefinedBool, rejectUnknownKeys } from "../shared/input.ts";
+import { checkAccountValue, checkDigitsId, checkRepoValue, REF_MAX_CHARS } from "./validate.ts";
 
 export const GH_WRITE_ACTIONS = [
 	"reply",
@@ -87,11 +87,18 @@ function optionalText(obj: Record<string, unknown>, field: string): string | und
 	return value;
 }
 
-function optionalDefinedBool(obj: Record<string, unknown>, field: string): boolean | undefined {
+function optionalEnum<T extends string>(
+	obj: Record<string, unknown>,
+	field: string,
+	allowed: ReadonlySet<T>,
+	label: string,
+): T | undefined {
 	const value = obj[field];
 	if (value === undefined) return undefined;
-	if (typeof value !== "boolean") throw new Error(`gh_write: '${field}' must be a boolean`);
-	return value;
+	if (typeof value !== "string" || !allowed.has(value as T)) {
+		throw new Error(`gh_write: '${field}' must be ${label}`);
+	}
+	return value as T;
 }
 
 function requireRefName(value: unknown, field: string): string {
@@ -111,29 +118,17 @@ function optionalSha(obj: Record<string, unknown>, field: string): string | unde
 }
 
 function requireRepo(obj: Record<string, unknown>): string {
-	const repo = obj["repo"];
-	if (typeof repo !== "string" || !API_REPO_RE.test(repo)) {
-		throw new Error(`gh_write: 'repo' must be exact OWNER/REPO on github.com`);
-	}
-	const [, name] = repo.split("/");
-	if (name === "." || name === "..") {
-		throw new Error(`gh_write: 'repo' has invalid repository name '${name}'`);
-	}
-	return repo;
+	const checked = checkRepoValue(obj["repo"]);
+	if (!checked.ok) throw new Error(`gh_write: ${checked.reason}`);
+	return checked.repo;
 }
 
 function optionalAccount(obj: Record<string, unknown>): string | undefined {
 	const account = obj["account"];
 	if (account === undefined) return undefined;
-	if (
-		typeof account !== "string"
-		|| account.length === 0
-		|| account.length > ACCOUNT_MAX_CHARS
-		|| !API_ACCOUNT_RE.test(account)
-	) {
-		throw new Error("gh_write: 'account' must be a bare GitHub login (letters, digits, hyphens, underscores)");
-	}
-	return account;
+	const checked = checkAccountValue(account);
+	if (!checked.ok) throw new Error(`gh_write: ${checked.reason}`);
+	return checked.account;
 }
 
 function parseCommentId(value: unknown): number | string {
@@ -143,9 +138,9 @@ function parseCommentId(value: unknown): number | string {
 }
 
 function parseRunId(value: unknown): string {
-	if (typeof value === "number") return String(requirePositiveSafeInt(value, "run_id"));
-	if (typeof value === "string" && JOB_ID_RE.test(value)) return value;
-	throw new Error("gh_write: 'run_id' must be a positive integer or a digits string");
+	const checked = checkDigitsId(value, "run_id");
+	if (!checked.ok) throw new Error(`gh_write: ${checked.reason}`);
+	return checked.id;
 }
 
 export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
@@ -178,11 +173,10 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 		}
 		case "submit_review": {
 			const pr = requirePositiveSafeInt(obj["pr"], "pr");
-			const event = obj["event"];
-			if (typeof event !== "string" || !REVIEW_EVENTS.has(event as ReviewEvent)) {
+			const typedEvent = optionalEnum(obj, "event", REVIEW_EVENTS, "COMMENT, APPROVE, or REQUEST_CHANGES");
+			if (typedEvent === undefined) {
 				throw new Error("gh_write: 'event' must be COMMENT, APPROVE, or REQUEST_CHANGES");
 			}
-			const typedEvent = event as ReviewEvent;
 			const rawBody = obj["body"];
 			let body: string | undefined;
 			if (rawBody !== undefined) {
@@ -208,16 +202,9 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 			const pr = requirePositiveSafeInt(obj["pr"], "pr");
 			const title = obj["title"] === undefined ? undefined : requireNonEmptyText(obj["title"], "title");
 			const body = optionalText(obj, "body");
-			const rawState = obj["state"];
-			let state: PrEditState | undefined;
-			if (rawState !== undefined) {
-				if (typeof rawState !== "string" || !PR_EDIT_STATES.has(rawState as PrEditState)) {
-					throw new Error("gh_write: 'state' must be 'open' or 'closed'");
-				}
-				state = rawState as PrEditState;
-			}
+			const state = optionalEnum(obj, "state", PR_EDIT_STATES, "'open' or 'closed'");
 			const base = obj["base"] === undefined ? undefined : requireRefName(obj["base"], "base");
-			const maintainerCanModify = optionalDefinedBool(obj, "maintainer_can_modify");
+			const maintainerCanModify = optionalDefinedBool(obj, "maintainer_can_modify", "gh_write");
 			if (
 				title === undefined
 				&& body === undefined
@@ -242,8 +229,8 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 			const head = requireRefName(obj["head"], "head");
 			const base = requireRefName(obj["base"], "base");
 			const body = optionalText(obj, "body");
-			const draft = optionalDefinedBool(obj, "draft");
-			const maintainerCanModify = optionalDefinedBool(obj, "maintainer_can_modify");
+			const draft = optionalDefinedBool(obj, "draft", "gh_write");
+			const maintainerCanModify = optionalDefinedBool(obj, "maintainer_can_modify", "gh_write");
 			return {
 				...baseResult,
 				title,
@@ -256,14 +243,7 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 		}
 		case "pr_merge": {
 			const pr = requirePositiveSafeInt(obj["pr"], "pr");
-			const rawMethod = obj["merge_method"];
-			let mergeMethod: MergeMethod | undefined;
-			if (rawMethod !== undefined) {
-				if (typeof rawMethod !== "string" || !MERGE_METHODS.has(rawMethod as MergeMethod)) {
-					throw new Error("gh_write: 'merge_method' must be merge, squash, or rebase");
-				}
-				mergeMethod = rawMethod as MergeMethod;
-			}
+			const mergeMethod = optionalEnum(obj, "merge_method", MERGE_METHODS, "merge, squash, or rebase");
 			const sha = optionalSha(obj, "sha");
 			const commitTitle = obj["commit_title"] === undefined ? undefined : requireNonEmptyText(obj["commit_title"], "commit_title");
 			const commitMessage = optionalText(obj, "commit_message");
@@ -279,7 +259,7 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 		case "run_rerun": {
 			const runId = parseRunId(obj["run_id"]);
 			const failedOnly = optionalBool(obj, "failed_only", "gh_write");
-			const enableDebugLogging = optionalDefinedBool(obj, "enable_debug_logging");
+			const enableDebugLogging = optionalDefinedBool(obj, "enable_debug_logging", "gh_write");
 			return {
 				...baseResult,
 				runId,
@@ -290,16 +270,21 @@ export function normalizeGhWrite(input: unknown): NormalizedGhWrite {
 	}
 }
 
+function targetParts(n: NormalizedGhWrite): { subjectTarget: string; queueTarget: string } {
+	if (n.action === "pr_create") {
+		const range = `${n.head}->${n.base}`;
+		return { subjectTarget: `:${range}`, queueTarget: `create:${range}` };
+	}
+	if (n.action === "run_rerun") {
+		return { subjectTarget: `#run-${n.runId}`, queueTarget: `run:${n.runId}` };
+	}
+	return { subjectTarget: `#${n.pr}`, queueTarget: `pr:${n.pr}` };
+}
+
 export function ghWriteSubject(n: NormalizedGhWrite): string {
 	const repo = n.repo.toLowerCase();
 	const suffix = n.account !== undefined ? `:${n.account.toLowerCase()}` : "";
-	if (n.action === "pr_create") {
-		return `pr_create:${repo}:${n.head}->${n.base}${suffix}`;
-	}
-	if (n.action === "run_rerun") {
-		return `run_rerun:${repo}#run-${n.runId}${suffix}`;
-	}
-	return `${n.action}:${repo}#${n.pr}${suffix}`;
+	return `${n.action}:${repo}${targetParts(n).subjectTarget}${suffix}`;
 }
 
 /**
@@ -307,10 +292,7 @@ export function ghWriteSubject(n: NormalizedGhWrite): string {
  * two accounts targeting the same remote PR/run still serialize cleanly.
  */
 export function ghWriteQueueKey(n: NormalizedGhWrite): string {
-	const repo = n.repo.toLowerCase();
-	if (n.action === "pr_create") return `${repo}|create:${n.head}->${n.base}`;
-	if (n.action === "run_rerun") return `${repo}|run:${n.runId}`;
-	return `${repo}|pr:${n.pr}`;
+	return `${n.repo.toLowerCase()}|${targetParts(n).queueTarget}`;
 }
 
 export function ghWriteAdapter(input: unknown, _cwd: string): StructuredCall {

@@ -3,6 +3,7 @@
  * and `gh_write`.
  */
 
+import { isPlainObject } from "../shared/input.ts";
 import type { ApiRequester } from "./api-spawn.ts";
 
 /** Bound on a gh diagnostic folded into a failure reason, so it cannot dominate the head. */
@@ -13,10 +14,6 @@ const TOKEN_SHAPE_RE = /(?:gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20
 
 /** Environment variables this process may hold a token in. */
 const TOKEN_ENV_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] as const;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Removes a resolved account token from externally sourced text before it is
@@ -69,14 +66,14 @@ export function parseGithubLogins(stdout: string): GithubHostEntry[] {
 	} catch {
 		return [];
 	}
-	if (!isRecord(parsed)) return [];
+	if (!isPlainObject(parsed)) return [];
 	const hosts = parsed["hosts"];
-	if (!isRecord(hosts)) return [];
+	if (!isPlainObject(hosts)) return [];
 	const entries = hosts["github.com"];
 	if (!Array.isArray(entries)) return [];
 	const found: GithubHostEntry[] = [];
 	for (const entry of entries) {
-		if (!isRecord(entry)) continue;
+		if (!isPlainObject(entry)) continue;
 		const login = entry["login"];
 		if (typeof login !== "string" || login.length === 0) continue;
 		const state = entry["state"];
@@ -146,4 +143,23 @@ export function hideAccountToken<T extends TextAndDetailsResult>(result: T, toke
 		content: [{ type: "text", text: scrubSecret(result.content[0].text, token) }],
 		details,
 	};
+}
+
+/**
+ * Shared account wrapper for `gh_read` API operations and `gh_write`: when
+ * `account` is omitted, invokes `run` with the unmodified requester and
+ * `accountLogin = undefined`; when supplied, resolves the token once, injects
+ * `GH_TOKEN`, runs the operation, and scrubs the token before returning.
+ */
+export async function withAccount<T extends ApiRequester, R extends TextAndDetailsResult>(
+	requester: T,
+	account: string | undefined,
+	run: (scopedRequester: T, accountLogin: string | undefined) => Promise<R>,
+	onAuthFailed: (reason: string) => R,
+): Promise<R> {
+	if (account === undefined) return await run(requester, undefined);
+	const resolved = await resolveAccountToken(requester, account);
+	if (!resolved.ok) return onAuthFailed(resolved.reason);
+	const result = await run(requester.useEnv({ GH_TOKEN: resolved.token }) as T, resolved.login);
+	return hideAccountToken(result, resolved.token, resolved.login);
 }

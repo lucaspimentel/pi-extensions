@@ -542,6 +542,50 @@ const PR_BATCH_TARGET_RE = /^([A-Za-z0-9-]+\/[A-Za-z0-9_.-]+)#([1-9]\d*)$/;
 /** Positive int64 job ids as a digits string (1..19 digits, no leading zero). */
 export const JOB_ID_RE = /^[1-9][0-9]{0,18}$/;
 
+export function checkRepoValue(repo: unknown): { ok: true; repo: string } | { ok: false; reason: string } {
+	if (typeof repo !== "string" || repo.length === 0) {
+		return { ok: false, reason: "repo is required and must be OWNER/REPO" };
+	}
+	if (!API_REPO_RE.test(repo)) {
+		return { ok: false, reason: `repo must be exactly OWNER/REPO on github.com, got '${repo}'` };
+	}
+	const [, name] = repo.split("/");
+	if (name === "." || name === "..") {
+		return { ok: false, reason: `repo has invalid repository name '${name}'` };
+	}
+	return { ok: true, repo };
+}
+
+export function checkAccountValue(account: unknown): { ok: true; account: string } | { ok: false; reason: string } {
+	const accountError = checkPlainString(account, "account", ACCOUNT_MAX_CHARS);
+	if (accountError !== null) return { ok: false, reason: accountError };
+	const login = account as string;
+	if (!API_ACCOUNT_RE.test(login)) {
+		return { ok: false, reason: `account must be a bare GitHub login matching ${API_ACCOUNT_RE.source}, got '${login}'` };
+	}
+	return { ok: true, account: login };
+}
+
+export function checkDigitsId(raw: unknown, field: string): { ok: true; id: string } | { ok: false; reason: string } {
+	if (raw === undefined) return { ok: false, reason: `${field} is required and must be a digits string` };
+	if (typeof raw === "number") {
+		if (Number.isSafeInteger(raw) && raw >= 1) return { ok: true, id: String(raw) };
+		if (Number.isInteger(raw) && raw > 0) {
+			return { ok: false, reason: `${field} ${raw} exceeds 2^53 as a JSON number; pass it as a digits string` };
+		}
+		return { ok: false, reason: `${field} must be a digits string or a safe integer >= 1` };
+	}
+	if (typeof raw === "string") {
+		const strError = checkPlainString(raw, field, 64);
+		if (strError !== null) return { ok: false, reason: strError };
+		if (!JOB_ID_RE.test(raw)) {
+			return { ok: false, reason: `${field} must be a digits string (no URL, branch, or sign), got '${raw}'` };
+		}
+		return { ok: true, id: raw };
+	}
+	return { ok: false, reason: `${field} must be a digits string or a safe integer >= 1` };
+}
+
 /**
  * The fields each operation accepts. `account` is on every operation: it
  * selects which authenticated gh account issues the reads (see api.ts
@@ -715,14 +759,9 @@ export function validateApiInvocation(params: unknown): ValidApiInvocation | { o
 	const result: ValidApiInvocation = { ok: true, op };
 
 	if (OPERATION_FIELDS[op].has("repo")) {
-		const repo = record["repo"];
-		if (typeof repo !== "string" || repo.length === 0) {
-			return apiInvalid("repo is required and must be OWNER/REPO");
-		}
-		if (!API_REPO_RE.test(repo)) {
-			return apiInvalid(`repo must be exactly OWNER/REPO on github.com, got '${repo}'`);
-		}
-		result.repo = repo;
+		const checkedRepo = checkRepoValue(record["repo"]);
+		if (!checkedRepo.ok) return apiInvalid(checkedRepo.reason);
+		result.repo = checkedRepo.repo;
 	}
 
 	if (OPERATION_FIELDS[op].has("path")) {
@@ -826,26 +865,9 @@ export function validateApiInvocation(params: unknown): ValidApiInvocation | { o
 	}
 
 	if (op === "job logs") {
-		const rawJobId = record["job_id"];
-		if (rawJobId === undefined) return apiInvalid("job_id is required and must be a digits string");
-		if (typeof rawJobId === "number") {
-			if (Number.isSafeInteger(rawJobId) && rawJobId >= 1) {
-				result.jobId = String(rawJobId);
-			} else if (Number.isInteger(rawJobId) && rawJobId > 0) {
-				return apiInvalid(`job_id ${rawJobId} exceeds 2^53 as a JSON number; pass it as a digits string`);
-			} else {
-				return apiInvalid("job_id must be a digits string or a safe integer >= 1");
-			}
-		} else if (typeof rawJobId === "string") {
-			const strError = checkPlainString(rawJobId, "job_id", 64);
-			if (strError !== null) return apiInvalid(strError);
-			if (!JOB_ID_RE.test(rawJobId)) {
-				return apiInvalid(`job_id must be a digits string (no URL, branch, or sign), got '${rawJobId}'`);
-			}
-			result.jobId = rawJobId;
-		} else {
-			return apiInvalid("job_id must be a digits string or a safe integer >= 1");
-		}
+		const checkedJobId = checkDigitsId(record["job_id"], "job_id");
+		if (!checkedJobId.ok) return apiInvalid(checkedJobId.reason);
+		result.jobId = checkedJobId.id;
 	}
 
 	if (op === "org team") {
@@ -923,14 +945,9 @@ export function validateApiInvocation(params: unknown): ValidApiInvocation | { o
 	}
 
 	if (record["account"] !== undefined) {
-		const rawAccount = record["account"];
-		const accountError = checkPlainString(rawAccount, "account", ACCOUNT_MAX_CHARS);
-		if (accountError !== null) return apiInvalid(accountError);
-		const account = rawAccount as string;
-		if (!API_ACCOUNT_RE.test(account)) {
-			return apiInvalid(`account must be a bare GitHub login matching ${API_ACCOUNT_RE.source}, got '${account}'`);
-		}
-		result.account = account;
+		const checkedAccount = checkAccountValue(record["account"]);
+		if (!checkedAccount.ok) return apiInvalid(checkedAccount.reason);
+		result.account = checkedAccount.account;
 	}
 
 	if (record["continuation"] !== undefined) {

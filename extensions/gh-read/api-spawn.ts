@@ -31,6 +31,7 @@
 
 import { spawn } from "node:child_process";
 import { OUTPUT_CAP } from "../shared/bounded-spawn.ts";
+import { scrubSecret } from "./account.ts";
 import { buildGhEnv } from "./spawn.ts";
 
 export const API_DEADLINE_MS = 30_000;
@@ -299,20 +300,28 @@ export interface WriteApiRequester extends ApiRequester {
 	useEnv(env: Record<string, string | undefined>): WriteApiRequester;
 }
 
-const COMMON_ARGV = [
-	"api",
-	"--hostname",
-	"github.com",
-	"--method",
-	"GET",
-	"--header",
-	"Accept: application/vnd.github+json",
-	"--header",
-	"X-GitHub-Api-Version: 2022-11-28",
-	// Headers land in stdout so Link pagination can be parsed from the same
-	// captured stream; they count against the cumulative budget.
-	"--include",
-] as const;
+function apiArgv(
+	method: "GET" | WriteHttpMethod,
+	options?: { graphql?: boolean; stdin?: boolean },
+): string[] {
+	const argv = ["api"];
+	if (options?.graphql) argv.push("graphql");
+	argv.push(
+		"--hostname",
+		"github.com",
+		"--method",
+		method,
+		"--header",
+		"Accept: application/vnd.github+json",
+		"--header",
+		"X-GitHub-Api-Version: 2022-11-28",
+		// Headers land in stdout so Link pagination can be parsed from the same
+		// captured stream; they count against the cumulative budget.
+		"--include",
+	);
+	if (options?.stdin) argv.push("--input", "-");
+	return argv;
+}
 
 export interface ApiRunnerOptions {
 	cwd?: string;
@@ -341,12 +350,20 @@ const GRAPHQL_VALUE_MAX_CHARS = 512;
  * string without control characters of at most 512 characters or a safe
  * integer. Returns a rejection reason, or null when the request is valid.
  */
-function graphqlArgError(query: string, variables: ReadonlyArray<readonly [string, string | number]>): string | null {
+function graphqlQueryAndNamesError(query: string, names: Iterable<string>): string | null {
 	if (typeof query !== "string" || query.length === 0) return "graphql query must be a non-empty string";
 	if (GRAPHQL_CONTROL_RE.test(query)) return "graphql query must not contain control characters";
-	for (const [name, value] of variables) {
+	for (const name of names) {
 		if (!GRAPHQL_NAME_RE.test(name)) return `graphql variable name '${name}' is not a valid GraphQL name`;
 		if (name === "query") return "graphql variable name must not be 'query'";
+	}
+	return null;
+}
+
+function graphqlArgError(query: string, variables: ReadonlyArray<readonly [string, string | number]>): string | null {
+	const headError = graphqlQueryAndNamesError(query, variables.map(([name]) => name));
+	if (headError !== null) return headError;
+	for (const [name, value] of variables) {
 		if (typeof value === "number") {
 			if (!Number.isSafeInteger(value)) return `graphql variable '${name}' must be a safe integer`;
 			continue;
@@ -432,7 +449,7 @@ export class GhApiRunner implements WriteApiRequester {
 	}
 
 	async request(pathAndQuery: string, options?: ApiRequestOptions): Promise<ApiRequestOutcome> {
-		return await this.executeArgv([...COMMON_ARGV, pathAndQuery], "rest", options?.retention ?? "full");
+		return await this.executeArgv([...apiArgv("GET"), pathAndQuery], "rest", options?.retention ?? "full");
 	}
 
 	/**
@@ -453,20 +470,7 @@ export class GhApiRunner implements WriteApiRequester {
 				};
 			}
 		}
-		const argv: string[] = [
-			"api",
-			"--hostname",
-			"github.com",
-			"--method",
-			method,
-			"--header",
-			"Accept: application/vnd.github+json",
-			"--header",
-			"X-GitHub-Api-Version: 2022-11-28",
-			"--include",
-		];
-		if (stdinText !== undefined) argv.push("--input", "-");
-		argv.push(pathAndQuery);
+		const argv = [...apiArgv(method, { stdin: stdinText !== undefined }), pathAndQuery];
 		return await this.executeArgv(argv, "rest", "full", stdinText);
 	}
 
@@ -475,18 +479,9 @@ export class GhApiRunner implements WriteApiRequester {
 	 * any spawn so invalid queries/variables never reach a child process.
 	 */
 	async graphqlJson(query: string, variables?: Record<string, unknown>): Promise<ApiRequestOutcome> {
-		if (typeof query !== "string" || query.length === 0) {
-			return { kind: "error", reason: "graphql query must be a non-empty string", dispatched: false };
-		}
-		if (GRAPHQL_CONTROL_RE.test(query)) {
-			return { kind: "error", reason: "graphql query must not contain control characters", dispatched: false };
-		}
-		if (variables !== undefined) {
-			for (const name of Object.keys(variables)) {
-				if (!GRAPHQL_NAME_RE.test(name) || name === "query") {
-					return { kind: "error", reason: `graphql variable name '${name}' is not valid`, dispatched: false };
-				}
-			}
+		const headError = graphqlQueryAndNamesError(query, variables ? Object.keys(variables) : []);
+		if (headError !== null) {
+			return { kind: "error", reason: headError, dispatched: false };
 		}
 		let stdinText: string;
 		try {
@@ -498,22 +493,7 @@ export class GhApiRunner implements WriteApiRequester {
 				dispatched: false,
 			};
 		}
-		const argv: string[] = [
-			"api",
-			"graphql",
-			"--hostname",
-			"github.com",
-			"--method",
-			"POST",
-			"--header",
-			"Accept: application/vnd.github+json",
-			"--header",
-			"X-GitHub-Api-Version: 2022-11-28",
-			"--include",
-			"--input",
-			"-",
-		];
-		return await this.executeArgv(argv, "graphql", "full", stdinText);
+		return await this.executeArgv(apiArgv("POST", { graphql: true, stdin: true }), "graphql", "full", stdinText);
 	}
 
 	/**
@@ -527,21 +507,7 @@ export class GhApiRunner implements WriteApiRequester {
 		if (argumentError !== null) return { kind: "error", reason: argumentError };
 		const preflight = this.preflightOutcome();
 		if (preflight !== null) return preflight;
-		const argv: string[] = [
-			"api",
-			"graphql",
-			"--hostname",
-			"github.com",
-			"--method",
-			"POST",
-			"--header",
-			"Accept: application/vnd.github+json",
-			"--header",
-			"X-GitHub-Api-Version: 2022-11-28",
-			"--include",
-			"-f",
-			`query=${query}`,
-		];
+		const argv = [...apiArgv("POST", { graphql: true }), "-f", `query=${query}`];
 		for (const [name, value] of variables) {
 			argv.push(typeof value === "number" ? "-F" : "-f", `${name}=${value}`);
 		}
@@ -730,7 +696,8 @@ export class GhApiRunner implements WriteApiRequester {
 				if (escalation !== undefined) this.clock.clearTimeout(escalation);
 				this.signal?.removeEventListener("abort", onAbort);
 
-				const stderr = this.stderrRetained.join("").trim();
+				const rawStderr = this.stderrRetained.join("").trim();
+				const stderr = scrubSecret(scrubSecret(rawStderr, this.env["GH_TOKEN"]), env?.["GH_TOKEN"]);
 				const base = { headerChunks, bodyChunks, window: windowCollector, stderr, childSpawned };
 				if (cancelled || timedOut) {
 					resolvePromise({ code: null, signal: null, timedOut, cancelled, overflow, ...base });
@@ -827,16 +794,17 @@ export class GhApiRunner implements WriteApiRequester {
 		const graphqlAccepted =
 			mode === "graphql" && code === 1 && httpStatus >= 200 && httpStatus < 300 && isJsonObject(bodyText);
 		if (code !== 0 && !graphqlAccepted) {
+			const fallbackBody = scrubSecret(bodyText, this.env["GH_TOKEN"]).slice(0, 512);
 			if (httpStatus >= 400) {
 				return {
 					kind: "error",
 					reason: `gh api exited with code ${code}`,
 					httpStatus,
-					stderr: stderr.length > 0 ? stderr : bodyText.slice(0, 512),
+					stderr: stderr.length > 0 ? stderr : fallbackBody,
 					dispatched: true,
 				};
 			}
-			return { kind: "error", reason: `gh api exited with code ${code}`, stderr: stderr || bodyText.slice(0, 512), dispatched: true };
+			return { kind: "error", reason: `gh api exited with code ${code}`, stderr: stderr || fallbackBody, dispatched: true };
 		}
 		if (httpStatus < 200 || httpStatus >= 300) {
 			return { kind: "error", reason: `unexpected HTTP status ${httpStatus}`, httpStatus, stderr, dispatched: true };

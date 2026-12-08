@@ -13,8 +13,9 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { executeStructured } from "../guard/policy/structured.ts";
+import { isPlainObject } from "../shared/input.ts";
 import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
-import { accountDiagnostic, hideAccountToken, redactTokens, resolveAccountToken } from "./account.ts";
+import { accountDiagnostic, redactTokens, withAccount } from "./account.ts";
 import {
 	GH_WRITE_ACTIONS,
 	ghWriteQueueKey,
@@ -28,6 +29,7 @@ import {
 	defaultClock,
 	GhApiRunner,
 	type WriteApiRequester,
+	type WriteHttpMethod,
 } from "./api-spawn.ts";
 
 const ghWriteParams = Type.Object({
@@ -178,10 +180,6 @@ const RESOLVE_THREAD_MUTATION =
 
 const PULL_REQUEST_URL_RE = /\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function encodeRepo(repo: string): string {
 	const [owner, name] = repo.split("/");
 	return `${encodeURIComponent(owner!)}/${encodeURIComponent(name!)}`;
@@ -197,27 +195,30 @@ function targetSummary(n: NormalizedGhWrite): string {
 	return `${n.repo}#${n.pr}`;
 }
 
-function verificationGuidance(n: NormalizedGhWrite): string {
+function verificationTarget(n: NormalizedGhWrite): string {
 	switch (n.action) {
 		case "reply":
-			return `Verify with gh_read (subcommand 'pr comments' or 'pr threads', repo '${n.repo}', pr ${n.pr}) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'pr comments' or 'pr threads', repo '${n.repo}', pr ${n.pr})`;
 		case "resolve":
-			return `Verify with gh_read (subcommand 'pr threads', repo '${n.repo}', pr ${n.pr}) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'pr threads', repo '${n.repo}', pr ${n.pr})`;
 		case "submit_review":
-			return `Verify with gh_read (subcommand 'pr reviews', repo '${n.repo}', pr ${n.pr}) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'pr reviews', repo '${n.repo}', pr ${n.pr})`;
 		case "pr_comment":
-			return `Verify with gh_read (subcommand 'issue comments', repo '${n.repo}', issue ${n.pr}) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'issue comments', repo '${n.repo}', issue ${n.pr})`;
 		case "pr_edit":
-			return `Verify with gh_read (subcommand 'pr view', args ['${n.pr}', '-R', '${n.repo}']) before considering a retry; never retry blindly.`;
+		case "pr_merge":
+			return `gh_read (subcommand 'pr view', args ['${n.pr}', '-R', '${n.repo}'])`;
 		case "pr_create": {
 			const headBranch = n.head!.includes(":") ? n.head!.slice(n.head!.indexOf(":") + 1) : n.head!;
-			return `Verify with gh_read (subcommand 'pr list', args ['-R', '${n.repo}', '--head', '${headBranch}']) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'pr list', args ['-R', '${n.repo}', '--head', '${headBranch}'])`;
 		}
-		case "pr_merge":
-			return `Verify with gh_read (subcommand 'pr view', args ['${n.pr}', '-R', '${n.repo}']) before considering a retry; never retry blindly.`;
 		case "run_rerun":
-			return `Verify with gh_read (subcommand 'run view', args ['${n.runId}', '-R', '${n.repo}']) before considering a retry; never retry blindly.`;
+			return `gh_read (subcommand 'run view', args ['${n.runId}', '-R', '${n.repo}'])`;
 	}
+}
+
+function verificationGuidance(n: NormalizedGhWrite): string {
+	return `Verify with ${verificationTarget(n)} before considering a retry; never retry blindly.`;
 }
 
 function baseDetails(n: NormalizedGhWrite, outcome: GhWriteOutcome, accountLabel?: string): GhWriteDetails {
@@ -269,19 +270,19 @@ function writeFailure(
 		...(options?.verifyHint !== undefined ? [`verify: ${options.verifyHint}`] : []),
 	];
 	const normalized = "repo" in n ? n : undefined;
+	const details: GhWriteDetails & Record<string, unknown> = normalized
+		? { ...baseDetails(normalized, outcome, options?.accountLabel) }
+		: {
+				action: n.action,
+				...(options?.accountLabel !== undefined ? { account: options.accountLabel } : {}),
+				outcome,
+			};
+	if (options?.httpStatus !== undefined) details.httpStatus = options.httpStatus;
+	if (options?.timedOut !== undefined) details.timedOut = options.timedOut;
+	details.failureReason = bareFailureReason(lines[0]!);
 	return {
 		content: [{ type: "text", text: lines.join("\n") }],
-		details: {
-			action: n.action,
-			...(normalized ? { repo: normalized.repo } : {}),
-			...(normalized?.pr !== undefined ? { pr: normalized.pr } : {}),
-			...(normalized?.runId !== undefined ? { run_id: normalized.runId } : {}),
-			...(options?.accountLabel !== undefined ? { account: options.accountLabel } : {}),
-			outcome,
-			...(options?.httpStatus !== undefined ? { httpStatus: options.httpStatus } : {}),
-			...(options?.timedOut !== undefined ? { timedOut: options.timedOut } : {}),
-			failureReason: bareFailureReason(lines[0]!),
-		},
+		details,
 		isError: true,
 	};
 }
@@ -290,16 +291,16 @@ function extractGraphqlErrors(parsed: Record<string, unknown>): string | null {
 	const errors = parsed["errors"];
 	if (!Array.isArray(errors) || errors.length === 0) return null;
 	const messages = errors
-		.map((item) => (isRecord(item) && typeof item["message"] === "string" ? item["message"] : JSON.stringify(item)))
+		.map((item) => (isPlainObject(item) && typeof item["message"] === "string" ? item["message"] : JSON.stringify(item)))
 		.filter((m) => m.length > 0);
 	return messages.length > 0 ? messages.join("; ") : "GraphQL error";
 }
 
-function describePrecheckError(label: string, outcome: ApiRequestOutcome, secret?: string): string {
+function describePrecheckError(label: string, outcome: ApiRequestOutcome): string {
 	if (outcome.kind === "stop") return `${label}: ${outcome.reason}`;
 	if (outcome.kind === "error") {
 		const status = outcome.httpStatus !== undefined ? ` (HTTP ${outcome.httpStatus})` : "";
-		const diag = outcome.stderr ? `: ${accountDiagnostic(outcome.stderr, secret)}` : "";
+		const diag = outcome.stderr ? `: ${accountDiagnostic(outcome.stderr)}` : "";
 		return `${label}${status}: ${outcome.reason}${diag}`;
 	}
 	return `${label}: unexpected response`;
@@ -369,7 +370,6 @@ function classifyMutationFailure(
 	n: NormalizedGhWrite,
 	outcome: ApiRequestOutcome,
 	accountLabel: string,
-	secret?: string,
 ): GhWriteResult {
 	if (outcome.kind === "stop") {
 		return writeFailure(n, "not_applied", outcome.reason, { accountLabel });
@@ -380,7 +380,7 @@ function classifyMutationFailure(
 			verifyHint: verificationGuidance(n),
 		});
 	}
-	const diag = outcome.stderr ? `: ${accountDiagnostic(outcome.stderr, secret)}` : "";
+	const diag = outcome.stderr ? `: ${accountDiagnostic(outcome.stderr)}` : "";
 	const timedOut = outcome.timedOut === true;
 	if (outcome.dispatched === false) {
 		return writeFailure(n, "not_applied", `${outcome.reason}${diag}`, {
@@ -409,36 +409,39 @@ function classifyMutationFailure(
 	});
 }
 
+function parseJsonObject(body: string): { ok: true; data: Record<string, unknown> } | { ok: false; kind: "syntax" | "shape" } {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(body);
+	} catch {
+		return { ok: false, kind: "syntax" };
+	}
+	if (!isPlainObject(parsed)) return { ok: false, kind: "shape" };
+	return { ok: true, data: parsed };
+}
+
 function parseMutationJson(
 	n: NormalizedGhWrite,
 	body: string,
 	httpStatus: number,
 	accountLabel: string,
 ): { ok: true; data: Record<string, unknown> } | { ok: false; result: GhWriteResult } {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(body);
-	} catch {
+	const parsed = parseJsonObject(body);
+	if (!parsed.ok) {
+		const msg =
+			parsed.kind === "syntax"
+				? `${n.action} returned unparseable JSON (HTTP ${httpStatus})`
+				: `${n.action} returned a non-object JSON response (HTTP ${httpStatus})`;
 		return {
 			ok: false,
-			result: writeFailure(n, "unknown", `${n.action} returned unparseable JSON (HTTP ${httpStatus})`, {
+			result: writeFailure(n, "unknown", msg, {
 				accountLabel,
 				httpStatus,
 				verifyHint: verificationGuidance(n),
 			}),
 		};
 	}
-	if (!isRecord(parsed)) {
-		return {
-			ok: false,
-			result: writeFailure(n, "unknown", `${n.action} returned a non-object JSON response (HTTP ${httpStatus})`, {
-				accountLabel,
-				httpStatus,
-				verifyHint: verificationGuidance(n),
-			}),
-		};
-	}
-	return { ok: true, data: parsed };
+	return parsed;
 }
 
 function parseFullDatabaseId(raw: unknown): number | null {
@@ -452,130 +455,122 @@ function parseFullDatabaseId(raw: unknown): number | null {
 	return null;
 }
 
+function precheckFail(
+	n: NormalizedGhWrite,
+	reason: string,
+	accountLabel: string,
+	httpStatus?: number,
+): { ok: false; result: GhWriteResult } {
+	return {
+		ok: false,
+		result: writeFailure(n, "not_applied", reason, {
+			accountLabel,
+			...(httpStatus !== undefined ? { httpStatus } : {}),
+		}),
+	};
+}
+
+async function verifyNodeMembership(
+	n: NormalizedGhWrite,
+	requester: WriteApiRequester,
+	options: { id: string; query: string; typename: string; label: string },
+	accountLabel: string,
+): Promise<{ ok: true; node: Record<string, unknown> } | { ok: false; result: GhWriteResult }> {
+	const { id, query, typename, label } = options;
+	const outcome = await requester.graphqlJson(query, { id });
+	if (outcome.kind !== "response") {
+		return precheckFail(
+			n,
+			describePrecheckError(`${label} membership check failed`, outcome),
+			accountLabel,
+			outcome.kind === "error" ? outcome.httpStatus : undefined,
+		);
+	}
+	const parsed = parseJsonObject(outcome.body);
+	if (!parsed.ok) {
+		const kindDesc = parsed.kind === "syntax" ? "unparseable" : "non-object";
+		return precheckFail(n, `${label} membership check returned ${kindDesc} JSON`, accountLabel);
+	}
+	const data = isPlainObject(parsed.data["data"]) ? parsed.data["data"] : undefined;
+	const node = data && isPlainObject(data["node"]) ? data["node"] : undefined;
+	if (!node || node["__typename"] !== typename) {
+		const gqlErr = extractGraphqlErrors(parsed.data);
+		return precheckFail(
+			n,
+			gqlErr ? `${label} '${id}' check failed: ${gqlErr}` : `${label} '${id}' is not a ${typename}`,
+			accountLabel,
+		);
+	}
+	const pullRequest = isPlainObject(node["pullRequest"]) ? node["pullRequest"] : undefined;
+	const repository = pullRequest && isPlainObject(pullRequest["repository"]) ? pullRequest["repository"] : undefined;
+	const actualRepo = repository && typeof repository["nameWithOwner"] === "string" ? repository["nameWithOwner"] : undefined;
+	const actualPr = pullRequest && typeof pullRequest["number"] === "number" ? pullRequest["number"] : undefined;
+	if (!actualRepo || actualPr === undefined) {
+		return precheckFail(n, `${label} '${id}' membership could not be verified`, accountLabel);
+	}
+	if (actualRepo.toLowerCase() !== n.repo.toLowerCase() || actualPr !== n.pr) {
+		return precheckFail(
+			n,
+			`${label} '${id}' belongs to ${actualRepo}#${actualPr}, expected ${n.repo}#${n.pr}`,
+			accountLabel,
+		);
+	}
+	return { ok: true, node };
+}
+
 async function verifyCommentMembership(
 	n: NormalizedGhWrite,
 	requester: WriteApiRequester,
 	accountLabel: string,
-	secret?: string,
 ): Promise<{ ok: true; databaseId: number } | { ok: false; result: GhWriteResult }> {
 	const commentId = n.commentId!;
 	if (typeof commentId === "string") {
-		const outcome = await requester.graphqlJson(COMMENT_NODE_QUERY, { id: commentId });
-		if (outcome.kind !== "response") {
-			return {
-				ok: false,
-				result: writeFailure(n, "not_applied", describePrecheckError("comment membership check failed", outcome, secret), {
-					accountLabel,
-					...(outcome.kind === "error" && outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
-				}),
-			};
-		}
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(outcome.body);
-		} catch {
-			return {
-				ok: false,
-				result: writeFailure(n, "not_applied", "comment membership check returned unparseable JSON", { accountLabel }),
-			};
-		}
-		if (!isRecord(parsed)) {
-			return {
-				ok: false,
-				result: writeFailure(n, "not_applied", "comment membership check returned non-object JSON", { accountLabel }),
-			};
-		}
-		const data = isRecord(parsed["data"]) ? parsed["data"] : undefined;
-		const node = data && isRecord(data["node"]) ? data["node"] : undefined;
-		if (!node || node["__typename"] !== "PullRequestReviewComment") {
-			const gqlErr = extractGraphqlErrors(parsed);
-			return {
-				ok: false,
-				result: writeFailure(
-					n,
-					"not_applied",
-					gqlErr
-						? `comment '${commentId}' check failed: ${gqlErr}`
-						: `comment '${commentId}' is not a PullRequestReviewComment`,
-					{ accountLabel },
-				),
-			};
-		}
-		const pullRequest = isRecord(node["pullRequest"]) ? node["pullRequest"] : undefined;
-		const repository = pullRequest && isRecord(pullRequest["repository"]) ? pullRequest["repository"] : undefined;
-		const actualRepo = repository && typeof repository["nameWithOwner"] === "string" ? repository["nameWithOwner"] : undefined;
-		const actualPr = pullRequest && typeof pullRequest["number"] === "number" ? pullRequest["number"] : undefined;
-		if (!actualRepo || actualPr === undefined) {
-			return {
-				ok: false,
-				result: writeFailure(n, "not_applied", `comment '${commentId}' membership could not be verified`, { accountLabel }),
-			};
-		}
-		if (actualRepo.toLowerCase() !== n.repo.toLowerCase() || actualPr !== n.pr) {
-			return {
-				ok: false,
-				result: writeFailure(
-					n,
-					"not_applied",
-					`comment '${commentId}' belongs to ${actualRepo}#${actualPr}, expected ${n.repo}#${n.pr}`,
-					{ accountLabel },
-				),
-			};
-		}
-		const databaseId = parseFullDatabaseId(node["fullDatabaseId"]);
+		const checked = await verifyNodeMembership(
+			n,
+			requester,
+			{ id: commentId, query: COMMENT_NODE_QUERY, typename: "PullRequestReviewComment", label: "comment" },
+			accountLabel,
+		);
+		if (!checked.ok) return checked;
+		const databaseId = parseFullDatabaseId(checked.node["fullDatabaseId"]);
 		if (databaseId === null) {
-			return {
-				ok: false,
-				result: writeFailure(n, "not_applied", `comment '${commentId}' is missing a valid fullDatabaseId`, { accountLabel }),
-			};
+			return precheckFail(n, `comment '${commentId}' is missing a valid fullDatabaseId`, accountLabel);
 		}
 		return { ok: true, databaseId };
 	}
 
 	const outcome = await requester.request(`repos/${encodeRepo(n.repo)}/pulls/comments/${commentId}`);
 	if (outcome.kind !== "response") {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", describePrecheckError(`comment ${commentId} check failed`, outcome, secret), {
-				accountLabel,
-				...(outcome.kind === "error" && outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
-			}),
-		};
+		return precheckFail(
+			n,
+			describePrecheckError(`comment ${commentId} check failed`, outcome),
+			accountLabel,
+			outcome.kind === "error" ? outcome.httpStatus : undefined,
+		);
 	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(outcome.body);
-	} catch {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", "comment membership check returned unparseable JSON", { accountLabel }),
-		};
+	const parsed = parseJsonObject(outcome.body);
+	if (!parsed.ok) {
+		if (parsed.kind === "syntax") {
+			return precheckFail(n, "comment membership check returned unparseable JSON", accountLabel);
+		}
+		return precheckFail(n, `comment ${commentId} response missing pull_request_url`, accountLabel);
 	}
-	if (!isRecord(parsed) || typeof parsed["pull_request_url"] !== "string") {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", `comment ${commentId} response missing pull_request_url`, { accountLabel }),
-		};
+	const prUrl = parsed.data["pull_request_url"];
+	if (typeof prUrl !== "string") {
+		return precheckFail(n, `comment ${commentId} response missing pull_request_url`, accountLabel);
 	}
-	const match = PULL_REQUEST_URL_RE.exec(parsed["pull_request_url"]);
+	const match = PULL_REQUEST_URL_RE.exec(prUrl);
 	if (!match) {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", `comment ${commentId} pull_request_url is unexpected`, { accountLabel }),
-		};
+		return precheckFail(n, `comment ${commentId} pull_request_url is unexpected`, accountLabel);
 	}
 	const actualRepo = match[1]!;
 	const actualPr = Number(match[2]!);
 	if (actualRepo.toLowerCase() !== n.repo.toLowerCase() || actualPr !== n.pr) {
-		return {
-			ok: false,
-			result: writeFailure(
-				n,
-				"not_applied",
-				`comment ${commentId} belongs to ${actualRepo}#${actualPr}, expected ${n.repo}#${n.pr}`,
-				{ accountLabel },
-			),
-		};
+		return precheckFail(
+			n,
+			`comment ${commentId} belongs to ${actualRepo}#${actualPr}, expected ${n.repo}#${n.pr}`,
+			accountLabel,
+		);
 	}
 	return { ok: true, databaseId: commentId };
 }
@@ -584,107 +579,60 @@ async function verifyThreadMembership(
 	n: NormalizedGhWrite,
 	requester: WriteApiRequester,
 	accountLabel: string,
-	secret?: string,
 ): Promise<{ ok: true; alreadyResolved: boolean } | { ok: false; result: GhWriteResult }> {
-	const threadId = n.threadId!;
-	const outcome = await requester.graphqlJson(THREAD_NODE_QUERY, { id: threadId });
-	if (outcome.kind !== "response") {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", describePrecheckError("thread membership check failed", outcome, secret), {
-				accountLabel,
-				...(outcome.kind === "error" && outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
-			}),
-		};
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(outcome.body);
-	} catch {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", "thread membership check returned unparseable JSON", { accountLabel }),
-		};
-	}
-	if (!isRecord(parsed)) {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", "thread membership check returned non-object JSON", { accountLabel }),
-		};
-	}
-	const data = isRecord(parsed["data"]) ? parsed["data"] : undefined;
-	const node = data && isRecord(data["node"]) ? data["node"] : undefined;
-	if (!node || node["__typename"] !== "PullRequestReviewThread") {
-		const gqlErr = extractGraphqlErrors(parsed);
-		return {
-			ok: false,
-			result: writeFailure(
-				n,
-				"not_applied",
-				gqlErr
-					? `thread '${threadId}' check failed: ${gqlErr}`
-					: `thread '${threadId}' is not a PullRequestReviewThread`,
-				{ accountLabel },
-			),
-		};
-	}
-	const pullRequest = isRecord(node["pullRequest"]) ? node["pullRequest"] : undefined;
-	const repository = pullRequest && isRecord(pullRequest["repository"]) ? pullRequest["repository"] : undefined;
-	const actualRepo = repository && typeof repository["nameWithOwner"] === "string" ? repository["nameWithOwner"] : undefined;
-	const actualPr = pullRequest && typeof pullRequest["number"] === "number" ? pullRequest["number"] : undefined;
-	if (!actualRepo || actualPr === undefined) {
-		return {
-			ok: false,
-			result: writeFailure(n, "not_applied", `thread '${threadId}' membership could not be verified`, { accountLabel }),
-		};
-	}
-	if (actualRepo.toLowerCase() !== n.repo.toLowerCase() || actualPr !== n.pr) {
-		return {
-			ok: false,
-			result: writeFailure(
-				n,
-				"not_applied",
-				`thread '${threadId}' belongs to ${actualRepo}#${actualPr}, expected ${n.repo}#${n.pr}`,
-				{ accountLabel },
-			),
-		};
-	}
-	return { ok: true, alreadyResolved: node["isResolved"] === true };
+	const checked = await verifyNodeMembership(
+		n,
+		requester,
+		{ id: n.threadId!, query: THREAD_NODE_QUERY, typename: "PullRequestReviewThread", label: "thread" },
+		accountLabel,
+	);
+	if (!checked.ok) return checked;
+	return { ok: true, alreadyResolved: checked.node["isResolved"] === true };
+}
+
+async function mutateAndReport(
+	n: NormalizedGhWrite,
+	requester: WriteApiRequester,
+	method: WriteHttpMethod,
+	endpoint: string,
+	body: Record<string, unknown>,
+	pickPayload: (data: Record<string, unknown>) => Record<string, unknown>,
+	accountLabel: string,
+): Promise<GhWriteResult> {
+	const outcome = await requester.mutate(method, endpoint, body);
+	if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel);
+	const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
+	if (!json.ok) return json.result;
+	return writeSuccess(n, "applied", pickPayload(json.data), accountLabel, outcome.httpStatus);
 }
 
 async function dispatchGhWrite(
 	n: NormalizedGhWrite,
 	requester: WriteApiRequester,
 	accountLabel: string,
-	secret?: string,
 ): Promise<GhWriteResult> {
 	const repoPath = encodeRepo(n.repo);
 
 	switch (n.action) {
 		case "reply": {
-			const checked = await verifyCommentMembership(n, requester, accountLabel, secret);
+			const checked = await verifyCommentMembership(n, requester, accountLabel);
 			if (!checked.ok) return checked.result;
-			const outcome = await requester.mutate("POST", `repos/${repoPath}/pulls/${n.pr}/comments`, {
-				body: n.body,
-				in_reply_to: checked.databaseId,
-			});
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					commentId: json.data["id"] ?? null,
-					nodeId: json.data["node_id"] ?? null,
-					url: json.data["html_url"] ?? null,
-				},
+				requester,
+				"POST",
+				`repos/${repoPath}/pulls/${n.pr}/comments`,
+				{ body: n.body, in_reply_to: checked.databaseId },
+				(data) => ({
+					commentId: data["id"] ?? null,
+					nodeId: data["node_id"] ?? null,
+					url: data["html_url"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "resolve": {
-			const checked = await verifyThreadMembership(n, requester, accountLabel, secret);
+			const checked = await verifyThreadMembership(n, requester, accountLabel);
 			if (!checked.ok) return checked.result;
 			if (checked.alreadyResolved) {
 				return writeSuccess(
@@ -695,12 +643,12 @@ async function dispatchGhWrite(
 				);
 			}
 			const outcome = await requester.graphqlJson(RESOLVE_THREAD_MUTATION, { threadId: n.threadId });
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
+			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel);
 			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
 			if (!json.ok) return json.result;
-			const data = isRecord(json.data["data"]) ? json.data["data"] : undefined;
-			const resolvePayload = data && isRecord(data["resolveReviewThread"]) ? data["resolveReviewThread"] : undefined;
-			const thread = resolvePayload && isRecord(resolvePayload["thread"]) ? resolvePayload["thread"] : undefined;
+			const data = isPlainObject(json.data["data"]) ? json.data["data"] : undefined;
+			const resolvePayload = data && isPlainObject(data["resolveReviewThread"]) ? data["resolveReviewThread"] : undefined;
+			const thread = resolvePayload && isPlainObject(resolvePayload["thread"]) ? resolvePayload["thread"] : undefined;
 			if (thread && typeof thread["id"] === "string") {
 				return writeSuccess(
 					n,
@@ -727,39 +675,33 @@ async function dispatchGhWrite(
 			const payload: Record<string, unknown> = { event: n.event };
 			if (n.body !== undefined) payload["body"] = n.body;
 			if (n.commitId !== undefined) payload["commit_id"] = n.commitId;
-			const outcome = await requester.mutate("POST", `repos/${repoPath}/pulls/${n.pr}/reviews`, payload);
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					reviewId: json.data["id"] ?? null,
-					state: json.data["state"] ?? null,
-					url: json.data["html_url"] ?? null,
-					submittedAt: json.data["submitted_at"] ?? null,
-				},
+				requester,
+				"POST",
+				`repos/${repoPath}/pulls/${n.pr}/reviews`,
+				payload,
+				(data) => ({
+					reviewId: data["id"] ?? null,
+					state: data["state"] ?? null,
+					url: data["html_url"] ?? null,
+					submittedAt: data["submitted_at"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "pr_comment": {
-			const outcome = await requester.mutate("POST", `repos/${repoPath}/issues/${n.pr}/comments`, {
-				body: n.body,
-			});
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					commentId: json.data["id"] ?? null,
-					url: json.data["html_url"] ?? null,
-				},
+				requester,
+				"POST",
+				`repos/${repoPath}/issues/${n.pr}/comments`,
+				{ body: n.body },
+				(data) => ({
+					commentId: data["id"] ?? null,
+					url: data["html_url"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "pr_edit": {
@@ -769,21 +711,19 @@ async function dispatchGhWrite(
 			if (n.state !== undefined) payload["state"] = n.state;
 			if (n.base !== undefined) payload["base"] = n.base;
 			if (n.maintainerCanModify !== undefined) payload["maintainer_can_modify"] = n.maintainerCanModify;
-			const outcome = await requester.mutate("PATCH", `repos/${repoPath}/pulls/${n.pr}`, payload);
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					pr: json.data["number"] ?? n.pr,
-					state: json.data["state"] ?? null,
-					title: json.data["title"] ?? null,
-					url: json.data["html_url"] ?? null,
-				},
+				requester,
+				"PATCH",
+				`repos/${repoPath}/pulls/${n.pr}`,
+				payload,
+				(data) => ({
+					pr: data["number"] ?? n.pr,
+					state: data["state"] ?? null,
+					title: data["title"] ?? null,
+					url: data["html_url"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "pr_create": {
@@ -795,21 +735,19 @@ async function dispatchGhWrite(
 			if (n.body !== undefined) payload["body"] = n.body;
 			if (n.draft !== undefined) payload["draft"] = n.draft;
 			if (n.maintainerCanModify !== undefined) payload["maintainer_can_modify"] = n.maintainerCanModify;
-			const outcome = await requester.mutate("POST", `repos/${repoPath}/pulls`, payload);
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					pr: json.data["number"] ?? null,
-					state: json.data["state"] ?? null,
-					draft: json.data["draft"] ?? null,
-					url: json.data["html_url"] ?? null,
-				},
+				requester,
+				"POST",
+				`repos/${repoPath}/pulls`,
+				payload,
+				(data) => ({
+					pr: data["number"] ?? null,
+					state: data["state"] ?? null,
+					draft: data["draft"] ?? null,
+					url: data["html_url"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "pr_merge": {
@@ -818,20 +756,18 @@ async function dispatchGhWrite(
 			if (n.sha !== undefined) payload["sha"] = n.sha;
 			if (n.commitTitle !== undefined) payload["commit_title"] = n.commitTitle;
 			if (n.commitMessage !== undefined) payload["commit_message"] = n.commitMessage;
-			const outcome = await requester.mutate("PUT", `repos/${repoPath}/pulls/${n.pr}/merge`, payload);
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
-			const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
-			if (!json.ok) return json.result;
-			return writeSuccess(
+			return await mutateAndReport(
 				n,
-				"applied",
-				{
-					merged: json.data["merged"] ?? null,
-					sha: json.data["sha"] ?? null,
-					message: json.data["message"] ?? null,
-				},
+				requester,
+				"PUT",
+				`repos/${repoPath}/pulls/${n.pr}/merge`,
+				payload,
+				(data) => ({
+					merged: data["merged"] ?? null,
+					sha: data["sha"] ?? null,
+					message: data["message"] ?? null,
+				}),
 				accountLabel,
-				outcome.httpStatus,
 			);
 		}
 		case "run_rerun": {
@@ -840,7 +776,7 @@ async function dispatchGhWrite(
 				: `repos/${repoPath}/actions/runs/${n.runId}/rerun`;
 			const body = n.enableDebugLogging !== undefined ? { enable_debug_logging: n.enableDebugLogging } : undefined;
 			const outcome = await requester.mutate("POST", endpoint, body);
-			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel, secret);
+			if (outcome.kind !== "response") return classifyMutationFailure(n, outcome, accountLabel);
 			if (outcome.body.trim().length > 0) {
 				const json = parseMutationJson(n, outcome.body, outcome.httpStatus, accountLabel);
 				if (!json.ok) return json.result;
@@ -860,6 +796,23 @@ async function dispatchGhWrite(
 	}
 }
 
+async function runWithDispatchGuard(
+	n: NormalizedGhWrite,
+	requester: WriteApiRequester,
+	accountLabel: string,
+): Promise<GhWriteResult> {
+	try {
+		return await dispatchGhWrite(n, requester, accountLabel);
+	} catch (err) {
+		return writeFailure(
+			n,
+			"unknown",
+			`${n.action} failed unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
+			{ accountLabel, verifyHint: verificationGuidance(n) },
+		);
+	}
+}
+
 export async function runGhWriteTool(
 	input: unknown,
 	cwd: string,
@@ -870,7 +823,7 @@ export async function runGhWriteTool(
 	try {
 		n = normalizeGhWrite(input);
 	} catch (err) {
-		const raw = isRecord(input) ? input["action"] : undefined;
+		const raw = isPlainObject(input) ? input["action"] : undefined;
 		const rawAction: GhWriteAction | "unknown" =
 			typeof raw === "string" && (GH_WRITE_ACTIONS as readonly string[]).includes(raw)
 				? (raw as GhWriteAction)
@@ -893,52 +846,33 @@ export async function runGhWriteTool(
 			const clock = deps?.clock ?? defaultClock;
 			const requester = deps?.requester ?? new GhApiRunner({ cwd, clock, signal });
 
-			if (n.account === undefined) {
-				try {
-					return await dispatchGhWrite(n, requester, "(active)");
-				} catch (err) {
-					return writeFailure(
-						n,
-						"unknown",
-						`${n.action} failed unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
-						{ accountLabel: "(active)", verifyHint: verificationGuidance(n) },
-					);
-				}
-			}
-
-			const resolved = await resolveAccountToken(requester, n.account);
-			if (!resolved.ok) {
-				return writeFailure(n, "not_applied", resolved.reason, { accountLabel: n.account });
-			}
-			const scopedRequester = requester.useEnv({ GH_TOKEN: resolved.token });
-			let result: GhWriteResult;
-			try {
-				result = await dispatchGhWrite(n, scopedRequester, resolved.login, resolved.token);
-			} catch (err) {
-				result = writeFailure(
-					n,
-					"unknown",
-					`${n.action} failed unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
-					{ accountLabel: resolved.login, verifyHint: verificationGuidance(n) },
-				);
-			}
-			return hideAccountToken(result, resolved.token, resolved.login);
+			return await withAccount(
+				requester,
+				n.account,
+				async (scopedRequester, accountLogin) => await runWithDispatchGuard(n, scopedRequester, accountLogin ?? "(active)"),
+				(reason) => writeFailure(n, "not_applied", reason, { accountLabel: n.account! }),
+			);
 		},
 		() => writeFailure(n, "not_applied", "cancelled while queued before dispatch"),
 	);
 }
 
+function optStr(obj: Record<string, unknown>, key: string): string | undefined {
+	const value = obj[key];
+	return typeof value === "string" ? value : undefined;
+}
+
 export function ghWriteCallLine(args: unknown, theme: Theme): string {
 	const title = toolTitle("gh_write", theme);
-	if (!isRecord(args)) return title;
-	const action = typeof args["action"] === "string" ? args["action"] : undefined;
-	const repo = typeof args["repo"] === "string" ? args["repo"] : undefined;
+	if (!isPlainObject(args)) return title;
+	const action = optStr(args, "action");
+	const repo = optStr(args, "repo");
 	const pr = typeof args["pr"] === "number" ? args["pr"] : undefined;
 	const runId = args["run_id"] !== undefined ? String(args["run_id"]) : undefined;
-	const head = typeof args["head"] === "string" ? args["head"] : undefined;
-	const base = typeof args["base"] === "string" ? args["base"] : undefined;
-	const event = typeof args["event"] === "string" ? args["event"] : undefined;
-	const account = typeof args["account"] === "string" ? args["account"] : undefined;
+	const head = optStr(args, "head");
+	const base = optStr(args, "base");
+	const event = optStr(args, "event");
+	const account = optStr(args, "account");
 	const failedOnly = args["failed_only"] === true;
 
 	const tokens: string[] = [];
