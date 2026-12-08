@@ -9,9 +9,10 @@
  * This module is pure (no pi imports) so the argv layout can be unit-tested
  * directly; spawn.ts consumes `ValidInvocation.argv` as a cross-step contract.
  *
- * Final argv layouts emitted here (step 3's spawn.ts is a pure exec layer):
+ * Final argv layouts emitted here (spawn.ts is a pure exec layer):
  *   diff/log/show: [...GLOBAL_OPTIONS, <sub>, ...DIFF_LOG_SHOW_OPTIONS, ...args]
  *   status:        [...GLOBAL_OPTIONS, "status", "--porcelain", ...statusFlags]
+ *   rev-list/etc:  [...GLOBAL_OPTIONS, <sub>, ...args]
  */
 
 export const SUBCOMMANDS = [
@@ -35,7 +36,16 @@ type CoreSubcommand = "diff" | "log" | "show" | "status" | "rev-list";
 
 export const REMOTE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 const CONFIG_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(\.[^\s\u0000-\u001F]+)?$/;
-const SORT_KEY_RE = /^-?[a-z][a-z:-]*$/;
+const ALLOWED_SORT_KEYS = new Set([
+	"refname",
+	"committerdate",
+	"creatordate",
+	"authordate",
+	"taggerdate",
+	"version:refname",
+	"objectname",
+	"upstream",
+]);
 
 /**
  * Injected global options, prepended for every subcommand (never
@@ -646,8 +656,9 @@ function checkRevAttachedFlag(token: string): string | null | undefined {
 		}
 	}
 	if (token.startsWith("--sort=")) {
-		const key = token.slice("--sort=".length);
-		return SORT_KEY_RE.test(key) ? null : `flag --sort requires a valid sort key, got '${key}'`;
+		const raw = token.slice("--sort=".length);
+		const key = raw.startsWith("-") ? raw.slice(1) : raw;
+		return ALLOWED_SORT_KEYS.has(key) ? null : `flag --sort requires an allowlisted sort key, got '${raw}'`;
 	}
 	return undefined;
 }
@@ -740,13 +751,21 @@ function validateSimple(
 
 	// branch or tag (read-only forms only)
 	const hasListFlag = args.includes("--list") || args.includes("-l");
-	for (const token of args) {
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
 		if (token.startsWith("-")) {
 			const isAllowed = subcommand === "branch" ? BRANCH_LIST_FLAGS.has(token) : token === "-l" || token === "--list";
 			if (isAllowed) continue;
 			const attachedErr = checkRevAttachedFlag(token);
 			if (attachedErr !== undefined) {
 				if (attachedErr !== null) return { ok: false, reason: attachedErr };
+				if (REV_ATTACHED_FLAGS.includes(token)) {
+					const next = args[i + 1];
+					if (next !== undefined && !next.startsWith("-")) {
+						if (!isValidRev(next)) return { ok: false, reason: `flag ${token} requires a valid rev, got '${next}'` };
+						i += 1;
+					}
+				}
 				continue;
 			}
 			return { ok: false, reason: `unknown or mutating flag '${token}' for git ${subcommand}` };

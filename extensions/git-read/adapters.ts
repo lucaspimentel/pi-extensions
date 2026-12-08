@@ -1,5 +1,6 @@
 /** Pure input normalization, argv construction, and Guard adapters for git_read and git_write. */
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../fs/adapters.ts";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
 import { isValidRev, normalizeInvocation, REMOTE_NAME_RE, type RawInvocation } from "./validate.ts";
@@ -20,9 +21,14 @@ export function gitReadAdapter(input: unknown, cwd: string): StructuredCall {
 	const norm = normalizeInvocation(raw);
 	const subcommand = norm.ok ? norm.subcommand : "invalid";
 	const args = norm.ok ? norm.args : (raw.args ?? []);
+	const effects: StructuredEffect[] = [{ kind: "local-read", path: repoCwd, subject: `${subcommand}:${repoCwd}` }];
+	if (subcommand === "config" && args.includes("--global")) {
+		const globalCfg = join(homedir(), ".gitconfig");
+		effects.push({ kind: "local-read", path: globalCfg, subject: `config:${globalCfg}` });
+	}
 	return {
 		identity: JSON.stringify({ subcommand, args, cwd: repoCwd }),
-		effects: [{ kind: "local-read", path: repoCwd, subject: `${subcommand}:${repoCwd}` }],
+		effects,
 	};
 }
 
@@ -470,16 +476,38 @@ export function buildGitWriteArgv(n: NormalizedGitWrite): string[] {
 	}
 }
 
+function writeSubjectLabel(n: NormalizedGitWrite): string {
+	switch (n.action) {
+		case "commit":
+			return n.amend ? "commit-amend" : "commit";
+		case "stash":
+			return `stash-${n.operation}`;
+		case "restore":
+			return n.staged ? "restore-staged" : "restore";
+		case "branch":
+			return n.force ? `branch-${n.operation}-force` : `branch-${n.operation}`;
+		case "worktree_remove":
+			return n.force ? "worktree_remove-force" : "worktree_remove";
+		default:
+			return n.action;
+	}
+}
+
 export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 	const n = normalizeGitWrite(input, cwd);
 	const c = n.cwd;
-	const label = (n.action === "branch" || n.action === "worktree_remove") && n.force ? `${n.action}-force` : n.action;
+	const label = writeSubjectLabel(n);
 	const effects: StructuredEffect[] = [{ kind: "local-write", path: c, subject: `${label}:${c}` }];
 	if (n.action === "push") {
 		const kind = n.forceWithLease ? "push-force-with-lease" : "push";
 		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}` });
 	} else if (n.action === "worktree_add" || n.action === "worktree_remove") {
 		effects.push({ kind: "local-write", path: n.path, subject: `${label}:target:${n.path}` });
+	} else if ((n.action === "stage" && !n.all) || n.action === "restore" || n.action === "rm") {
+		for (const p of n.paths) {
+			const target = resolve(c, p);
+			effects.push({ kind: "local-write", path: target, subject: `${label}:${target}` });
+		}
 	}
 	return { identity: JSON.stringify(n), effects };
 }

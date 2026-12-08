@@ -32,6 +32,10 @@ export interface BoundedExecOptions {
 	timeoutMs?: number;
 	/** Combined stdout+stderr bytes retained; defaults to OUTPUT_CAP. */
 	maxBytes?: number;
+	/** Optional AbortSignal to terminate the child on cancellation. */
+	signal?: AbortSignal;
+	/** Run child in its own process group and kill the group on timeout/abort. */
+	detached?: boolean;
 }
 
 type SpawnFunction = typeof spawn;
@@ -74,6 +78,8 @@ export function boundedExec(
 ): Promise<ExecOutcome> {
 	const maxBytes = options.maxBytes ?? OUTPUT_CAP;
 	const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
+	const detached = options.detached === true;
+	const signal = options.signal;
 	return new Promise((resolvePromise) => {
 		const spawnFn = spawnOverride ?? spawn;
 		let child: ReturnType<typeof spawn>;
@@ -84,6 +90,7 @@ export function boundedExec(
 				stdio: ["ignore", "pipe", "pipe"],
 				env,
 				windowsHide: true,
+				...(detached ? { detached: true } : {}),
 			});
 		} catch (err) {
 			resolvePromise({
@@ -124,34 +131,49 @@ export function boundedExec(
 		child.stdout?.on("data", drainInto(retainedStdout));
 		child.stderr?.on("data", drainInto(retainedStderr));
 
-		let timedOut = false;
-		let escalationTimer: NodeJS.Timeout | undefined;
-		const timeoutTimer = setTimeout(() => {
-			timedOut = true;
+		const sendSignal = (sig: NodeJS.Signals): void => {
+			if (detached && typeof child.pid === "number" && child.pid > 0) {
+				try {
+					process.kill(-child.pid, sig);
+					return;
+				} catch {
+					// Fall back to direct child kill if the group already exited or is unsupported.
+				}
+			}
 			try {
-				child.kill("SIGTERM");
+				child.kill(sig);
 			} catch {
 				// ESRCH if the child already exited; nothing to do.
 			}
-			escalationTimer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// ESRCH tolerated for the same reason.
-				}
-			}, KILL_ESCALATION_MS);
-		}, timeoutMs);
+		};
+
+		let timedOut = false;
+		let escalationTimer: NodeJS.Timeout | undefined;
+		const triggerKill = (isTimeout: boolean): void => {
+			if (isTimeout) timedOut = true;
+			sendSignal("SIGTERM");
+			if (escalationTimer === undefined) {
+				escalationTimer = setTimeout(() => {
+					sendSignal("SIGKILL");
+				}, KILL_ESCALATION_MS);
+			}
+		};
+		const timeoutTimer = setTimeout(() => triggerKill(true), timeoutMs);
+		const onAbort = (): void => triggerKill(false);
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
 
 		// `error` and `close` can both fire (e.g. after a kill); resolve once.
 		let settled = false;
-		const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: string): void => {
+		const finish = (code: number | null, exitSignal: NodeJS.Signals | null, spawnError?: string): void => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timeoutTimer);
 			if (escalationTimer !== undefined) clearTimeout(escalationTimer);
+			signal?.removeEventListener("abort", onAbort);
 			resolvePromise({
 				code,
-				signal,
+				signal: exitSignal,
 				...(spawnError !== undefined ? { spawnError } : {}),
 				timedOut,
 				stdout: Buffer.concat(retainedStdout).toString("utf8"),

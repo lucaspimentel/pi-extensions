@@ -151,7 +151,11 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 					checked.argv,
 					repoCwd,
 					gitReadStdoutTransform(normalized.subcommand, checked.argv),
-					{ userConfig: normalized.subcommand === "config" },
+					{
+						userConfig: normalized.subcommand === "config",
+						checkToplevel: (toplevel) =>
+							toplevel !== repoCwd ? readRefusal(toplevel, grant?.policy ?? null, { allowDangling: true }) : null,
+					},
 				);
 				return {
 					content: [{ type: "text", text: result.text }],

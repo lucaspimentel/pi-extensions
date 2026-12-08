@@ -1,9 +1,12 @@
 /** Guard-enforced git_write tool, bundled inside extensions/git-read/. */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { resolve } from "node:path";
 import { Type } from "typebox";
-import { isCwdOrAncestorOrRoot, pathExistsLstat, writeRefusal } from "../fs/safety.ts";
+import { isCwdOrAncestorOrRoot, pathExistsLstat, readRefusal, writeRefusal } from "../fs/safety.ts";
 import type { PolicyState } from "../guard/policy/decision.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
+import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
 import { buildGitWriteArgv, normalizeGitWrite, type GitWriteAction, type NormalizedGitWrite } from "./adapters.ts";
 import { runGitWrite } from "./spawn.ts";
 
@@ -102,7 +105,7 @@ function writeError(action: GitWriteAction | "unknown", reason: string) {
 	};
 }
 
-async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: string) {
+async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: string, signal?: AbortSignal) {
 	let n: NormalizedGitWrite;
 	try {
 		n = normalizeGitWrite(input, cwd);
@@ -122,14 +125,27 @@ async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: 
 		if (targetRefusal) return writeError(n.action, targetRefusal);
 		if (pathExistsLstat(n.path)) return writeError(n.action, `destination exists: ${n.path}`);
 	} else if (n.action === "worktree_remove") {
-		if (isCwdOrAncestorOrRoot(n.path, policy?.cwd ?? cwd)) {
+		if (isCwdOrAncestorOrRoot(n.path, policy?.cwd ?? cwd) || isCwdOrAncestorOrRoot(n.path, n.cwd)) {
 			return writeError(n.action, `refusing to remove current working directory or ancestor (${n.path})`);
 		}
 		const targetRefusal = writeRefusal(n.path, policy);
 		if (targetRefusal) return writeError(n.action, targetRefusal);
+	} else if ((n.action === "stage" && !n.all) || n.action === "restore" || n.action === "rm") {
+		for (const p of n.paths) {
+			const target = resolve(n.cwd, p);
+			const refusal = writeRefusal(target, policy);
+			if (refusal) return writeError(n.action, refusal);
+			if (n.action === "stage") {
+				const maskErr = readRefusal(target, policy, { allowDangling: true });
+				if (maskErr) return writeError(n.action, maskErr);
+			}
+		}
 	}
 
-	const result = await runGitWrite(buildGitWriteArgv(n), n.cwd);
+	const result = await runGitWrite(buildGitWriteArgv(n), n.cwd, {
+		signal,
+		checkToplevel: (toplevel) => (toplevel !== n.cwd ? writeRefusal(toplevel, policy) : null),
+	});
 	return {
 		content: [{ type: "text" as const, text: result.text }],
 		details: {
@@ -141,6 +157,30 @@ async function runGitWriteTool(input: unknown, policy: PolicyState | null, cwd: 
 		} satisfies GitWriteDetails,
 		...(result.ok ? {} : { isError: true as const }),
 	};
+}
+
+function gitWriteCallLine(args: unknown, theme: Theme): string {
+	const title = toolTitle("git_write", theme);
+	if (!args || typeof args !== "object" || Array.isArray(args)) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const rec = args as Record<string, unknown>;
+	const action = typeof rec.action === "string" && rec.action !== "" ? rec.action : undefined;
+	if (!action) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const parts: string[] = [];
+	if (typeof rec.operation === "string" && rec.operation !== "") parts.push(rec.operation);
+	if (typeof rec.remote === "string" && rec.remote !== "") parts.push(rec.remote);
+	if (typeof rec.ref === "string" && rec.ref !== "") parts.push(rec.ref);
+	if (typeof rec.branch === "string" && rec.branch !== "") parts.push(rec.branch);
+	if (typeof rec.upstream === "string" && rec.upstream !== "") parts.push(rec.upstream);
+	if (typeof rec.path === "string" && rec.path !== "") parts.push(rec.path);
+	if (Array.isArray(rec.paths)) {
+		const paths = rec.paths.filter((p): p is string => typeof p === "string");
+		if (paths.length > 0) parts.push(...paths);
+	}
+	if (rec.all === true) parts.push("--all");
+	if (typeof rec.message === "string" && rec.message !== "") parts.push(rec.message);
+	const summary = joinCallArgs(parts);
+	const op = theme.fg("accent", action);
+	return summary === "" ? `${title} ${op}` : `${title} ${op} ${theme.fg("toolOutput", summary)}`;
 }
 
 export function registerGitWrite(pi: ExtensionAPI): void {
@@ -155,9 +195,17 @@ export function registerGitWrite(pi: ExtensionAPI): void {
 			"Use git_write instead of git add/commit/push/rebase/fetch/pull/stash/restore/rm/switch/branch/worktree in a shell; pass cwd instead of cd; remotes are configured names; push never forces, use forceWithLease; force only applies to branch delete and worktree_remove.",
 		],
 		parameters: gitWriteParams,
+		renderCall(args, theme, context) {
+			if (context?.expanded === true) {
+				const title = toolTitle("git_write", theme);
+				const body = expandedArgs(args, theme, ["action"]);
+				return new Text(body === undefined ? title : `${title}\n${body}`, 0, 0);
+			}
+			return new Text(gitWriteCallLine(args, theme), 0, 0);
+		},
 		async execute(id, params, signal, _onUpdate, ctx) {
 			return executeStructured(pi, "git_write", id, params, ctx, signal, async (snapshot, grant) =>
-				runGitWriteTool(snapshot, grant?.policy ?? null, ctx.cwd),
+				runGitWriteTool(snapshot, grant?.policy ?? null, ctx.cwd, signal),
 			);
 		},
 	});

@@ -107,8 +107,27 @@ test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and reso
 		{ kind: "local-read", path: join(homedir(), "other"), subject: `status:${join(homedir(), "other")}` },
 	]);
 
+	assert.deepEqual(gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd).effects, [
+		{ kind: "local-read", path: cwd, subject: `config:${cwd}` },
+		{ kind: "local-read", path: join(homedir(), ".gitconfig"), subject: `config:${join(homedir(), ".gitconfig")}` },
+	]);
+
 	assert.deepEqual(gitWriteAdapter({ action: "stage", all: true }, cwd).effects, [
 		{ kind: "local-write", path: cwd, subject: `stage:${cwd}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "stage", paths: ["a.ts"] }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `stage:${cwd}` },
+		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `stage:${resolve(cwd, "a.ts")}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "commit", message: "m", amend: true }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `commit-amend:${cwd}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "stash", operation: "drop" }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `stash-drop:${cwd}` },
+	]);
+	assert.deepEqual(gitWriteAdapter({ action: "restore", paths: ["a.ts"], staged: true }, cwd).effects, [
+		{ kind: "local-write", path: cwd, subject: `restore-staged:${cwd}` },
+		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `restore-staged:${resolve(cwd, "a.ts")}` },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd).effects, [
 		{ kind: "local-write", path: cwd, subject: `push:${cwd}` },
@@ -136,11 +155,11 @@ test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and reso
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old" }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch:${cwd}` }],
+		[{ kind: "local-write", path: cwd, subject: `branch-delete:${cwd}` }],
 	);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old", force: true }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch-force:${cwd}` }],
+		[{ kind: "local-write", path: cwd, subject: `branch-delete-force:${cwd}` }],
 	);
 });
 
@@ -223,6 +242,7 @@ test("buildWriteEnv strips dangerous vars, keeps global config, and disables pro
 		assert.equal(env.GIT_TERMINAL_PROMPT, "0");
 		assert.equal(env.GIT_PAGER, "cat");
 		assert.equal(env.GIT_EDITOR, "true");
+		assert.equal(env.SSH_ASKPASS_REQUIRE, "never");
 	} finally {
 		for (const [k, v] of Object.entries(old)) {
 			if (v === undefined) delete process.env[k];
@@ -303,12 +323,30 @@ test("git_write integration: stage, commit, headless deny, push, symlink escape,
 		assert.ok(!cfg.content[0].text.includes("credential.helper"));
 		assert.ok(cfg.content[0].text.includes("https://<redacted>@example.com/r.git"));
 
+		// Protected path on restore/rm (AGENTS.md, .pi/guard.json) and masked path on stage (.env)
+		writeFileSync(join(cwd, "AGENTS.md"), "rules\n");
+		writeFileSync(join(cwd, ".env"), "SECRET=1\n");
+		answers.push("Allow once");
+		const restoreProtected = await run("git_write", { action: "restore", paths: ["AGENTS.md"] });
+		assert.equal(restoreProtected.isError, true);
+		assert.match(restoreProtected.content[0].text, /resolves to a protected path/);
+		answers.push("Allow once");
+		const rmProtected = await run("git_write", { action: "rm", paths: [".pi/guard.json"] });
+		assert.equal(rmProtected.isError, true);
+		assert.match(rmProtected.content[0].text, /resolves to a protected path/);
+		answers.push("Allow once");
+		const stageMasked = await run("git_write", { action: "stage", paths: [".env"] });
+		assert.equal(stageMasked.isError, true);
+		assert.match(stageMasked.content[0].text, /resolves to a secret-masked path/);
+
 		// git_read config --global --show-scope --show-origin works and still drops blocked keys
 		execFileSync("git", ["config", "--global", "credential.helper", "store"], { cwd });
 		execFileSync("git", ["config", "--global", "http.extraHeader", "Authorization: secret"], { cwd });
+		answers.push("Allow once");
 		const globalGet = await run("git_read", { subcommand: "config", args: ["--global", "--get", "user.name"] });
 		assert.equal(globalGet.isError, undefined);
 		assert.equal(globalGet.content[0].text.trim(), "Test User");
+		answers.push("Allow once");
 		const globalList = await run("git_read", { subcommand: "config", args: ["--show-scope", "--show-origin", "--global", "--list"] });
 		assert.equal(globalList.isError, undefined);
 		assert.match(globalList.content[0].text, /^global\tfile:[^\n]+\tuser\.name=Test User/m);

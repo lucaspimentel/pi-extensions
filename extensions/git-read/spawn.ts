@@ -95,13 +95,13 @@ export function buildChildEnv(options: { userConfig?: boolean } = {}): Record<st
 	return env;
 }
 
-/** Runs the read command's worktree gate; the design's single failure message. */
-async function worktreeCheckPassed(cwd: string): Promise<boolean> {
+/** Runs the worktree gate; returns the resolved toplevel or null on failure. */
+async function worktreeToplevel(cwd: string): Promise<string | null> {
 	const outcome = await boundedExec("git", [...GLOBAL_OPTIONS, "rev-parse", "--show-toplevel"], buildChildEnv(), cwd);
-	if (outcome.spawnError !== undefined || outcome.timedOut || outcome.code !== 0) return false;
+	if (outcome.spawnError !== undefined || outcome.timedOut || outcome.code !== 0) return null;
 	const toplevel = outcome.stdout.trim();
-	if (toplevel.length === 0) return false;
-	return cwdInsideToplevel(cwd, toplevel);
+	if (toplevel.length === 0) return null;
+	return cwdInsideToplevel(cwd, toplevel) ? toplevel : null;
 }
 
 /**
@@ -113,10 +113,10 @@ export async function runGit(
 	argv: readonly string[],
 	cwd: string,
 	transformStdout?: (stdout: string) => string,
-	options?: { userConfig?: boolean },
+	options?: { userConfig?: boolean; checkToplevel?: (toplevel: string) => string | null },
 ): Promise<GitRunResult> {
-	const gatePassed = await worktreeCheckPassed(cwd);
-	if (!gatePassed) {
+	const toplevel = await worktreeToplevel(cwd);
+	if (toplevel === null) {
 		return {
 			ok: false,
 			text: "git_read: not inside a git worktree",
@@ -124,6 +124,17 @@ export async function runGit(
 			timedOut: false,
 			truncated: false,
 			failureReason: "not inside a git worktree",
+		};
+	}
+	const toplevelRefusal = options?.checkToplevel?.(toplevel) ?? null;
+	if (toplevelRefusal !== null) {
+		return {
+			ok: false,
+			text: `git_read: ${toplevelRefusal}`,
+			exitCode: null,
+			timedOut: false,
+			truncated: false,
+			failureReason: toplevelRefusal,
 		};
 	}
 
@@ -169,6 +180,7 @@ export const WRITE_INJECTED_ENV = {
 	GIT_EDITOR: "true",
 	GIT_SEQUENCE_EDITOR: "true",
 	GIT_MERGE_AUTOEDIT: "no",
+	SSH_ASKPASS_REQUIRE: "never",
 } as const;
 
 export const WRITE_TIMEOUT_MS = 120_000;
@@ -180,9 +192,13 @@ export function buildWriteEnv(): Record<string, string | undefined> {
 	return env;
 }
 
-export async function runGitWrite(argv: readonly string[], cwd: string): Promise<GitRunResult> {
-	const gatePassed = await worktreeCheckPassed(cwd);
-	if (!gatePassed) {
+export async function runGitWrite(
+	argv: readonly string[],
+	cwd: string,
+	options?: { signal?: AbortSignal; checkToplevel?: (toplevel: string) => string | null },
+): Promise<GitRunResult> {
+	const toplevel = await worktreeToplevel(cwd);
+	if (toplevel === null) {
 		return {
 			ok: false,
 			text: "git_write: not inside a git worktree",
@@ -192,8 +208,23 @@ export async function runGitWrite(argv: readonly string[], cwd: string): Promise
 			failureReason: "not inside a git worktree",
 		};
 	}
+	const toplevelRefusal = options?.checkToplevel?.(toplevel) ?? null;
+	if (toplevelRefusal !== null) {
+		return {
+			ok: false,
+			text: `git_write: ${toplevelRefusal}`,
+			exitCode: null,
+			timedOut: false,
+			truncated: false,
+			failureReason: toplevelRefusal,
+		};
+	}
 
-	const outcome = await boundedExec("git", argv, buildWriteEnv(), cwd, { timeoutMs: WRITE_TIMEOUT_MS });
+	const outcome = await boundedExec("git", argv, buildWriteEnv(), cwd, {
+		timeoutMs: WRITE_TIMEOUT_MS,
+		signal: options?.signal,
+		detached: process.platform !== "win32",
+	});
 	const stdout = redactUrlCredentials(outcome.stdout);
 	const stderr = redactUrlCredentials(outcome.stderr);
 
