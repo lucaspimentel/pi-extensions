@@ -24,28 +24,31 @@ see the decision log), plus changes to `extensions/subagent/`. The standalone
 removed outright (see the decision log).
 Breaking changes are acceptable.
 
-## Structured-tool foundation settlement (2026-12-03; revised 2026-12-04)
+## Structured-tool foundation settlement (2026-12-03; revised 2026-12-07)
 
 This is Step 1 of the shell-reduction workstream, distinct from the historical
-steps above. The foundation exists, but the execution-boundary, persistence,
-and audit work described below is in progress; it is not a claim that those
-blockers have landed. The production adapter registry remains empty. Existing
-write/edit, shell and unrelated tools retain their established routes; test
-adapters are not production tools.
+steps above. `STRUCTURED_ADAPTERS` now enrolls `fs_list` and `fs_manage`
+(`extensions/fs/`). Existing `write`/`edit`, shell, and unrelated tools retain
+their established routes.
 
 The approved enforcement boundary is cooperative: an enrolled tool must invoke
-Guard inside its own `execute`, authorize a private snapshot, and execute that
-same snapshot. A hook-time check cannot bind arguments against mutation by later
-Pi `tool_call` handlers. Missing or invalid authorization fails closed; enrolling
-a tool requires its own integration and review, not merely a registry entry.
+Guard inside its own `execute`, authorize a private snapshot, receive the
+authorized `StructuredGrant` (`PolicyState`), and execute that same snapshot
+synchronously with its own filesystem safeguards. A hook-time check cannot bind
+arguments against mutation by later Pi `tool_call` handlers. Missing or invalid
+authorization fails closed; enrolling a tool requires its own integration and
+review, not merely a registry entry.
 
 A registered adapter validates input and returns a stable execution identity and
 nonempty complete effects. Each effect has an adapter-defined subject and a
 read, write, or remote-write kind. Deny beats ask beats allow; each effect also
-passes the existing independent profile and path gates. An allow never overrides
-an independent safety prompt or denial. Invalid `toolRules` or unavailable
-runtime fail closed for enrolled tools. Classifier cells prompt rather than
-classifying structured inputs without an operation-aware contract.
+passes the existing independent profile and path gates. Safe `local-read`
+effects (`decideLocalRead` returning `"allow"`) auto-allow unless a `deny` or
+`ask` rule matches; `local-write` and `remote-write` effects require a matching
+`allow` rule or approval. An allow never overrides an independent safety prompt
+or denial. Invalid `toolRules` or unavailable runtime fail closed for enrolled
+tools. Classifier cells prompt rather than classifying structured inputs without
+an operation-aware contract.
 
 Approval covers the entire displayed call. Exact per-effect saves apply to those
 subjects even in future combinations, and their preview says so. A remote-write
@@ -1548,6 +1551,7 @@ Deliverable: one custom session entry per interactive prompt and per refusal.
 | Gondolin writable workspace copy, workstream 1 (2026-12-02) | The opt-in Gondolin `bash` mount is no longer always read-only. `bashWorkspaceMode` resolves this backend itself instead of reusing `effectiveWorkspaceMode`: a locked session keeps `ro`, `yolo`/`unrestricted` keep `none`, a write-denied child keeps `ro`, and every other profile gets `overlay`, which `executeGondolinBash` mounts writable by passing a bare `RealFSProvider(stagedDir)` rather than `new ReadonlyProvider(new RealFSProvider(stagedDir))`. `overlay` is the honest mode because the mount is a fresh per-call copy: writes succeed inside `/tmp/workspace` and are discarded with the copy, so they never reach the checkout, which is the bwrap overlay argument at `runtime.ts:257` and the reason the host-side boundary audit stays skipped for this backend. `effectiveWorkspaceMode` is deliberately unchanged (its reduced-mode degradation exists because a reduced bwrap run has no launcher to mount overlayfs, which does not apply to a provider over a copy). Provider selection fails closed in `createGondolinWorkspaceProvider` (`gondolin-run.ts`): only an explicit `overlay` skips the read-only wrapper, and an omitted mode is `ro`. Guest-visible text follows the mount in the same change: `SHELL_GONDOLIN_FAILURE_HINT` describes the writable copy, `SHELL_GONDOLIN_READ_ONLY_FAILURE_HINT` covers a locked or write-denied session, and `sandboxBoundaryText`, `bashToolDescription`, the staging notice, the `mode-line.ts` clauses, the `detect.ts` diagnostic, and the README tables were updated to match. Two behaviors are carried forward rather than rediscovered: `..` after a symlink component is collapsed lexically (in-root, non-POSIX), and a guest can plant host-pointing symlinks inside the copy, so anything that later walks or copies it must resolve with nofollow semantics. Suites: `tests/guard-gondolin.test.mts` (mode matrix, provider selection, staging notice, planted-symlink disposal), `tests/guard-mode-line.test.mts` (the child invariant across both backends, plus the gondolin mode matrix), and `tests/guard-gondolin-provider.test.mts` (provider containment probes: every traversal form across the mutating and reading calls, escaping symlink targets and names, hardlinks and reads outside the root, whole-tree canaries before and after disposal; self-skips without the optional dependency). Evidence and remaining open items: `docs/gondolin-design.md`, workstream 1. |
 | Gondolin backend switch in the user guard config (2026-12-02) | The opt-in macOS VM backend is no longer enabled by an env var alone. The user-scope `guard.json` now takes the top-level boolean `"gondolin": true`, resolved by `mergeConfig` from the user file only (like the classifier pin, so a checkout cannot choose the sandbox backend) and named by `leftoverUserOnlyProjectKeys` when a project file sets it, which drives the same once-per-session warning. `PI_GUARD_GONDOLIN=1` still enables the backend on its own for one-off runs and CI: `detectSandboxMode` takes a `gondolinEnabled` option and ORs it with the variable. Because the switch is now an input to detection, the resolved value is part of the detection cache key (`cachedDetectionValid`), and `/guard reload` plus `applyClassifierConfigChange` load the config before detecting, so flipping the key changes the active backend in a running session with no restart. The unopted Darwin arm64 diagnostic names both switches, and the missing-guest-image diagnostic does too. Tests: `tests/guard-policy.test.mts` (default, user-only resolution, invalid-value warning, leftover keys) and `tests/guard-gondolin.test.mts` (detection from the switch and from the variable, the cache-key rule, the new diagnostic). |
 | Host-shell expansion note in the `host_bash` description (2026-12-07) | Trigger: verified policy evaluation (`d=...; grep ... "$d/..."` under `default` prompts with `allow rule 'HostBash(grep *)' cannot authorize active shell expansion` while the literal-path command is allowed; `echo "$d"` prompts too). Fix: `HOST_SHELL_EXPANSION_NOTE` in `extensions/guard/tools/shell.ts` appended after `Subject to HostBash rules and guard profile.`, gated by `SandboxPaths.hostShellPrompts` filled from `hostShellCell(rt.policy.profile) === "prompt"` in `sandboxPaths()` (`extensions/guard/index.ts`, active in `default` and `allow-edits` only). `promptGuidelines` is registration-time and cannot be profile-gated, so no guideline bullet was added; the static pre-runtime fallback omits the note. Known limit: `prepareLoadout` re-runs when the active tool set changes, not on every request, so a mid-session profile switch can leave the note stale until the next loadout application (matching `bashReadOnlyReason`). Excluded: a call-time tool-result advisory (record-only policy) and statically resolving literal assignments (revisit candidates if the rate does not move). Suites: `tests/guard-shell-hints.test.mts` (note text, placement, gating, static fallback) and `tests/guard-harness.test.mts` (profile gating through `prepareLoadout`). Baseline measurement: not collected (`duckdb` absent on this host). |
+| Step 2 Increment A: `fs_list` and `fs_manage` structured enrollment (2026-12-07) | Enrolled `fs_list` (`ls`, `stat`, `wc`) and `fs_manage` (`mkdir`, `move`, `copy`, `remove`, `chmod`, `ln`) in `STRUCTURED_ADAPTERS` and `BUILTIN_CLASSES` (`extensions/fs/`). `executeStructured` now hands off `StructuredGrant` (`PolicyState`) from `enforceStructured` so synchronous execution-time checks (`extensions/fs/safety.ts`: `realpathSync`, `realExistingPrefix`, `maskedReadPathReason`, `makeIsProtectedPath`, `isCwdOrAncestorOrRoot`) use the authorized policy and session read roots. `decideStructuredCall` auto-allows safe in-root `local-read` effects unless `toolRules.deny` or `toolRules.ask` matches, while `local-write` still requires a matching `allow` rule or once approval. `fs_list` is added alongside `ls` in read-only subagent tool lists and `JUDGE_TOOL_NAMES`. Suites: `tests/fs-tools.test.mts`, `tests/guard-tool-rules.test.mts`, `tests/guard-structured-hook.test.mts`, `tests/guard-classes.test.mts`, `tests/subagent-panels.test.mts`, `tests/subagent-tool.test.mts`. |
 
 The Gondolin Python probe and snapshot helper use isolated mode (`-I`) to ignore
 `PYTHON*` environment variables and user site packages. Snapshot staging excludes

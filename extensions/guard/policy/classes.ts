@@ -78,6 +78,8 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	grep: "local-read",
 	find: "local-read",
 	ls: "local-read",
+	// Authorized per effect at execute (policy/structured.ts); listed here for classification consumers.
+	fs_list: "local-read",
 	fffind: "local-read",
 	ffgrep: "local-read",
 	// Reads repo data through the allowlisted read-only git spawn
@@ -96,6 +98,8 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	// every profile except research (no path to contain).
 	write: "local-write",
 	edit: "local-write",
+	// Authorized per effect at execute (policy/structured.ts); listed here for classification consumers.
+	fs_manage: "local-write",
 	memory_write: "local-write",
 	memory_forget: "local-write",
 	memory_restore: "local-write",

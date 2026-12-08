@@ -21,24 +21,35 @@ the live guard implementations.
 ## Structured-tool rule foundation
 
 Guard has an opt-in adapter and effect authorization path for structured tools.
-The production adapter registry is **empty**: `toolRules` do not enforce or
-change permissions for any current tool, including `write`, `edit`, or remote
-writes. Test adapters exercise the foundation only; they do not establish the
-schemas or execution safety of future tools.
+`STRUCTURED_ADAPTERS` enrolls `fs_list` (`ls:<path>`, `stat:<path>`, `wc:<path>`)
+and `fs_manage` (`mkdir:<path>`, `move:source:<src>` / `move:destination:<dest>`,
+`copy:read:<src>` / `copy:write:<dest>`, `remove:<path>`, `chmod:<path>`,
+`ln:read:<target>` / `ln:write:<link>`). `toolRules` do not change permissions
+for `write`, `edit`, or unrelated tools that keep their existing routes.
 
 For an enrolled tool, `toolRules` has `deny`, `ask`, and `allow` arrays of
-objects such as `{ "tool": "example", "subject": "read:target" }`. Tool names
-and subjects are case-sensitive. An omitted subject matches the whole tool;
-exact subjects are the default, while `"match": "glob"` enables `*` and `?`.
-Deny takes precedence over ask, then allow; every effect also passes its
-independent safety checks. Invalid tool-rule configuration denies enrolled calls.
+objects such as `{ "tool": "fs_manage", "subject": "mkdir:/repo/*", "match": "glob" }`.
+Tool names and subjects are case-sensitive. An omitted subject matches the
+whole tool; exact subjects are the default, while `"match": "glob"` enables `*`
+and `?` (`*` also matches `/`). Deny takes precedence over ask, then allow;
+every effect also passes its independent safety checks. Safe `local-read`
+effects (`decideLocalRead` allowing in-root/`readRoots`, or non-masked paths in
+`yolo`/`unrestricted`) auto-allow unless a `deny` or `ask` rule matches;
+`local-write` effects require a matching `allow` rule or once approval (in
+`default` and `auto`, the independent write prompt means an allow rule cannot
+clear them). Invalid tool-rule configuration denies enrolled calls.
 Interactive exact saves apply to each displayed effect independently, including
 in future calls. Remote-write effects offer once-only approval, not persistence.
 
-Path checks at the hook are lexical. They do not establish physical containment
-or prevent symlink replacement and check/use races. A future adapter must bind
-its validated input to execution, and its executor must provide appropriate
-filesystem protections; passing a hook check alone is not sufficient.
+Path checks and `toolRules` subjects at the hook are lexical (normalized
+absolute paths, not symlink or case aliases, so a `deny` rule on one spelling
+does not match an alias). They do not establish physical containment or prevent
+symlink replacement and check/use races. Each enrolled tool binds its validated
+input snapshot to execution via `executeStructured`, receives the authorized
+`PolicyState` grant, and enforces synchronous `realpath` symlink, secret-mask,
+and protected-path safeguards before running (`fs_manage` always refuses
+protected paths at execution time, even in `yolo`/`unrestricted`, with the
+residual interprocess symlink-swap window documented in `extensions/fs/safety.ts`).
 
 ## Tools and enforcement (step 3)
 

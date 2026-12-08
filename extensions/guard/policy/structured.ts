@@ -2,9 +2,15 @@
  * code, but their outputs are checked before they can reach authorization. */
 import { toolRuleMatches, type ToolRule } from "./rules.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
+import type { PolicyState } from "./decision.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
 
 export const STRUCTURED_AUTHORIZATION = "guard:structured:authorize";
+
+export interface StructuredGrant {
+	readonly policy: PolicyState;
+}
 
 interface StructuredAuthorizationRequest {
 	tool: string;
@@ -14,10 +20,10 @@ interface StructuredAuthorizationRequest {
 	signal?: AbortSignal;
 }
 
-const requests = new WeakMap<object, { request: StructuredAuthorizationRequest; authorize?: Promise<() => void> }>();
+const requests = new WeakMap<object, { request: StructuredAuthorizationRequest; authorize?: Promise<() => StructuredGrant> }>();
 
 /** Only Guard's registered handler receives request data; the event carries an opaque token. */
-export function structuredAuthorizationHandler(authorize: (request: StructuredAuthorizationRequest) => Promise<() => void>) {
+export function structuredAuthorizationHandler(authorize: (request: StructuredAuthorizationRequest) => Promise<() => StructuredGrant>) {
 	return (token: unknown): void => {
 		if (typeof token !== "object" || token === null) return;
 		const pending = requests.get(token);
@@ -32,21 +38,25 @@ export function structuredAuthorizationHandler(authorize: (request: StructuredAu
 }
 
 /** Call from the tool's execute method, after Pi has run all tool_call handlers.
+ * Receives the authorized StructuredGrant (including PolicyState) from handoff.
  * Local filesystem adapters additionally need their own symlink/TOCTOU safeguards. */
 export async function executeStructured<TInput, TResult>(
 	pi: ExtensionAPI, tool: string, toolCallId: string, input: TInput,
 	ctx: ExtensionContext, signal: AbortSignal | undefined,
-	execute: (snapshot: TInput) => Promise<TResult>,
+	execute: (snapshot: TInput, grant: StructuredGrant) => Promise<TResult>,
 ): Promise<TResult> {
 	const snapshot = structuredClone(input);
 	const token = Object.freeze({});
-	const pending = { request: { tool, toolCallId, input: structuredClone(snapshot), ctx, signal }, authorize: undefined as Promise<() => void> | undefined };
+	const pending = { request: { tool, toolCallId, input: structuredClone(snapshot), ctx, signal }, authorize: undefined as Promise<() => StructuredGrant> | undefined };
 	requests.set(token, pending);
 	try { pi.events.emit(STRUCTURED_AUTHORIZATION, token); } finally { requests.delete(token); }
 	if (!pending.authorize) throw new Error("guard: structured authorization unavailable");
 	const handoff = await pending.authorize;
-	handoff();
-	return execute(snapshot);
+	const grant = handoff();
+	if (!grant?.policy || typeof grant.policy !== "object") {
+		throw new Error("guard: structured authorization returned no grant");
+	}
+	return execute(snapshot, grant);
 }
 
 export type StructuredEffect =
@@ -61,8 +71,11 @@ export interface StructuredCall {
 
 export type StructuredAdapter = (input: unknown, cwd: string) => StructuredCall;
 export type StructuredRegistry = ReadonlyMap<string, StructuredAdapter>;
-/** No future tools are enrolled until their actual schemas and execution semantics exist. */
-export const STRUCTURED_ADAPTERS: StructuredRegistry = new Map();
+/** Production structured adapters enrolled in Guard (fs_list, fs_manage). */
+export const STRUCTURED_ADAPTERS: StructuredRegistry = new Map([
+	["fs_list", fsListAdapter],
+	["fs_manage", fsManageAdapter],
+]);
 
 export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, cwd: string): StructuredCall {
 	const call = adapter(input, cwd);
@@ -102,9 +115,10 @@ export function decideStructuredCall(
 		}
 		if (safety.action === "deny") return safety;
 		if (safety.action === "prompt") prompt ??= safety;
+		const autoAllowedRead = effect.kind === "local-read" && safety.action === "allow";
 		if (matches(config.toolRules.deny, effect.subject)) return { action: "deny", reason: `tool rule denies ${effect.subject}` };
 		if (matches(config.toolRules.ask, effect.subject)) prompt ??= { action: "prompt", reason: `tool rule asks for ${effect.subject}` };
-		else if (!matches(config.toolRules.allow, effect.subject)) prompt ??= { action: "prompt", reason: `structured tool requires approval: ${effect.subject}` };
+		else if (!autoAllowedRead && !matches(config.toolRules.allow, effect.subject)) prompt ??= { action: "prompt", reason: `structured tool requires approval: ${effect.subject}` };
 	}
 	return prompt ?? { action: "allow", reason: "all structured effects allowed" };
 }

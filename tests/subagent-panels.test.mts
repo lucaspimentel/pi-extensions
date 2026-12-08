@@ -395,14 +395,14 @@ test("every rejected reason is exactly the single argument written to stderr", {
 	}
 }));
 
-const researcherTools = ["read", "ffgrep", "fffind", "ls", "git_read", "gh_read", "web_fetch", "web_search", "slack_search", "slack_read_channel", "slack_read_thread", "session_search", "session_excerpt", "memory_read", "memory_search", "memory_status"];
+const researcherTools = ["read", "ffgrep", "fffind", "ls", "fs_list", "git_read", "gh_read", "web_fetch", "web_search", "slack_search", "slack_read_channel", "slack_read_thread", "session_search", "session_excerpt", "memory_read", "memory_search", "memory_status"];
 test("bundled panel agents have exact tools, resolved roles, and no model pin", { concurrency: false }, () => fixture((f) => {
 	const agents = f.discover().agents;
 	const panelist = agents.find((a) => a.name === "panelist")!;
 	const judge = agents.find((a) => a.name === "judge")!;
 	assert.deepEqual(panelist.tools, researcherTools);
 	assert.deepEqual(panelist.tools, agents.find((a) => a.name === "researcher")?.tools);
-	assert.deepEqual(judge.tools, ["read", "ffgrep", "fffind", "ls", "git_read", "gh_read"]);
+	assert.deepEqual(judge.tools, ["read", "ffgrep", "fffind", "ls", "fs_list", "git_read", "gh_read"]);
 	assert.equal(panelist.role, "delegate");
 	assert.equal(judge.role, "internal");
 	assert.equal(panelist.model, undefined);

@@ -39,8 +39,8 @@ test("general glob rules match whole subjects case-sensitively including newline
 	assert.equal(toolRuleMatches(rule, "a", "x[z]\n"), false);
 });
 
-test("structured adapters reject malformed output and production has no enrolled tools", () => {
-	assert.equal(STRUCTURED_ADAPTERS.size, 0);
+test("structured adapters reject malformed output and production enrolls the fs tools", () => {
+	assert.deepEqual([...STRUCTURED_ADAPTERS.keys()].sort(), ["fs_list", "fs_manage"]);
 	for (const call of [null, {}, { identity: "x", effects: [] }, { identity: "x", effects: [{ kind: "local-write", path: "", subject: "x" }] }]) {
 		assert.throws(() => adaptStructuredCall(() => call as any, {}, "/work"));
 	}
@@ -61,6 +61,24 @@ test("structured decisions aggregate safety and rule effects without bypassing g
 	config.toolRules.deny.length = 0;
 	config.toolRulesInvalid = true;
 	assert.equal((await decideStructuredCall("copy", call, config, () => ({ action: "allow", reason: "safe" }))).action, "deny");
+});
+
+test("decideStructuredCall auto-allows safe local-read effects without an allow rule", async () => {
+	const readCall = adaptStructuredCall(() => ({ identity: "read", effects: [{ kind: "local-read", path: "/work/a", subject: "ls:/work/a" }] }), {}, "/work");
+	const writeCall = adaptStructuredCall(() => ({ identity: "write", effects: [{ kind: "local-write", path: "/work/b", subject: "mkdir:/work/b" }] }), {}, "/work");
+	const empty = mergeConfig({}, {}, "/work");
+	assert.equal(decideStructuredCall("fs_list", readCall, empty, () => ({ action: "allow", reason: "safe" })).action, "allow");
+	assert.equal(decideStructuredCall("fs_manage", writeCall, empty, () => ({ action: "allow", reason: "safe" })).action, "prompt");
+
+	const withAsk = mergeConfig({ toolRules: { ask: [{ tool: "fs_list", subject: "ls:/work/a" }] } }, {}, "/work");
+	assert.equal(decideStructuredCall("fs_list", readCall, withAsk, () => ({ action: "allow", reason: "safe" })).action, "prompt");
+
+	const withDeny = mergeConfig({ toolRules: { deny: [{ tool: "fs_list", subject: "ls:/work/a" }] } }, {}, "/work");
+	assert.equal(decideStructuredCall("fs_list", readCall, withDeny, () => ({ action: "allow", reason: "safe" })).action, "deny");
+
+	const withAllow = mergeConfig({ toolRules: { allow: [{ tool: "fs_list", subject: "ls:/work/a" }, { tool: "fs_manage", subject: "mkdir:/work/b" }] } }, {}, "/work");
+	assert.equal(decideStructuredCall("fs_list", readCall, withAllow, () => ({ action: "prompt", reason: "outside read roots" })).action, "prompt");
+	assert.equal(decideStructuredCall("fs_manage", writeCall, withAllow, () => ({ action: "allow", reason: "safe" })).action, "allow");
 });
 
 test("shell rule matching retains optional space-star and case-insensitivity", () => {

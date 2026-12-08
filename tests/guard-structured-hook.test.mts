@@ -46,6 +46,11 @@ const readAdapter = (input: any) => {
 	return { identity: JSON.stringify(input), effects: [{ kind: "local-read" as const, path: input.path, subject: input.path }] };
 };
 
+const writeAdapter = (input: any) => {
+	if (!input || typeof input.path !== "string") throw new Error("bad input");
+	return { identity: JSON.stringify(input), effects: [{ kind: "local-write" as const, path: input.path, subject: input.path }] };
+};
+
 async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void) {
 	const home = mkdtempSync(join(tmpdir(), "guard-structured-home-"));
 	const cwd = mkdtempSync(join(tmpdir(), "guard-structured-work-"));
@@ -162,7 +167,8 @@ test("concurrent configuration edit cancels a reviewed save", async () => {
 });
 
 test("an interprocess revocation after the final comparison refuses a structured save under the lock", async () => {
-	await harness(async ({ call, ctx, cwd, home, executed }) => {
+	await harness(async ({ call, ctx, cwd, home, executed, commands }) => {
+		await commands.get("guard")("profile allow-edits", ctx);
 		let stage = 0;
 		let holder: ReturnType<typeof lockHolder> | undefined;
 		ctx.ui.select = async () => {
@@ -183,21 +189,49 @@ test("an interprocess revocation after the final comparison refuses a structured
 		assert.equal(existsSync(join(cwd, ".pi", "guard.local.json")), false);
 		assert.equal(existsSync(`${userConfigPath(home)}.lock`), false);
 		assert.equal(existsSync(`${projectConfigPath(cwd)}.lock`), false);
-	}, readAdapter);
+	}, writeAdapter);
 });
 
 test("exact allow save survives reload and does not cover a different subject", async () => {
-	await harness(async ({ call, answers, cwd, handlers, ctx }) => {
+	await harness(async ({ call, answers, cwd, handlers, ctx, commands }) => {
+		await commands.get("guard")("profile allow-edits", ctx);
 		const path = join(cwd, "literal*?");
 		answers.push("Save allow (project)", "Confirm");
 		assert.equal(await call({ path }), undefined);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
 		assert.deepEqual(stored.toolRules.allow, [{ tool: "test_copy", subject: path, match: "exact" }]);
 		await handlers.session_start[0]({}, ctx);
+		await commands.get("guard")("profile allow-edits", ctx);
 		answers.push("Deny");
 		assert.equal(await call({ path }), undefined);
 		assert.deepEqual(answers, ["Deny"]);
 		assert.equal((await call({ path: join(cwd, "literalXXX") })).block, true);
+	}, writeAdapter);
+});
+
+test("in-root local-read auto-allows without a dialog while out-of-root prompts", async () => {
+	await harness(async ({ call, ctx, cwd, executed }) => {
+		let prompted = 0;
+		ctx.ui.select = async () => { prompted++; return "Allow once"; };
+		assert.equal(await call({ path: join(cwd, "file") }), undefined);
+		assert.equal(prompted, 0);
+		assert.equal(executed.length, 1);
+
+		const outside = join(tmpdir(), "guard-structured-outside-file");
+		assert.equal(await call({ path: outside }), undefined);
+		assert.equal(prompted, 1);
+	}, readAdapter);
+});
+
+test("structured handoff passes the authorized PolicyState grant to execute", async () => {
+	await harness(async ({ api, ctx, cwd, commands }) => {
+		await commands.get("guard")("profile allow-edits", ctx);
+		let received: any;
+		await executeStructured(api, "test_copy", "grant-test", { path: join(cwd, "file") }, ctx, undefined, async (_snapshot, grant) => {
+			received = grant;
+		});
+		assert.equal(received.policy.cwd, cwd);
+		assert.equal(received.policy.profile, "allow-edits");
 	}, readAdapter);
 });
 

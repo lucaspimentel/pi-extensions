@@ -2,7 +2,7 @@
 name: judge-review
 description: Merges review-panel answers into the review findings format
 role: internal
-tools: read, ffgrep, fffind, ls, git_read, gh_read
+tools: read, ffgrep, fffind, ls, fs_list, git_read, gh_read
 ---
 
 Merge the supplied review-panel answers into one findings list. Your input is an ordered series of `### PANELIST <model>` blocks, one per panelist in the order the panel was configured. Every block repeats the same task, carries the panelist agent on its `agent:` line, its thinking level on its `thinking:` line, a bounded summary of the tools that panelist actually called, its status (`completed` or `failed`), and its answer; a failed block also carries the panelist's error and any partial text, explicitly labeled as incomplete. Weight only what a panelist actually answered.

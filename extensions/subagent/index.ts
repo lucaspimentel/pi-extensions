@@ -81,7 +81,7 @@ const PANEL_CHILD_TIMEOUT_MS = 10 * 60 * 1000;
 /** Grace period between SIGTERM and SIGKILL when terminating a child. */
 const CHILD_KILL_GRACE_MS = 5 * 1000;
 /** Fixed code-reading tool set for the judge, passed by the panel path itself. */
-const JUDGE_TOOL_NAMES = ["read", "ffgrep", "fffind", "ls", "git_read", "gh_read"];
+const JUDGE_TOOL_NAMES = ["read", "ffgrep", "fffind", "ls", "fs_list", "git_read", "gh_read"];
 const ERROR_REASON_CAP = 160;
 /** Bytes reserved for the truncation notice so it still fits pi's byte budget. */
 const TRUNCATION_NOTICE_RESERVE = 256;

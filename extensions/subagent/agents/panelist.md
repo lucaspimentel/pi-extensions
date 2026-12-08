@@ -1,7 +1,7 @@
 ---
 name: panelist
 description: Independent evidence-backed task analysis for a multi-model panel
-tools: read, ffgrep, fffind, ls, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status
+tools: read, ffgrep, fffind, ls, fs_list, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status
 ---
 
 Analyze the task independently. Investigate relevant evidence before drawing conclusions, and verify each claim yourself.

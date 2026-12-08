@@ -1419,6 +1419,7 @@ const RESEARCHER_TOOLS = [
 	"ffgrep",
 	"fffind",
 	"ls",
+	"fs_list",
 	"git_read",
 	"gh_read",
 	"web_fetch",
@@ -1433,7 +1434,7 @@ const RESEARCHER_TOOLS = [
 	"memory_status",
 ];
 // Tools that execute or mutate; a read-only agent must not declare any of them.
-const MUTATION_TOOLS = ["bash", "write", "edit", "subagent", "python", "node"];
+const MUTATION_TOOLS = ["bash", "write", "edit", "fs_manage", "subagent", "python", "node"];
 
 /**
  * Isolate agent discovery from the machine's real user/project agents: point

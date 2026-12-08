@@ -756,7 +756,7 @@ test("judge metadata precedence is inline, preset, configured override, session 
 test("a preset judge agent supplies the merge prompt and keeps the fixed judge tool list", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
 		configure(agentDir, { panels: { pair: { panelists: [{ model: "p/a" }], judge: { agent: "judge-review" } } } });
-		const h = makeHarness({ guard: true, tools: ["read", "grep", "find", "ls", "git_read", "gh_read", "bash", "write"] });
+		const h = makeHarness({ guard: true, tools: ["read", "grep", "find", "ls", "fs_list", "git_read", "gh_read", "bash", "write"] });
 		const bodies: string[] = [];
 		const recording = installRecordingSpawn((spawn) => {
 			if (!isJudgeSpawn(spawn)) { spawn.child.stdout.emit("data", assistantLine("answer")); return; }
@@ -768,7 +768,7 @@ test("a preset judge agent supplies the merge prompt and keeps the fixed judge t
 			const result = await runSubagent(h, cwd, { panel: "pair", task: "x" }, { model: { provider: "p", id: "judge" } });
 			assert.equal(result.isError, false);
 			const judgeSpawn = recording.spawns.find(isJudgeSpawn)!;
-			assert.equal(flag(judgeSpawn.args, "--tools"), "read,grep,find,ls,git_read,gh_read", "the judge tool list stays fixed");
+			assert.equal(flag(judgeSpawn.args, "--tools"), "read,grep,find,ls,fs_list,git_read,gh_read", "the judge tool list stays fixed");
 			assert.equal(flag(judgeSpawn.args, "--model"), "p/judge", "the judge agent's own model key supplies the model");
 			assert.deepEqual((result.details?.judge as any).agent, "judge-review");
 			assert.ok(bodies.some((body) => body.includes("## Findings") && body.includes("_2 of 2 panelists answered._")), "the bundled review merge prompt is the system prompt");

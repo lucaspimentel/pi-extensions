@@ -566,7 +566,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (!adapter || isOwnedExecutor(tool) || ["write", "edit"].includes(tool.toLowerCase()) || !runtime) throw new Error("structured route unavailable or conflicts with existing enforcement");
 			const handoff = await enforceStructured(runtime, tool, input, adapter, ctx, signal, toolCallId, (next) => { base = next; });
 			return () => {
-				try { handoff(); } catch (err) { recordRefusal(ctx, base, err); throw err; }
+				try { return handoff(); } catch (err) { recordRefusal(ctx, base, err); throw err; }
 			};
 		} catch (err) {
 			recordRefusal(ctx, base, err);
@@ -627,7 +627,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// Observation errors never block unrelated tools.
 		}
 	});
-	/** Structured adapters are opt-in. The production registry is intentionally empty. */
+	/** Structured adapters are opt-in; production enrolls fs_list and fs_manage. */
 	async function enforceStructured(rt: GuardRuntime, tool: string, input: unknown, adapter: StructuredAdapter, ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId: string, setBase: (base: () => PromptRecordBase) => void) {
 		const cwd = ctx.cwd;
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
@@ -665,6 +665,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				assertDialogCurrent(rt, epoch, ctx, cwd, "guard: structured authorization expired");
 				sameCall();
 				if (JSON.stringify(diskContents()) !== rawDisk) throw new Error("guard config changed before execution");
+				return Object.freeze({ policy: structuredClone(policyFor(ctx)) });
 			};
 			const policy = policyFor(ctx);
 			const decision = evaluate(policy);

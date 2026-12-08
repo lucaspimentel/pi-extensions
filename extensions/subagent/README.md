@@ -119,14 +119,14 @@ where this fork diverges.
 
 | Agent     | Tools                                                                                                                                             | Model    |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `scout`   | read, ffgrep, fffind, ls, git_read, gh_read                                                                                                                 | inherit  |
-| `planner` | read, ffgrep, fffind, ls, git_read, gh_read                                                                                                                 | inherit  |
+| `scout`   | read, ffgrep, fffind, ls, fs_list, git_read, gh_read                                                                                                                 | inherit  |
+| `planner` | read, ffgrep, fffind, ls, fs_list, git_read, gh_read                                                                                                                 | inherit  |
 | `worker`  | (all default)                                                                                                                                     | inherit  |
-| `reviewer` | read, ffgrep, fffind, ls, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
-| `researcher` | read, ffgrep, fffind, ls, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
-| `panelist` | read, ffgrep, fffind, ls, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
-| `judge` (internal) | read, ffgrep, fffind, ls, git_read, gh_read | inherit |
-| `judge-review` (internal) | read, ffgrep, fffind, ls, git_read, gh_read | inherit |
+| `reviewer` | read, ffgrep, fffind, ls, fs_list, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
+| `researcher` | read, ffgrep, fffind, ls, fs_list, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
+| `panelist` | read, ffgrep, fffind, ls, fs_list, git_read, gh_read, web_fetch, web_search, slack_search, slack_read_channel, slack_read_thread, session_search, session_excerpt, memory_read, memory_search, memory_status | inherit |
+| `judge` (internal) | read, ffgrep, fffind, ls, fs_list, git_read, gh_read | inherit |
+| `judge-review` (internal) | read, ffgrep, fffind, ls, fs_list, git_read, gh_read | inherit |
 
 Notes:
 
@@ -288,7 +288,7 @@ What a call does:
   with `exitCode: null` and `terminationSignal` set, `terminationReason:
   "timeout"`) with its partial output and usage intact.
 - The judge runs `runSingleAgent` with the resolved judge agent, the fixed
-  code-reading tool list (read, ffgrep, fffind, ls, git_read, gh_read; never
+  code-reading tool list (read, ffgrep, fffind, ls, fs_list, git_read, gh_read; never
   `subagent`), the resolved judge model and thinking level, and the panelist
   blocks as its task: the exact `### PANELIST <model>` header, the panelist agent
   that ran the seat, its resolved `thinking:` (`<level>` or `inherit`), the

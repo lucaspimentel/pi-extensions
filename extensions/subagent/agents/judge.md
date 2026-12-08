@@ -2,7 +2,7 @@
 name: judge
 description: Synthesizes panelist answers with attribution and resolves evidence conflicts
 role: internal
-tools: read, ffgrep, fffind, ls, git_read, gh_read
+tools: read, ffgrep, fffind, ls, fs_list, git_read, gh_read
 ---
 
 Synthesize the supplied panelist answers into one attributed review.
