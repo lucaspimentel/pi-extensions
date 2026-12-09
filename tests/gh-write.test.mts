@@ -108,7 +108,7 @@ test("normalizeGhWrite and ghWriteAdapter validate every action and compute subj
 	assert.equal(ghWriteSubject(rerun), "run_rerun:o/r#run-9007199254740993");
 
 	const call = ghWriteAdapter({ action: "pr_merge", repo: "o/r", pr: 9, merge_method: "squash", sha: "1234567" }, "/tmp");
-	assert.deepEqual(call.effects, [{ kind: "remote-write", subject: "pr_merge:o/r#9" }]);
+	assert.deepEqual(call.effects, [{ kind: "remote-write", subject: "pr_merge:o/r#9", label: "merge PR" }]);
 	assert.match(call.identity, /squash/);
 });
 
@@ -783,4 +783,50 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("gh_write names each action for the approval dialog without leaking content", () => {
+	const dialog = (input: Record<string, unknown>) => {
+		const call = ghWriteAdapter(input, "/work/repo");
+		return [call.summary, call.effects[0].label, call.effects[0].kind];
+	};
+	const base = { repo: "DataDog/dd-trace-dotnet", pr: 123 };
+	assert.deepEqual(dialog({ ...base, action: "reply", comment_id: 456, body: "leaked body" }), [
+		"reply to review comment 456 on DataDog/dd-trace-dotnet#123", "reply", "remote-write",
+	]);
+	assert.deepEqual(dialog({ ...base, action: "resolve", thread_id: "PRRT_kwDO1234" }), [
+		"resolve a review thread on DataDog/dd-trace-dotnet#123", "resolve thread", "remote-write",
+	]);
+	assert.deepEqual(dialog({ ...base, action: "submit_review", event: "APPROVE" }), [
+		"submit APPROVE review on DataDog/dd-trace-dotnet#123", "submit review", "remote-write",
+	]);
+	assert.deepEqual(dialog({ ...base, action: "pr_comment", body: "leaked body" }), [
+		"comment on DataDog/dd-trace-dotnet#123", "comment", "remote-write",
+	]);
+	assert.deepEqual(dialog({ repo: "o/r", pr: 7, action: "pr_edit", title: "leaked title", body: "leaked body", state: "closed", base: "next", maintainer_can_modify: false }), [
+		"edit o/r#7: title, body, state closed, base next, maintainer edits off", "edit PR", "remote-write",
+	]);
+	assert.deepEqual(dialog({ action: "pr_create", repo: "o/r", title: "leaked title", head: "feat", base: "main", draft: true, body: "leaked body" }), [
+		"create PR feat -> main on o/r (draft)", "create PR", "remote-write",
+	]);
+	assert.deepEqual(dialog({ ...base, action: "pr_merge", merge_method: "squash", sha: "1234567", commit_title: "leaked title", commit_message: "leaked message" }), [
+		"merge DataDog/dd-trace-dotnet#123 (squash) at 1234567", "merge PR", "remote-write",
+	]);
+	assert.deepEqual(dialog({ action: "run_rerun", repo: "o/r", run_id: "42", failed_only: true, enable_debug_logging: true }), [
+		"rerun failed jobs of run 42 on o/r with debug logging", "rerun", "remote-write",
+	]);
+	assert.deepEqual(dialog({ action: "run_rerun", repo: "o/r", run_id: "42" }), ["rerun run 42 on o/r", "rerun", "remote-write"]);
+	// The account is named, and no body, title, or commit message reaches the dialog.
+	const account = ghWriteAdapter({ ...base, action: "pr_comment", body: "leaked body", account: "lucas-pimentel_ddog" }, "/work/repo");
+	assert.equal(account.summary, "comment on DataDog/dd-trace-dotnet#123 as lucas-pimentel_ddog");
+	for (const input of [
+		{ ...base, action: "pr_comment", body: "leaked body" },
+		{ repo: "o/r", action: "pr_create", title: "leaked title", head: "feat", base: "main", body: "leaked body" },
+		{ ...base, action: "pr_merge", commit_title: "leaked title", commit_message: "leaked message" },
+	]) {
+		assert.doesNotMatch(ghWriteAdapter(input, "/work/repo").summary, /leaked/);
+	}
+	// A gh summary never carries the normalized subject, so the dialog always
+	// shows the effect row.
+	assert.equal(ghWriteAdapter({ ...base, action: "pr_comment", body: "x" }, "/work/repo").summaryCoversEffects, undefined);
 });

@@ -89,35 +89,35 @@ async function fsHarness(fn: (h: {
 test("fs adapters normalize paths, encode subjects, and reject invalid inputs", () => {
 	const cwd = resolve("/work/repo");
 	assert.deepEqual(fsListAdapter({ action: "ls" }, cwd).effects, [
-		{ kind: "local-read", path: cwd, subject: `ls:${cwd}` },
+		{ kind: "local-read", path: cwd, subject: `ls:${cwd}`, label: "list" },
 	]);
 	assert.deepEqual(fsListAdapter({ action: "stat", path: "src/../README.md" }, cwd).effects, [
-		{ kind: "local-read", path: resolve(cwd, "README.md"), subject: `stat:${resolve(cwd, "README.md")}` },
+		{ kind: "local-read", path: resolve(cwd, "README.md"), subject: `stat:${resolve(cwd, "README.md")}`, label: "stat" },
 	]);
 	assert.deepEqual(fsListAdapter({ action: "wc", path: "~/notes.txt" }, cwd).effects, [
-		{ kind: "local-read", path: resolve(homedir(), "notes.txt"), subject: `wc:${resolve(homedir(), "notes.txt")}` },
+		{ kind: "local-read", path: resolve(homedir(), "notes.txt"), subject: `wc:${resolve(homedir(), "notes.txt")}`, label: "count" },
 	]);
 
 	assert.deepEqual(fsManageAdapter({ action: "mkdir", path: "out" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "out"), subject: `mkdir:${resolve(cwd, "out")}` },
+		{ kind: "local-write", path: resolve(cwd, "out"), subject: `mkdir:${resolve(cwd, "out")}`, label: "create directory" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `move:source:${resolve(cwd, "a")}` },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `move:destination:${resolve(cwd, "b")}` },
+		{ kind: "local-write", path: resolve(cwd, "a"), subject: `move:source:${resolve(cwd, "a")}`, label: "move from" },
+		{ kind: "local-write", path: resolve(cwd, "b"), subject: `move:destination:${resolve(cwd, "b")}`, label: "move to" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd).effects, [
-		{ kind: "local-read", path: resolve(cwd, "a"), subject: `copy:read:${resolve(cwd, "a")}` },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `copy:write:${resolve(cwd, "b")}` },
+		{ kind: "local-read", path: resolve(cwd, "a"), subject: `copy:read:${resolve(cwd, "a")}`, label: "read" },
+		{ kind: "local-write", path: resolve(cwd, "b"), subject: `copy:write:${resolve(cwd, "b")}`, label: "write" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "remove", path: "a" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `remove:${resolve(cwd, "a")}` },
+		{ kind: "local-write", path: resolve(cwd, "a"), subject: `remove:${resolve(cwd, "a")}`, label: "remove" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `chmod:${resolve(cwd, "a")}` },
+		{ kind: "local-write", path: resolve(cwd, "a"), subject: `chmod:${resolve(cwd, "a")}`, label: "chmod 0755" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd).effects, [
-		{ kind: "local-read", path: resolve(cwd, "a"), subject: `ln:read:${resolve(cwd, "a")}` },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `ln:write:${resolve(cwd, "b")}` },
+		{ kind: "local-read", path: resolve(cwd, "a"), subject: `ln:read:${resolve(cwd, "a")}`, label: "link target" },
+		{ kind: "local-write", path: resolve(cwd, "b"), subject: `ln:write:${resolve(cwd, "b")}`, label: "create link" },
 	]);
 
 	for (const bad of [
@@ -360,4 +360,26 @@ test("fs_manage enforces prompts, allow rules, and filesystem safeguards", async
 			}
 		}
 	});
+});
+
+test("fs adapters name each action for the approval dialog", () => {
+	const cwd = resolve("/work/repo");
+	const dialog = (call: { summary: string; summaryCoversEffects?: boolean }) => [call.summary, call.summaryCoversEffects === true];
+	assert.deepEqual(dialog(fsListAdapter({ action: "ls" }, cwd)), ["list .", true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "ls", path: "src" }, cwd)), ["list ./src", true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "stat", path: "a" }, cwd)), ["stat ./a", true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "wc", path: "a" }, cwd)), ["count lines, words, and bytes in ./a", true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out" }, cwd)), ["create directory ./out", true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out", recursive: true }, cwd)), ["create directory ./out and missing parents", true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a" }, cwd)), ["remove ./a", true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a", recursive: true }, cwd)), ["remove ./a recursively", true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd)), ["chmod 0755 ./a", true]);
+	assert.deepEqual(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd).effects[0].label, "chmod 0755");
+	// Two-effect actions never claim their summary covers the effects.
+	assert.deepEqual(dialog(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd)), ["move ./a to ./b", false]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd)), ["copy ./a to ./b recursively", false]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd)), ["link ./b to ./a", false]);
+	// A path outside the cwd and home is printed absolute.
+	const outside = resolve("/elsewhere/x");
+	assert.equal(fsManageAdapter({ action: "remove", path: outside }, cwd).summary, "remove /elsewhere/x");
 });

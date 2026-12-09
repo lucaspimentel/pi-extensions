@@ -295,10 +295,66 @@ export function ghWriteQueueKey(n: NormalizedGhWrite): string {
 	return `${n.repo.toLowerCase()}|${targetParts(n).queueTarget}`;
 }
 
+/** The dialog label of the one effect a gh write produces. */
+const GH_WRITE_LABELS: Record<GhWriteAction, string> = {
+	reply: "reply",
+	resolve: "resolve thread",
+	submit_review: "submit review",
+	pr_comment: "comment",
+	pr_edit: "edit PR",
+	pr_create: "create PR",
+	pr_merge: "merge PR",
+	run_rerun: "rerun",
+};
+
+function ghWriteActionSummary(n: NormalizedGhWrite): string {
+	const pr = n.pr !== undefined ? `${n.repo}#${n.pr}` : n.repo;
+	switch (n.action) {
+		case "reply":
+			return `reply to review comment ${n.commentId} on ${pr}`;
+		case "resolve":
+			return `resolve a review thread on ${pr}`;
+		case "submit_review":
+			return `submit ${n.event} review on ${pr}`;
+		case "pr_comment":
+			return `comment on ${pr}`;
+		case "pr_edit": {
+			const fields: string[] = [];
+			if (n.title !== undefined) fields.push("title");
+			if (n.body !== undefined) fields.push("body");
+			if (n.state !== undefined) fields.push(`state ${n.state}`);
+			if (n.base !== undefined) fields.push(`base ${n.base}`);
+			if (n.maintainerCanModify !== undefined) fields.push(`maintainer edits ${n.maintainerCanModify ? "on" : "off"}`);
+			return `edit ${pr}: ${fields.join(", ")}`;
+		}
+		case "pr_create":
+			return `create PR ${n.head} -> ${n.base} on ${n.repo}${n.draft === true ? " (draft)" : ""}`;
+		case "pr_merge":
+			return `merge ${pr}${n.mergeMethod !== undefined ? ` (${n.mergeMethod})` : ""}${n.sha !== undefined ? ` at ${n.sha}` : ""}`;
+		case "run_rerun":
+			return `${n.failedOnly === true ? "rerun failed jobs of" : "rerun"} run ${n.runId} on ${n.repo}${n.enableDebugLogging === true ? " with debug logging" : ""}`;
+	}
+}
+
+/**
+ * One display line for a gh write. Never the PR title, body, commit title or
+ * commit message: the field names a `pr_edit` touches and the short validated
+ * `state`/`base` values are the only argument detail, because they change what
+ * the call does.
+ */
+function ghWriteSummary(n: NormalizedGhWrite): string {
+	const base = ghWriteActionSummary(n);
+	return n.account !== undefined ? `${base} as ${n.account}` : base;
+}
+
 export function ghWriteAdapter(input: unknown, _cwd: string): StructuredCall {
 	const n = normalizeGhWrite(input);
+	// The summary never contains the normalized subject, so a remote effect
+	// always prints its subject on the continuation row: no save preview ever
+	// shows it.
 	return {
 		identity: JSON.stringify(n),
-		effects: [{ kind: "remote-write", subject: ghWriteSubject(n) }],
+		summary: ghWriteSummary(n),
+		effects: [{ kind: "remote-write", subject: ghWriteSubject(n), label: GH_WRITE_LABELS[n.action] }],
 	};
 }

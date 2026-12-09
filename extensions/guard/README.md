@@ -31,7 +31,17 @@ and `git_write` (`<action>:<cwd>`, `branch-force:<cwd>`,
 `worktree_add:target:<path>` / `worktree_remove:target:<path>` /
 `worktree_remove-force:target:<path>`), and `gh_write` (`<action>:<repo>#<pr>[:<account>]`,
 `pr_create:<repo>:<head>-><base>[:<account>]`, and `run_rerun:<repo>#run-<run_id>[:<account>]`
-with lowercase `repo` and `account`, as `remote-write`). `toolRules` do not change permissions
+with lowercase `repo` and `account`, as `remote-write`). Its approval dialog
+reads `guard: <tool>: <headline>`, the adapter's summary, then one row per effect
+with the kind, the adapter's label, and the path Guard itself checked (shortened
+to `./x` for the cwd and `~/x` for home); a remote-write effect adds its exact
+subject on a continuation row. At most five rendered rows are shown (a remote
+effect costs two) with `... N more effects`, and a save confirmation lists one
+`tool: subject (exact)` line per rule the same way. Every line is escaped
+(control, format/zero-width/bidi, and line-separator characters become visible `\u{1b}` text) and windowed to
+300 characters. An adapter supplies its summary and labels as display text only:
+the staleness check uses `executionIdentity`, so a cosmetic change can never move
+what an approval covers. `toolRules` do not change permissions
 for `write`, `edit`, or unrelated tools that keep their existing routes. When
 Guard is not loaded in the process, `executeStructured` passes `grant = null`
 so tools run without Guard-derived safeguards; once Guard is loaded, missing or
@@ -292,7 +302,8 @@ Registration details:
 ### Prompt records
 
 Guard writes one custom session entry per interactive prompt and per refusal
-(`pi.appendEntry("guard-prompt-v1", ...)`), so "which commands prompted, what the
+(`pi.appendEntry("guard-prompt-v2", ...)`; sessions written before 2026-12-09 carry
+`guard-prompt-v1`, so a reader accepts both), so "which commands prompted, what the
 user chose, and how long the dialog waited" is a fact in the session file instead
 of a timing reconstruction. Automatic allows and the observe-only classes are
 never recorded. A record never changes enforcement, and a failed write is
@@ -647,7 +658,9 @@ removed.
 - `guard:profile`: `{ profile, readRoots }` - emitted on session start, every profile change,
   and reload.
 - `guard:decision`: `{ toolName, class, call, action, reason, fromCodemode }` - emitted for
-  every mapped tool call, observe-only. `fromCodemode` is true when the call was
+  every mapped tool call, observe-only. A structured call's `call` also carries its
+  display fields (`summary`, and each effect's `label`), and its decision adds
+  `headline`, the subject-free form the dialog shows; `reason` keeps the subject. `fromCodemode` is true when the call was
   issued by another tool (a codemode script, MCP wrapper, or subagent tool:
   `parentToolCallId` set on the event, or a `<parent id>/<n>` `toolCallId`); in
   that case `reason` carries the suffix `(from codemode script)`, which also

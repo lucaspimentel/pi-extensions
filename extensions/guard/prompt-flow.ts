@@ -21,6 +21,8 @@ import type { ConfigScope, SuggestedPatch } from "./policy/suggest.ts";
 import { notExactShellRules, type AllowSavePlan } from "./policy/save.ts";
 import type { Decision, GuardCall, HostShellExplanation } from "./policy/decision.ts";
 import type { Profile } from "./policy/profiles.ts";
+import type { StructuredCall } from "./policy/structured.ts";
+import { displayPath } from "../shared/display-path.ts";
 import type { GuardPickerStep } from "./ask-components.ts";
 
 /** Injected UI surface. Every method takes the stage's dialog signal. */
@@ -212,6 +214,133 @@ export function formatCommandBlock(text: string, kind: "command" | "code" = "com
 	const window = truncateWindow(text);
 	const base = kind === "code" ? "Code" : "Full command";
 	return { label: window.truncated ? `${base} (truncated):` : `${base}:`, text: window.text };
+}
+
+/** Structured approval dialog budget: rendered effect rows before the overflow line. */
+export const STRUCTURED_ROW_CAP = 5;
+
+/**
+ * The characters a dialog line may not contain literally: control characters
+ * (\p{Cc}: C0 incl. CR/LF/TAB/ESC, DEL, C1), format controls (\p{Cf}: bidi
+ * controls incl. U+061C, zero-width spaces, BOM, soft hyphen), line and
+ * paragraph separators (\p{Zl}, \p{Zp}), and unpaired surrogates. A branch name
+ * or path carrying one of these could paint an option line or spoof text such
+ * as `.e\u200Bnv` as `.env`. Under `/u`, valid surrogate pairs are single code
+ * points outside this class and pass through intact.
+ */
+const DISPLAY_ESCAPE_RE = /(\\*)(u\{|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uD800-\uDFFF])/gu;
+
+/**
+ * Neutralize the characters above by rendering them as visible `\u{<hex>}`
+ * text. The escape is injective, which is why a run of backslashes in front of
+ * an escaped character (or of a literal `u{`) is doubled too: without that,
+ * `\` followed by a real ESC and the literal text `\u{1b}` would render
+ * identically, and the second could impersonate the first. Ordinary
+ * backslashes are untouched, so a Windows path such as `C:\Users` stays
+ * readable.
+ */
+export function sanitizeDisplayText(text: string): string {
+	return text.replace(DISPLAY_ESCAPE_RE, (_match, backslashes: string, found: string) => {
+		const doubled = backslashes + backslashes;
+		if (found === "u{") return `${doubled}u{`;
+		return `${doubled}\\u{${(found.codePointAt(0) ?? 0).toString(16)}}`;
+	});
+}
+
+/** One dialog line: sanitized, then windowed to the shared budget. */
+function displayLine(line: string): string {
+	return truncateCommand(sanitizeDisplayText(line));
+}
+
+/** What a structured approval title is built from. */
+export interface StructuredTitleInput {
+	tool: string;
+	headline: string;
+	call: StructuredCall;
+	cwd: string;
+}
+
+/**
+ * The collapse test: one effect, the adapter says its summary names it, and
+ * the summary really does. The checks run on raw strings before shortening and
+ * sanitizing. A local target matches either its raw path or its shortened
+ * spelling, because adapters compose summaries through `displayPath`; the
+ * shortened form is matched as a whole whitespace token so `.` and `~` cannot
+ * match inside an unrelated word. A wrong flag or absent summary text only
+ * costs a row, never hides the effect.
+ */
+function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
+	if (call.effects.length !== 1 || call.summaryCoversEffects !== true) return false;
+	const [effect] = call.effects;
+	const target = effect.kind === "remote-write" ? effect.subject : effect.path;
+	// A target the dialog cannot print verbatim gets its row: the summary would
+	// be the only description of an effect the user cannot compare text for.
+	if (sanitizeDisplayText(target) !== target) return false;
+	if (effect.kind === "remote-write") return call.summary.includes(effect.subject);
+	if (call.summary.includes(effect.path)) return true;
+	return call.summary.split(/\s+/).includes(displayPath(effect.path, cwd));
+}
+
+/**
+ * The title lines before display formatting: a header, the adapter's summary,
+ * and one indented row per effect with its kind, label and checked path (a
+ * remote effect adds its exact subject on a continuation row, since no save
+ * preview ever shows that subject). Paths are shortened to the cwd or home
+ * prefix; subjects stay exact. The row cap counts rendered rows, so a remote
+ * effect costs two, and the overflow line reports how many effects are hidden.
+ */
+function structuredTitleLines(input: StructuredTitleInput): string[] {
+	const { tool, headline, call, cwd } = input;
+	const lines = [`guard: ${tool}: ${headline}`, call.summary];
+	if (summaryNamesEffect(call, cwd)) return lines;
+	let width = 0;
+	for (const effect of call.effects) {
+		if (effect.kind.length > width) width = effect.kind.length;
+		if (width === "remote-write".length) break;
+	}
+	let rows = 0;
+	let shown = 0;
+	for (const effect of call.effects) {
+		rows += effect.kind === "remote-write" ? 2 : 1;
+		if (rows > STRUCTURED_ROW_CAP) break;
+		shown++;
+		if (effect.kind === "remote-write") {
+			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label}`, `  ${" ".repeat(width)}  (${effect.subject})`);
+		} else {
+			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} ${displayPath(effect.path, cwd)}`);
+		}
+	}
+	const hidden = call.effects.length - shown;
+	if (hidden > 0) lines.push(`  ... ${hidden} more effects`);
+	return lines;
+}
+
+/** The structured approval title the user sees: every line sanitized and windowed. */
+export function structuredPromptTitle(input: StructuredTitleInput): string {
+	return structuredTitleLines(input).map(displayLine).join("\n");
+}
+
+/**
+ * The structured title as the prompt record keeps it: shortened paths but no
+ * escaping, so the ledger holds the adapter's and the path's real characters.
+ * Windowed per line like the dialog, which keeps it bounded by construction
+ * (a header, a summary, at most STRUCTURED_ROW_CAP rows and an overflow line).
+ */
+export function structuredPromptDisplay(input: StructuredTitleInput): string {
+	return structuredTitleLines(input).map((line) => truncateCommand(line)).join("\n");
+}
+
+/**
+ * The save confirmation for a structured call: the exact rules an answer would
+ * persist, one per line, capped like the effect rows so the dialog stays
+ * inside its row budget. The hidden rules are still saved and recorded.
+ */
+export function structuredSavePreview(heading: string, rules: readonly { tool: string; subject: string }[]): string {
+	const lines = [heading, "These rules match each effect independently, including in future calls with other effects."];
+	for (const rule of rules.slice(0, STRUCTURED_ROW_CAP)) lines.push(`  ${rule.tool}: ${rule.subject} (exact)`);
+	const hidden = rules.length - STRUCTURED_ROW_CAP;
+	if (hidden > 0) lines.push(`  ... ${hidden} more rules`);
+	return lines.map(displayLine).join("\n");
 }
 
 /** Step action icon: allow ✓, deny ✗, ask/classify ? (matches the old breakdown icons). */

@@ -1,0 +1,34 @@
+/**
+ * Path shortening for human-readable text: an approval dialog prints the path
+ * guard checks without spending its whole line budget on a workspace prefix.
+ * Only one base ever applies, so a line never mixes forms.
+ */
+import { homedir } from "node:os";
+
+const WINDOWS = process.platform === "win32";
+const TRAILING_SEPARATORS = WINDOWS ? /[\\/]+$/ : /\/+$/;
+const SEPARATOR_AT = WINDOWS ? /^[\\/]/ : /^\//;
+
+/** Shorten `path` against one base, or undefined when the base does not apply. */
+function shorten(path: string, base: string, prefix: "." | "~"): string | undefined {
+	const root = base.replace(TRAILING_SEPARATORS, "");
+	// A filesystem root has nothing to strip: shortening against it would
+	// rewrite every absolute path on the machine.
+	if (!root) return undefined;
+	if (path === root) return prefix;
+	if (!path.startsWith(root)) return undefined;
+	return SEPARATOR_AT.test(path.slice(root.length)) ? prefix + path.slice(root.length) : undefined;
+}
+
+/**
+ * `./x` for a path inside the cwd (the cwd itself is `.`), else `~/x` for a
+ * path inside the home directory (home itself is `~`), else the path as given.
+ *
+ * Plain prefix comparison, no realpath and no case folding: a path that does
+ * not share the raw prefix (a resolved path against an unresolved cwd, or a
+ * prefix differing only in case on a case-insensitive filesystem) stays
+ * absolute by design.
+ */
+export function displayPath(path: string, cwd: string): string {
+	return shorten(path, cwd, ".") ?? shorten(path, homedir(), "~") ?? path;
+}

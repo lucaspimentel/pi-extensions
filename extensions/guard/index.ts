@@ -19,12 +19,12 @@ import { decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitch
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
-import { adaptStructuredCall, decideStructuredCall, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
+import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScopeInTransaction, effectiveAllowSuggestion, readGrantSuggestion } from "./policy/suggest.ts";
 import { parseReadRootInput, parseShellRuleLines, planAllowSave, planDenyRules, validateShellAllowSave, validateShellSave } from "./policy/save.ts";
-import { runExecutionPrompt, runReadGrantPrompt, runWriteEditPrompt, type PromptFlowIO } from "./prompt-flow.ts";
+import { runExecutionPrompt, runReadGrantPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, structuredSavePreview, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, promptActionFor, promptCallSubjects, promptCallText, PromptRefusalError, promptRefusal, recordedRefusal, refusalOutcomeFor, refusalReason, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
 import { createSessionState, footerLabel, mapToolCallToGuardCall, profileEventPayload, profileChangeAllowed, setProfile, toPolicyState, type GuardSessionState } from "./policy/state.ts";
@@ -587,11 +587,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// Observation errors never block unrelated tools.
 		}
 	});
-	/** Structured adapters are opt-in; production enrolls fs_list and fs_manage. */
+	/** Structured adapters are opt-in; see STRUCTURED_ADAPTERS for the enrolled tools. */
 	async function enforceStructured(rt: GuardRuntime, tool: string, input: unknown, adapter: StructuredAdapter, ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId: string, setBase: (base: () => PromptRecordBase) => void) {
 		const cwd = ctx.cwd;
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
-		const identity = JSON.stringify(original);
+		const identity = executionIdentity(original);
 		const rules = original.effects.map(({ subject }) => ({ tool, subject, match: "exact" as const }));
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
@@ -599,7 +599,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
 		});
 		const sameCall = () => {
-			if (JSON.stringify(adaptStructuredCall(adapter, structuredClone(input), cwd)) !== identity) throw new Error("structured call changed during authorization");
+			if (executionIdentity(adaptStructuredCall(adapter, structuredClone(input), cwd)) !== identity) throw new Error("structured call changed during authorization");
 		};
 		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => {
 			const mapped: GuardCall = effect.kind === "remote-write"
@@ -630,7 +630,20 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const policy = policyFor(ctx);
 			const decision = evaluate(policy);
 			const nested = callIsNested(toolCallId);
-			const base = (): PromptRecordBase => ({ tool, class: "structured", kind: "structured", action: decision.action, subjects: original.effects.map((effect) => effect.subject), display: JSON.stringify(original.effects), reason: decision.reason, profile: sessionProfile(), fromCodemode: nested, toolCallId });
+			const titleInput = { tool, headline: decision.headline, call: original, cwd };
+			const base = (): PromptRecordBase => ({
+				tool,
+				class: "structured",
+				kind: "structured",
+				action: decision.action,
+				subjects: original.effects.map((effect) => effect.subject),
+				display: structuredPromptDisplay(titleInput),
+				effects: executionEffects(original),
+				reason: decision.reason,
+				profile: sessionProfile(),
+				fromCodemode: nested,
+				toolCallId,
+			});
 			setBase(base);
 			pi.events.emit("guard:decision", { toolName: tool, class: "structured", call: structuredClone(original), ...decision, enforcement: true, fromCodemode: nested });
 			if (decision.action === "deny") {
@@ -642,15 +655,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				recordPrompt(ctx, () => buildPromptRecord(base(), "headless-deny"));
 				throw recordedRefusal("guard: headless structured prompts deny");
 			}
+			const title = structuredPromptTitle(titleInput);
 			const hypothetical = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, allow: [...policy.config.toolRules.allow, ...rules] } } };
 			const canSaveAllow = !remote && evaluate(hypothetical).action === "allow";
 			const options = ["Allow once", "Deny", ...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []), ...(!remote ? ["Save deny (project)", "Save deny (user)"] : [])];
-			const title = `guard: ${tool}: ${decision.reason}\nEffects: ${JSON.stringify(original.effects)}`;
 			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", async (dialogSignal) => {
 				const choice = await promptIO(ctx).select(title, options, dialogSignal);
 				if (!choice?.startsWith("Save ")) return choice;
 				const scope = choice.endsWith("(project)") ? "project" : "user";
-				const preview = `${choice} to ${configDestination(ctx, scope)}\nThese rules match each effect independently, including in future calls with other effects.\nExact rules: ${JSON.stringify(rules)}\nEffects: ${JSON.stringify(original.effects)}`;
+				const preview = structuredSavePreview(`${choice} to ${configDestination(ctx, scope)}`, rules);
 				const confirm = await promptIO(ctx).select(preview, ["Confirm", "Cancel"], dialogSignal);
 				return confirm === "Confirm" ? choice : undefined;
 			});

@@ -2,6 +2,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
+import { displayPath } from "../shared/display-path.ts";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
 import { CONTROL_CHARS_RE, isValidRev, normalizeInvocation, REMOTE_NAME_RE, type RawInvocation } from "./validate.ts";
 
@@ -23,13 +24,15 @@ export function gitReadAdapter(input: unknown, cwd: string): StructuredCall {
 	const norm = normalizeInvocation(raw);
 	const subcommand = norm.ok ? norm.subcommand : "invalid";
 	const args = norm.ok ? norm.args : (raw.args ?? []);
-	const effects: StructuredEffect[] = [{ kind: "local-read", path: repoCwd, subject: `${subcommand}:${repoCwd}` }];
+	const effects: StructuredEffect[] = [{ kind: "local-read", path: repoCwd, subject: `${subcommand}:${repoCwd}`, label: `git ${subcommand}` }];
 	if (subcommand === "config" && args.includes("--global")) {
 		const globalCfg = join(homedir(), ".gitconfig");
-		effects.push({ kind: "local-read", path: globalCfg, subject: `config:${globalCfg}` });
+		effects.push({ kind: "local-read", path: globalCfg, subject: `config:${globalCfg}`, label: "read global config" });
 	}
 	return {
 		identity: JSON.stringify({ subcommand, args, cwd: repoCwd }),
+		summary: `git ${subcommand} in ${displayPath(repoCwd, cwd)}`,
+		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
 		effects,
 	};
 }
@@ -477,7 +480,7 @@ export function buildGitWriteArgv(n: NormalizedGitWrite): string[] {
 	}
 }
 
-function writeSubjectLabel(n: NormalizedGitWrite): string {
+function writeSubjectTag(n: NormalizedGitWrite): string {
 	switch (n.action) {
 		case "commit":
 			return n.amend ? "commit-amend" : "commit";
@@ -504,17 +507,112 @@ export function writeTargetPaths(n: NormalizedGitWrite): string[] {
 export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 	const n = normalizeGitWrite(input, cwd);
 	const c = n.cwd;
-	const label = writeSubjectLabel(n);
-	const effects: StructuredEffect[] = [{ kind: "local-write", path: c, subject: `${label}:${c}` }];
+	const subjectTag = writeSubjectTag(n);
+	const effects: StructuredEffect[] = [{ kind: "local-write", path: c, subject: `${subjectTag}:${c}`, label: gitWriteRepoLabel(n) }];
 	if (n.action === "push") {
 		const kind = n.forceWithLease ? "push-force-with-lease" : "push";
-		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}` });
+		const label = n.forceWithLease
+			? `force-push ${n.ref} to ${n.remote} (with lease)`
+			: `push ${n.ref} to ${n.remote}`;
+		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}`, label });
 	} else if (n.action === "worktree_add" || n.action === "worktree_remove") {
-		effects.push({ kind: "local-write", path: n.path, subject: `${label}:target:${n.path}` });
+		const label = n.action === "worktree_add" ? "create worktree" : "remove worktree";
+		effects.push({ kind: "local-write", path: n.path, subject: `${subjectTag}:target:${n.path}`, label });
 	} else {
+		const pathLabel = gitWritePathLabel(n);
 		for (const target of writeTargetPaths(n)) {
-			effects.push({ kind: "local-write", path: target, subject: `${label}:${target}` });
+			effects.push({ kind: "local-write", path: target, subject: `${subjectTag}:${target}`, label: pathLabel });
 		}
 	}
-	return { identity: JSON.stringify(n), effects };
+	return {
+		identity: JSON.stringify(n),
+		summary: gitWriteSummary(n, cwd),
+		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
+		effects,
+	};
+}
+
+/** The dialog label of the repository effect, the one whose subject is the repo cwd. */
+function gitWriteRepoLabel(n: NormalizedGitWrite): string {
+	switch (n.action) {
+		case "stage":
+		case "fetch":
+		case "pull":
+		case "rebase":
+		case "stash":
+		case "switch":
+			return n.action;
+		case "commit":
+			return n.amend ? "amend" : "commit";
+		case "push":
+			return "update refs";
+		case "branch":
+			if (n.operation === "create") return "create branch";
+			if (n.operation === "delete") return "delete branch";
+			return "rename branch";
+		default:
+			return "update repository";
+	}
+}
+
+/** The dialog label of one path effect: what the call does to that path. */
+function gitWritePathLabel(n: NormalizedGitWrite): string {
+	if (n.action === "restore") return n.staged ? "unstage" : "restore";
+	if (n.action === "rm") return n.cached ? "untrack" : "remove";
+	return "stage";
+}
+
+/** Counted noun for a path list: `1 path`, `3 paths`. */
+function countPaths(count: number): string {
+	return count === 1 ? "1 path" : `${count} paths`;
+}
+
+/**
+ * One display line for a git write. Never the commit or stash message and never
+ * the argv: only the action, its refs and the repository, which is what the
+ * approval is about.
+ */
+function gitWriteSummary(n: NormalizedGitWrite, cwd: string): string {
+	const r = displayPath(n.cwd, cwd);
+	switch (n.action) {
+		case "stage":
+			return n.all ? `stage all changes in ${r}` : `stage ${countPaths(n.paths.length)} in ${r}`;
+		case "commit":
+			return n.amend ? `amend the last commit in ${r}` : `commit staged changes in ${r}`;
+		case "push":
+			return `push ${n.ref} to ${n.remote} from ${r}${n.forceWithLease ? ", force with lease" : ""}${n.setUpstream ? ", set upstream" : ""}`;
+		case "fetch": {
+			let from = "fetch the default remote";
+			if (n.all) from = "fetch all remotes";
+			else if (n.remote !== undefined) from = `fetch ${n.remote}`;
+			return `${from} into ${r}${n.prune ? " with prune" : ""}`;
+		}
+		case "pull": {
+			let from = "pull the upstream";
+			if (n.remote !== undefined) from = n.branch !== undefined ? `pull ${n.remote} ${n.branch}` : `pull ${n.remote}`;
+			return `${from} into ${r}${n.rebase ? " (rebase)" : " (fast-forward only)"}`;
+		}
+		case "rebase":
+			if (n.operation !== "start") return `${n.operation} the rebase in ${r}`;
+			return n.onto !== undefined ? `rebase onto ${n.onto} from ${n.upstream ?? "the upstream"} in ${r}` : `rebase onto ${n.upstream ?? "the upstream"} in ${r}`;
+		case "stash":
+			if (n.operation !== "push") return `${n.operation} ${n.stashRef ?? "the latest stash"} in ${r}`;
+			return `stash changes in ${r}${n.includeUntracked ? " including untracked files" : ""}`;
+		case "restore":
+			return `restore ${countPaths(n.paths.length)} in ${r}${n.staged ? " (staged)" : ""}${n.source !== undefined ? ` from ${n.source}` : ""}`;
+		case "rm":
+			return `remove ${countPaths(n.paths.length)} from ${r}${n.cached ? " (index only)" : ""}${n.recursive ? " recursively" : ""}`;
+		case "switch":
+			return n.create
+				? `create and switch to ${n.branch}${n.startPoint !== undefined ? ` from ${n.startPoint}` : ""} in ${r}`
+				: `switch to ${n.branch} in ${r}`;
+		case "branch":
+			if (n.operation === "create") return `create branch ${n.branch}${n.startPoint !== undefined ? ` at ${n.startPoint}` : ""} in ${r}`;
+			if (n.operation === "delete") return `delete branch ${n.branch}${n.force ? " (force)" : ""} in ${r}`;
+			return `rename branch ${n.branch} to ${n.newName ?? "the new name"} in ${r}`;
+		case "worktree_add":
+			return `add worktree ${displayPath(n.path, cwd)}${n.branch !== undefined ? ` on new branch ${n.branch}` : ""}${n.commitish !== undefined ? ` at ${n.commitish}` : ""} from ${r}`;
+		case "worktree_remove":
+			return `remove worktree ${displayPath(n.path, cwd)}${n.force ? " (force)" : ""} from ${r}`;
+	}
 }

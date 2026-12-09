@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { maskedReadPathReason, type PolicyState } from "../guard/policy/decision.ts";
 import { maskReadCell } from "../guard/policy/profiles.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
-import { LS_DEFAULT_LIMIT, LS_MAX_LIMIT, normalizeFsList, normalizeFsManage, type FsListAction, type FsManageAction, type NormalizedFsList } from "./adapters.ts";
+import { chmodMode, LS_DEFAULT_LIMIT, LS_MAX_LIMIT, normalizeFsList, normalizeFsManage, type FsListAction, type FsManageAction, type NormalizedFsList } from "./adapters.ts";
 import { containsProtectedDescendant, isCwdOrAncestorOrRoot, isProtectedLexicalOrReal, pathExistsLstat, readRefusal, tryRealpath, writeRefusal } from "./safety.ts";
 
 export const WC_MAX_BYTES = 16 * 1024 * 1024;
@@ -255,7 +255,7 @@ function runFsManage(input: unknown, policy: PolicyState | null, cwd: string, si
 					return errorResult("fs_manage", action, `refusing chmod on symbolic link: ${normalized.path}`);
 				}
 				chmodSync(normalized.path, normalized.mode);
-				return okResult(`chmod ${normalized.mode.toString(8).padStart(4, "0")} ${normalized.path}`, { action });
+				return okResult(`chmod ${chmodMode(normalized.mode)} ${normalized.path}`, { action });
 			}
 			case "ln": {
 				const readErr = readRefusal(normalized.target, policy);

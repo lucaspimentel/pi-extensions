@@ -13,14 +13,14 @@
  * `guard-prompt-v2` rather than reinterpreting records already written into
  * existing sessions.
  */
-import { truncateCommand } from "./prompt-flow.ts";
+import { STRUCTURED_ROW_CAP, truncateCommand } from "./prompt-flow.ts";
 import { DialogCancelledError } from "./dialogs.ts";
 import { RuntimeNotReadyError } from "./runtime.ts";
 import type { DecisionAction, GuardCall } from "./policy/decision.ts";
 import type { ShellCommandAnalysis } from "./policy/shellast.ts";
 
 /** Session entry type of one prompt or refusal record. */
-export const GUARD_PROMPT_CUSTOM_TYPE = "guard-prompt-v1";
+export const GUARD_PROMPT_CUSTOM_TYPE = "guard-prompt-v2";
 
 /** The pre-dialog decision action the record was taken from. */
 export type PromptAction = "allow" | "prompt" | "deny";
@@ -62,15 +62,30 @@ export interface PromptRecordBase {
 	action?: PromptAction;
 	/** Guard's canonical per-step subjects, capped at PROMPT_RECORD_SUBJECT_LIMIT. */
 	subjects: string[];
-	/** The capped text the dialog showed: the command, or the path. */
+	/**
+	 * The text the dialog showed: the command, or the path, capped by the
+	 * shared window. For a structured call it is the approval title built for
+	 * the dialog (or, for a deny or headless refusal, the one that would have
+	 * been built): shortened paths, not escaped, bounded to
+	 * PROMPT_RECORD_DISPLAY_LINES lines of the shared window each.
+	 */
 	display: string;
+	/** Structured calls only: every effect, exact and absolute, never row-capped. */
+	effects?: PromptRecordEffect[];
 	reason: string;
 	profile: string;
 	fromCodemode: boolean;
 	toolCallId: string;
 }
 
-/** The permanent payload of one `guard-prompt-v1` entry. */
+/** One effect of a structured call, kept as the exact text guard matched. */
+export interface PromptRecordEffect {
+	kind: string;
+	path?: string;
+	subject: string;
+}
+
+/** The permanent payload of one `guard-prompt-v2` entry. */
 export interface PromptRecord extends PromptRecordBase {
 	outcome: PromptOutcome;
 	/** Omitted when no dialog opened; the whole lease, never the classifier. */
@@ -109,6 +124,18 @@ export function promptRecordText(text: string): string {
  * session file, and truncation above it still uses the shared window.
  */
 export const PROMPT_RECORD_SUBJECT_LIMIT = 4000;
+
+/** Line bound for a structured `display`: header, summary, row cap, and overflow. */
+export const PROMPT_RECORD_DISPLAY_LINES = STRUCTURED_ROW_CAP + 3;
+
+/**
+ * Cap a multi-line display text: keep the first PROMPT_RECORD_DISPLAY_LINES
+ * lines, each in the shared window. A structured title is already built within
+ * this bound, so the function is a backstop for a title an adapter grew.
+ */
+export function promptRecordLines(text: string): string {
+	return text.split("\n").slice(0, PROMPT_RECORD_DISPLAY_LINES).map((line) => truncateCommand(line)).join("\n");
+}
 
 /** Cap one ledger subject: exact canonical text, windowed only past the bound. */
 export function promptRecordSubject(text: string): string {
@@ -156,13 +183,20 @@ export function buildPromptRecord(base: PromptRecordBase, outcome: PromptOutcome
 		kind: base.kind,
 		outcome,
 		subjects: base.subjects.map(promptRecordSubject),
-		display: promptRecordText(base.display),
+		display: base.kind === "structured" ? promptRecordLines(base.display) : promptRecordText(base.display),
 		reason: details.reason ?? base.reason,
 		profile: base.profile,
 		fromCodemode: base.fromCodemode,
 		toolCallId: base.toolCallId,
 	};
 	if (base.action !== undefined) record.action = base.action;
+	if (base.effects !== undefined) {
+		record.effects = base.effects.map((effect) => ({
+			kind: effect.kind,
+			...(effect.path !== undefined ? { path: promptRecordSubject(effect.path) } : {}),
+			subject: promptRecordSubject(effect.subject),
+		}));
+	}
 	if (details.dialogMs !== undefined) record.dialogMs = Math.max(0, Math.round(details.dialogMs));
 	if (details.rules && details.rules.length) record.rules = details.rules.map(promptRecordText);
 	if (details.scope !== undefined) record.scope = details.scope;

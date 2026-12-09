@@ -143,7 +143,48 @@ test("ledger subjects keep their own bound while dialog text takes the window", 
 	const longPath = { kind: "local-write", tool: "write", path: "/" + "d".repeat(400) + "/file.ts" } as const;
 	assert.ok(promptCallText(longPath).length <= 300);
 	assert.match(promptCallText(longPath), /\.\.\. \(\+\d+ more chars\) \.\.\./);
-	assert.equal(GUARD_PROMPT_CUSTOM_TYPE, "guard-prompt-v1");
+	assert.equal(GUARD_PROMPT_CUSTOM_TYPE, "guard-prompt-v2");
+});
+
+test("a structured record keeps the built title and the exact effects", () => {
+	const long = "/" + "d".repeat(5000) + "/f.ts";
+	const base = {
+		tool: "fs_manage",
+		class: "structured",
+		kind: "structured",
+		action: "prompt" as const,
+		subjects: [`remove:${long}`],
+		display: ["guard: fs_manage: requires approval", "remove ./x", "  local-write  remove ./x", ...Array.from({ length: 10 }, (_, i) => `  filler ${i}`)].join("\n"),
+		effects: [
+			{ kind: "local-write", path: long, subject: `remove:${long}` },
+			{ kind: "remote-write", subject: "push:repo:origin:main" },
+		],
+		reason: `structured tool requires approval: remove:${long}`,
+		profile: "default",
+		fromCodemode: false,
+		toolCallId: "call-1",
+	};
+	const record = buildPromptRecord(base, "allow-once", { dialogMs: 1200 });
+	// A structured display keeps at most the documented line count, each in the window.
+	const lines = record.display.split("\n");
+	assert.ok(lines.length <= 8);
+	for (const line of lines) assert.ok(line.length <= 300);
+	assert.equal(lines[0], "guard: fs_manage: requires approval");
+	// Effects are exact, absolute, and capped only by the much larger subject bound.
+	assert.equal(record.effects?.length, 2);
+	assert.equal(record.effects?.[0].path?.length, PROMPT_RECORD_SUBJECT_LIMIT);
+	assert.equal(record.effects?.[0].subject.length, PROMPT_RECORD_SUBJECT_LIMIT);
+	assert.equal(record.effects?.[1].kind, "remote-write");
+	assert.equal("path" in (record.effects?.[1] ?? {}), false);
+	assert.equal((record.effects?.[0] as Record<string, unknown>).label, undefined);
+	assert.equal(record.reason, base.reason);
+	// A non-structured record keeps the single-window display and no effects.
+	const shell = buildPromptRecord({
+		tool: "bash", class: "host-shell", kind: "host-shell", subjects: [], display: "git status",
+		reason: "asks", profile: "default", fromCodemode: false, toolCallId: "call-2",
+	}, "allow-once");
+	assert.equal(shell.display, "git status");
+	assert.equal("effects" in shell, false);
 });
 
 test("promptActionFor, promptCallText, and promptCallSubjects project one call", () => {

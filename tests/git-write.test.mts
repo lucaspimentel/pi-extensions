@@ -101,65 +101,65 @@ test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and reso
 	const cwd = resolve("/work/repo");
 	const sub = resolve("/work/repo/sub");
 	assert.deepEqual(gitReadAdapter({ subcommand: "status", cwd: "sub" }, cwd).effects, [
-		{ kind: "local-read", path: sub, subject: `status:${sub}` },
+		{ kind: "local-read", path: sub, subject: `status:${sub}`, label: "git status" },
 	]);
 	assert.deepEqual(gitReadAdapter({ subcommand: "status", cwd: "~/other" }, cwd).effects, [
-		{ kind: "local-read", path: join(homedir(), "other"), subject: `status:${join(homedir(), "other")}` },
+		{ kind: "local-read", path: join(homedir(), "other"), subject: `status:${join(homedir(), "other")}`, label: "git status" },
 	]);
 
 	assert.deepEqual(gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd).effects, [
-		{ kind: "local-read", path: cwd, subject: `config:${cwd}` },
-		{ kind: "local-read", path: join(homedir(), ".gitconfig"), subject: `config:${join(homedir(), ".gitconfig")}` },
+		{ kind: "local-read", path: cwd, subject: `config:${cwd}`, label: "git config" },
+		{ kind: "local-read", path: join(homedir(), ".gitconfig"), subject: `config:${join(homedir(), ".gitconfig")}`, label: "read global config" },
 	]);
 
 	assert.deepEqual(gitWriteAdapter({ action: "stage", all: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stage:${cwd}` },
+		{ kind: "local-write", path: cwd, subject: `stage:${cwd}`, label: "stage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "stage", paths: ["a.ts"] }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stage:${cwd}` },
-		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `stage:${resolve(cwd, "a.ts")}` },
+		{ kind: "local-write", path: cwd, subject: `stage:${cwd}`, label: "stage" },
+		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `stage:${resolve(cwd, "a.ts")}`, label: "stage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "commit", message: "m", amend: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `commit-amend:${cwd}` },
+		{ kind: "local-write", path: cwd, subject: `commit-amend:${cwd}`, label: "amend" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "stash", operation: "drop" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stash-drop:${cwd}` },
+		{ kind: "local-write", path: cwd, subject: `stash-drop:${cwd}`, label: "stash" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "restore", paths: ["a.ts"], staged: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `restore-staged:${cwd}` },
-		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `restore-staged:${resolve(cwd, "a.ts")}` },
+		{ kind: "local-write", path: cwd, subject: `restore-staged:${cwd}`, label: "update repository" },
+		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `restore-staged:${resolve(cwd, "a.ts")}`, label: "unstage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `push:${cwd}` },
-		{ kind: "remote-write", subject: `push:${cwd}:origin:main` },
+		{ kind: "local-write", path: cwd, subject: `push:${cwd}`, label: "update refs" },
+		{ kind: "remote-write", subject: `push:${cwd}:origin:main`, label: "push main to origin" },
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "push", remote: "origin", ref: "main", forceWithLease: true }, cwd).effects,
 		[
-			{ kind: "local-write", path: cwd, subject: `push:${cwd}` },
-			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main` },
+			{ kind: "local-write", path: cwd, subject: `push:${cwd}`, label: "update refs" },
+			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main`, label: "force-push main to origin (with lease)" },
 		],
 	);
 	const wt = resolve("/work/wt");
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_add", path: "../wt", branch: "feat" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_add:${cwd}` },
-		{ kind: "local-write", path: wt, subject: `worktree_add:target:${wt}` },
+		{ kind: "local-write", path: cwd, subject: `worktree_add:${cwd}`, label: "update repository" },
+		{ kind: "local-write", path: wt, subject: `worktree_add:target:${wt}`, label: "create worktree" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_remove:${cwd}` },
-		{ kind: "local-write", path: wt, subject: `worktree_remove:target:${wt}` },
+		{ kind: "local-write", path: cwd, subject: `worktree_remove:${cwd}`, label: "update repository" },
+		{ kind: "local-write", path: wt, subject: `worktree_remove:target:${wt}`, label: "remove worktree" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt", force: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_remove-force:${cwd}` },
-		{ kind: "local-write", path: wt, subject: `worktree_remove-force:target:${wt}` },
+		{ kind: "local-write", path: cwd, subject: `worktree_remove-force:${cwd}`, label: "update repository" },
+		{ kind: "local-write", path: wt, subject: `worktree_remove-force:target:${wt}`, label: "remove worktree" },
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old" }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch-delete:${cwd}` }],
+		[{ kind: "local-write", path: cwd, subject: `branch-delete:${cwd}`, label: "delete branch" }],
 	);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old", force: true }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch-delete-force:${cwd}` }],
+		[{ kind: "local-write", path: cwd, subject: `branch-delete-force:${cwd}`, label: "delete branch" }],
 	);
 });
 
@@ -353,4 +353,52 @@ test("git_write integration: stage, commit, headless deny, push, symlink escape,
 		assert.ok(!/credential\.helper/i.test(globalList.content[0].text));
 		assert.ok(!/extraheader/i.test(globalList.content[0].text));
 	});
+});
+
+test("git adapters name each action for the approval dialog without leaking messages", () => {
+	const cwd = resolve("/work/repo");
+	const dialog = (input: Record<string, unknown>) => {
+		const call = gitWriteAdapter(input, cwd);
+		return [call.summary, call.summaryCoversEffects === true];
+	};
+	assert.deepEqual(dialog({ action: "stage", all: true }), ["stage all changes in .", true]);
+	assert.deepEqual(dialog({ action: "stage", paths: ["a.ts", "b.ts"] }), ["stage 2 paths in .", false]);
+	assert.deepEqual(dialog({ action: "commit", message: "secret message" }), ["commit staged changes in .", true]);
+	assert.deepEqual(dialog({ action: "commit", message: "secret message", amend: true }), ["amend the last commit in .", true]);
+	assert.deepEqual(dialog({ action: "push", remote: "origin", ref: "main" }), ["push main to origin from .", false]);
+	assert.deepEqual(
+		dialog({ action: "push", remote: "origin", ref: "main", forceWithLease: true, setUpstream: true }),
+		["push main to origin from ., force with lease, set upstream", false],
+	);
+	assert.deepEqual(dialog({ action: "fetch", remote: "origin", prune: true }), ["fetch origin into . with prune", true]);
+	assert.deepEqual(dialog({ action: "fetch", all: true }), ["fetch all remotes into .", true]);
+	assert.deepEqual(dialog({ action: "fetch" }), ["fetch the default remote into .", true]);
+	assert.deepEqual(dialog({ action: "pull", remote: "origin", branch: "main", rebase: true }), ["pull origin main into . (rebase)", true]);
+	assert.deepEqual(dialog({ action: "pull" }), ["pull the upstream into . (fast-forward only)", true]);
+	assert.deepEqual(dialog({ action: "rebase", upstream: "main" }), ["rebase onto main in .", true]);
+	assert.deepEqual(dialog({ action: "rebase", upstream: "main", onto: "base" }), ["rebase onto base from main in .", true]);
+	assert.deepEqual(dialog({ action: "rebase", operation: "continue" }), ["continue the rebase in .", true]);
+	assert.deepEqual(dialog({ action: "stash", operation: "push", includeUntracked: true }), ["stash changes in . including untracked files", true]);
+	assert.deepEqual(dialog({ action: "stash", operation: "pop", stashRef: "stash@{0}" }), ["pop stash@{0} in .", true]);
+	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], staged: true }), ["restore 1 path in . (staged)", false]);
+	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], source: "HEAD~1" }), ["restore 1 path in . from HEAD~1", false]);
+	assert.deepEqual(dialog({ action: "rm", paths: ["a.ts", "b.ts"], cached: true, recursive: true }), ["remove 2 paths from . (index only) recursively", false]);
+	assert.deepEqual(dialog({ action: "switch", branch: "feat" }), ["switch to feat in .", true]);
+	assert.deepEqual(dialog({ action: "switch", branch: "feat", create: true, startPoint: "main" }), ["create and switch to feat from main in .", true]);
+	assert.deepEqual(dialog({ action: "branch", operation: "create", branch: "feat", startPoint: "main" }), ["create branch feat at main in .", true]);
+	assert.deepEqual(dialog({ action: "branch", operation: "delete", branch: "old", force: true }), ["delete branch old (force) in .", true]);
+	assert.deepEqual(dialog({ action: "branch", operation: "rename", branch: "a", newName: "b" }), ["rename branch a to b in .", true]);
+	assert.deepEqual(dialog({ action: "worktree_add", path: "../wt", branch: "feat", commitish: "main" }), ["add worktree /work/wt on new branch feat at main from .", false]);
+	assert.deepEqual(dialog({ action: "worktree_remove", path: "../wt", force: true }), ["remove worktree /work/wt (force) from .", false]);
+	// The message never reaches the dialog, in any action.
+	for (const input of [{ action: "commit", message: "leaked" }, { action: "stash", operation: "push", message: "leaked" }]) {
+		assert.doesNotMatch(gitWriteAdapter(input, cwd).summary, /leaked/);
+	}
+	// git_read names its subcommand and repository.
+	const read = gitReadAdapter({ subcommand: "log", cwd: "sub" }, cwd);
+	assert.equal(read.summary, "git log in ./sub");
+	assert.equal(read.summaryCoversEffects, true);
+	const global = gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd);
+	assert.equal(global.summaryCoversEffects, undefined, "two effects are never collapsed");
+	assert.deepEqual(global.effects.map((effect) => effect.label), ["git config", "read global config"]);
 });

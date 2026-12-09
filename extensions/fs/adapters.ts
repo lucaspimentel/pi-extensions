@@ -1,6 +1,7 @@
 /** Pure input normalization and Guard structured-tool adapters for fs_list and fs_manage. */
 import { resolve } from "node:path";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
+import { displayPath } from "../shared/display-path.ts";
 import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
 
 export { resolveInputPath };
@@ -47,11 +48,21 @@ export function normalizeFsList(input: unknown, cwd: string): NormalizedFsList {
 	throw new Error(`fs_list: unknown action '${String(action)}'`);
 }
 
+const FS_LIST_LABELS: Record<FsListAction, string> = {
+	ls: "list",
+	stat: "stat",
+	wc: "count",
+};
+
 export function fsListAdapter(input: unknown, cwd: string): StructuredCall {
 	const normalized = normalizeFsList(input, cwd);
+	const target = displayPath(normalized.path, cwd);
+	const label = FS_LIST_LABELS[normalized.action];
 	return {
 		identity: JSON.stringify(normalized),
-		effects: [{ kind: "local-read", path: normalized.path, subject: `${normalized.action}:${normalized.path}` }],
+		summary: normalized.action === "wc" ? `count lines, words, and bytes in ${target}` : `${label} ${target}`,
+		summaryCoversEffects: true,
+		effects: [{ kind: "local-read", path: normalized.path, subject: `${normalized.action}:${normalized.path}`, label }],
 	};
 }
 
@@ -105,37 +116,62 @@ export function normalizeFsManage(input: unknown, cwd: string): NormalizedFsMana
 	}
 }
 
-function fsEffect(kind: StructuredEffect["kind"], path: string, subject: string): StructuredEffect {
-	return kind === "remote-write" ? { kind, subject } : { kind, path, subject };
+function fsEffect(kind: "local-read" | "local-write", path: string, subject: string, label: string): StructuredEffect {
+	return { kind, path, subject, label };
 }
 
 export function fsManageAdapter(input: unknown, cwd: string): StructuredCall {
 	const normalized = normalizeFsManage(input, cwd);
+	const d = (path: string) => displayPath(path, cwd);
 	let effects: StructuredEffect[];
+	let summary: string;
 	switch (normalized.action) {
 		case "mkdir":
-		case "remove":
-		case "chmod":
-			effects = [fsEffect("local-write", normalized.path, `${normalized.action}:${normalized.path}`)];
+			effects = [fsEffect("local-write", normalized.path, `mkdir:${normalized.path}`, "create directory")];
+			// "and missing parents" rather than "recursive": that is the flag's effect here.
+			summary = `create directory ${d(normalized.path)}${normalized.recursive ? " and missing parents" : ""}`;
 			break;
+		case "remove":
+			effects = [fsEffect("local-write", normalized.path, `remove:${normalized.path}`, "remove")];
+			summary = `remove ${d(normalized.path)}${normalized.recursive ? " recursively" : ""}`;
+			break;
+		case "chmod": {
+			const mode = chmodMode(normalized.mode);
+			effects = [fsEffect("local-write", normalized.path, `chmod:${normalized.path}`, `chmod ${mode}`)];
+			summary = `chmod ${mode} ${d(normalized.path)}`;
+			break;
+		}
 		case "move":
 			effects = [
-				fsEffect("local-write", normalized.source, `move:source:${normalized.source}`),
-				fsEffect("local-write", normalized.destination, `move:destination:${normalized.destination}`),
+				fsEffect("local-write", normalized.source, `move:source:${normalized.source}`, "move from"),
+				fsEffect("local-write", normalized.destination, `move:destination:${normalized.destination}`, "move to"),
 			];
+			summary = `move ${d(normalized.source)} to ${d(normalized.destination)}`;
 			break;
 		case "copy":
 			effects = [
-				fsEffect("local-read", normalized.source, `copy:read:${normalized.source}`),
-				fsEffect("local-write", normalized.destination, `copy:write:${normalized.destination}`),
+				fsEffect("local-read", normalized.source, `copy:read:${normalized.source}`, "read"),
+				fsEffect("local-write", normalized.destination, `copy:write:${normalized.destination}`, "write"),
 			];
+			summary = `copy ${d(normalized.source)} to ${d(normalized.destination)}${normalized.recursive ? " recursively" : ""}`;
 			break;
 		case "ln":
 			effects = [
-				fsEffect("local-read", normalized.target, `ln:read:${normalized.target}`),
-				fsEffect("local-write", normalized.link, `ln:write:${normalized.link}`),
+				fsEffect("local-read", normalized.target, `ln:read:${normalized.target}`, "link target"),
+				fsEffect("local-write", normalized.link, `ln:write:${normalized.link}`, "create link"),
 			];
+			summary = `link ${d(normalized.link)} to ${d(normalized.target)}`;
 			break;
 	}
-	return { identity: JSON.stringify(normalized), effects };
+	return {
+		identity: JSON.stringify(normalized),
+		summary,
+		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
+		effects,
+	};
+}
+
+/** The octal mode a chmod call applies, in the spelling the dialog shows. */
+export function chmodMode(mode: number): string {
+	return `0${mode.toString(8).padStart(3, "0")}`;
 }
