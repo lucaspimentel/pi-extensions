@@ -482,13 +482,8 @@ test("the real classifier request carries the tool name and path, evaluates once
 		assert.match(registry.prompts[0], /request_read_access/);
 		assert.ok(registry.prompts[0].includes(JSON.stringify({ path: requestPath })), "the serialized request path reaches the classifier");
 		assert.equal(result.isError, true);
-		if (process.platform === "win32") {
-			assert.equal(calls.length, 0);
-			assert.match(resultText(result), /not an absolute path/);
-		} else {
-			assert.equal(calls.length, 1, "an allow verdict still reaches the dialog");
-			assert.match(resultText(result), /the request was not approved/);
-		}
+		assert.equal(calls.length, 1, "an allow verdict still reaches the dialog");
+		assert.match(resultText(result), /the request was not approved/);
 		await shutdownSession(h);
 	});
 });
@@ -545,13 +540,8 @@ test("classifierEnvironment and classifierAllow reach the prompt without bypassi
 		assert.equal(registry.prompts.length, 1, "the configured lists do not block evaluation");
 		assert.match(registry.prompts[0], /Trusted fixture domain: example\.test/);
 		assert.match(registry.prompts[0], /Reading fixture directories under the real home/);
-		if (process.platform === "win32") {
-			assert.equal(calls.length, 0);
-			assert.match(resultText(result), /not an absolute path/);
-		} else {
-			assert.equal(calls.length, 1, "the configured lists do not bypass evaluation either");
-			assert.match(resultText(result), /the request was not approved/);
-		}
+		assert.equal(calls.length, 1, "the configured lists do not bypass evaluation either");
+		assert.match(resultText(result), /the request was not approved/);
 		await shutdownSession(h);
 	});
 });
