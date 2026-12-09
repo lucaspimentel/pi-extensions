@@ -422,8 +422,7 @@ function evaluateHostShell(
 		// the whole command.
 		if (shell === "host-bash") {
 			const researchBreakdown: BreakdownReliability = { available: false, reason: "research runs a whole-command read-only-tier check" };
-			const cmd = call.command ?? "";
-			if (cmd.trim() === "") return { decision: { action: "deny", reason: "research: no command to prove read-only" }, steps: [], breakdown: researchBreakdown };
+			if (call.command.trim() === "") return { decision: { action: "deny", reason: "research: no command to prove read-only" }, steps: [], breakdown: researchBreakdown };
 			const tier = researchTierReason(analysis, config);
 			if (tier !== null) return { decision: { action: "allow", reason: tier }, steps: [], breakdown: researchBreakdown };
 			return { decision: { action: "deny", reason: "research: only read-only-tier commands run" }, steps: [], breakdown: researchBreakdown };

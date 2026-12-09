@@ -23,15 +23,12 @@ test("the read-tool clause sits before the HostBash rules sentence", () => {
 	assert.ok(text.indexOf(clause) < text.indexOf("Subject to HostBash rules"));
 	assert.equal(bashToolDescription("NATIVE", false, "  "), bashToolDescription("NATIVE"), "a blank clause changes nothing");
 	assert.equal(bashToolDescription("NATIVE", false, ` ${clause} `), bashToolDescription("NATIVE", false, clause), "a padded clause is normalized");
-	// A clause is data: the same clause renders byte-identically every time.
-	assert.equal(bashToolDescription("NATIVE", false, clause), bashToolDescription("NATIVE", false, clause));
 });
 
 test("the expansion note appears only where the host shell prompts", () => {
 	const gated = bashToolDescription("NATIVE", true);
 	assert.ok(gated.endsWith(` ${HOST_SHELL_EXPANSION_NOTE}`));
 	assert.doesNotMatch(bashToolDescription("NATIVE"), /expands \$VAR/);
-	assert.doesNotMatch(bashToolDescription("NATIVE", false), /expands \$VAR/);
 	const withClause = bashToolDescription("NATIVE", true, "GitHub reads are gh_read, not a shell.");
 	assert.ok(withClause.includes(`GitHub reads are gh_read, not a shell. Subject to HostBash rules`));
 	assert.ok(withClause.endsWith(HOST_SHELL_EXPANSION_NOTE));

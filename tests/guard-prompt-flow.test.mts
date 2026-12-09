@@ -998,7 +998,6 @@ function readDeps(overrides: Partial<Parameters<typeof runReadGrantPrompt>[0]> =
 	return {
 		io: makeIO().io,
 		signal: signal(),
-		workerName: "request_read_access",
 		requestPath: "/home/user/shared/data.csv",
 		suggestedRoot: "/home/user/shared",
 		scopes: ["project", "user"],

@@ -304,7 +304,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const model = classifierModel(ctx);
 		if (!model || !config) return { verdict: "no_match" as const, reason: "no classifier model available" };
 		const tool = call.kind === "host-shell" ? call.shell === "pwsh" ? "pwsh" : "HostBash" : "tool" in call ? call.tool : call.kind === "web-fetch" ? "webfetch" : "unknown";
-		const input = call.kind === "host-shell" ? { command: call.command ?? "" } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
+		const input = call.kind === "host-shell" ? { command: call.command } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
 		return { ...await classifyAction((m, cc) => ctx.modelRegistry.streamSimple(m, cc).result(), model, tool, input, resolvedClassifierConfig(config), classifierCache), modelId: String(model.id) };
 	}
 	function mappedCall(name: string, input: Record<string, unknown>) {
@@ -428,7 +428,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 		if (runtime) {
 			dialogs.invalidate("approval expired after a session replacement");
-			await runtime.dispose(fresh ? "session replacement" : "session tree/cwd replacement");
+			await runtime.dispose();
 		}
 		lastCtx = ctx;
 		if (fresh || !state || !config) {
@@ -883,6 +883,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		// iteration's own decision (see refusalBase). The payload is still built
 		// inside the record's own try.
 		const mappedOnce = mappedCall(name, input);
+		if (mappedOnce.call.kind !== "host-shell") throw new Error("guard: only host-shell calls support execution authorization");
+		const shellCall = mappedOnce.call;
 		const baseFor = (action: PromptAction | undefined, reason: string): PromptRecordBase => recordBaseFor(name, mappedOnce, reason, action, analysis, nested, toolCallId);
 		/**
 		 * Refuse this call on a decision that denies, recording that decision: the
@@ -912,15 +914,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// ever changes.
 			if (!ctx.hasUI) throw promptRefusal("headless-deny", `guard: headless prompts deny${originSuffix(nested)}`, refusalBase);
 		const policy = policyFor(ctx);
-		const call = mappedCall(name, input).call;
-		const shellCall = call.kind === "host-shell" ? call : null;
-		const explanation = shellCall ? explainHostShellCommand(shellCall, policy, analysis) : null;
+		const explanation = explainHostShellCommand(shellCall, policy, analysis);
 		// Persistent saves require guard's editor stages. Capability-limited
 		// hosts keep the once actions; missing capabilities are detected BEFORE
 		// the dialog so save actions are never offered and then fail.
 		const stages = customStagesFor(ctx);
-		const allowPlan = shellCall && explanation && stages ? planAllowSave(shellCall, policy, explanation, analysis) : null;
-		const denySaveSupported = shellCall !== null && stages;
+		const allowPlan = stages ? planAllowSave(shellCall, policy, explanation, analysis) : null;
+		const denySaveSupported = stages;
 		// Eligibility for "Allow for this session": an eligible allow plan (which
 		// itself requires guard's editor stages and rejects explicit asks) plus a
 		// workspace whose canonical identity resolves. An unresolvable identity
@@ -931,10 +931,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		// this exact call under a pure re-decision, minus any the inherited
 		// restriction refuses (a child cannot escalate through the dialog).
 		const session = state;
-		const switchRungs = shellCall && session
+		const switchRungs = session
 			? qualifyingSwitchRungs(shellCall, policy, analysis).filter((rung) => profileChangeAllowed(session, rung).ok)
 			: [];
-		const commandText = shellCall ? shellCall.command : "";
 		// The gate holds the UI lease only across pre-display validation, the
 		// complete interaction, and post-answer validation. Persistence and
 		// execution happen after the lease is released, so the transition this
@@ -944,7 +943,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			io: promptIO(ctx),
 			signal: dialogSignal,
 			toolName: name,
-			command: commandText,
+			command: shellCall.command,
 			decision: labeled,
 			explanation,
 			allowPlan,
@@ -952,19 +951,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			sessionAllowSupported,
 			switchProfileRungs: switchRungs,
 			sessionScopeLabel: ctx.cwd,
-			shell: shellCall?.shell ?? "host-bash",
+			shell: shellCall.shell,
 			scopes: ["project", "user"],
-			parseRules: (text) => parseShellRuleLines(text, shellCall?.shell ?? "host-bash"),
-			validateRules: (intent, rules) => shellCall
-				? validateShellSave(shellCall, policy, intent, rules, analysis)
-				: { ok: false as const, error: "only host-shell calls support rule saves" },
+			parseRules: (text) => parseShellRuleLines(text, shellCall.shell),
+			validateRules: (intent, rules) => validateShellSave(shellCall, policy, intent, rules, analysis),
 			// Per-step allow saves validate every selected step against the
 			// merged policy; whole-call allow saves and deny saves keep
 			// validateShellSave. All three checkpoints use the same validators.
-			validateAllowSave: (rules, ids) => shellCall
-				? validateShellAllowSave(shellCall, policy, rules, ids, analysis)
-				: { ok: false as const, error: "only host-shell calls support rule saves" },
-			denyRulesFor: (ids) => shellCall && explanation ? planDenyRules(shellCall, explanation, ids) : [],
+			validateAllowSave: (rules, ids) => validateShellAllowSave(shellCall, policy, rules, ids, analysis),
+			denyRulesFor: (ids) => planDenyRules(shellCall, explanation, ids),
 			destination: (scope) => configDestination(ctx, scope),
 		}));
 		if (outcome.kind === "allow-once") {
@@ -977,7 +972,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			throw recordedRefusal("guard: execution denied");
 		}
 		if (outcome.kind === "save-allow") {
-			if (!shellCall) throw new Error("guard: only host-shell calls support rule saves");
 			// The answer is one record; every later refusal in this branch is a
 			// separate one, and the saved rules and scope say what it persisted.
 			recordPrompt(ctx, () => buildPromptRecord(refusalBase(), "save-allow", { dialogMs, rules: outcome.rules, scope: outcome.scope }));
@@ -1029,7 +1023,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			continue;
 		}
 		if (outcome.kind === "session-allow") {
-			if (!shellCall) throw new Error("guard: only host-shell calls support rule grants");
 			// The grant answer is one record; what the commit then does is another.
 			recordPrompt(ctx, () => buildPromptRecord(refusalBase(), "session-allow", { dialogMs, rules: outcome.rules, scope: "session" }));
 			// Re-resolve the granting workspace at commit time; an unresolvable
@@ -1102,7 +1095,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			continue;
 		}
 		if (outcome.kind === "switch-profile") {
-			if (!shellCall) throw new Error("guard: only host-shell calls support the profile switch");
 			// The switch answer is one record; a refused or failed transition is a
 			// separate refusal, exactly like the save paths.
 			recordPrompt(ctx, () => buildPromptRecord(refusalBase(), "switch-profile", { dialogMs, switchedTo: outcome.profile }));
@@ -1139,7 +1131,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (freshDecision.action === "deny") refuseDenial(freshDecision, baseFor);
 			throw promptRefusal("error", `guard: the call still prompts under profile ${outcome.profile}; denied`, refusalBase);
 		}
-		if (!shellCall) throw new Error("guard: only host-shell calls support rule saves");
 		// save-deny: the steering was collected inside the flow before the commit.
 		// Its answer is one record; the lines that follow may refuse it.
 		recordPrompt(ctx, () => buildPromptRecord(refusalBase(), "save-deny", { dialogMs, rules: outcome.rules, scope: outcome.scope }));
@@ -1262,7 +1253,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (decision.action === "deny") return refuse(decision.nonInteractive ? "headless-deny" : "deny", `No read grant: guard denied the request (${withCodemodeOrigin(decision, nested).reason}). No previously run code was replayed.`, "deny");
 			if (decision.action === "prompt" && /classifier (call failed|had no verdict)/.test(decision.reason)) return refuse("error", "No read grant: guard could not classify this request, so it fails closed. Retry later, or have the user add a covering read root to the guard config.", "prompt");
 			if (decision.action === "prompt" && !ctx.hasUI) return refuse("headless-deny", "No read grant: no interactive UI is available to approve read access. Ask the user in an interactive session, or have the user add a covering read root to the guard config.", "prompt");
-			const outcome = await requestReadGrant(rt, "request_read_access", requestPath, ctx, signal, id, promptActionFor(decision.action));
+			const outcome = await requestReadGrant(rt, requestPath, ctx, signal, id, promptActionFor(decision.action));
 			if (outcome.kind === "granted") {
 				const savedTo = outcome.savedTo ? ` Saved to ${outcome.savedTo}.` : "";
 				return { content: [{ type: "text", text: `Read-only grant added for ${outcome.root} (${outcome.scope} scope).${savedTo} Nothing was re-run; previously run code was not replayed.` }], details: undefined };
@@ -1300,12 +1291,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	 * (the request came from a nested tool call), the dialog title carries the
 	 * codemode origin suffix.
 	 */
-	async function requestReadGrant(rt: GuardRuntime, requesterName: string, requestPath: string, ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId: string, action?: PromptAction): Promise<GrantOutcome> {
+	async function requestReadGrant(rt: GuardRuntime, requestPath: string, ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId: string, action?: PromptAction): Promise<GrantOutcome> {
 		const nested = callIsNested(toolCallId);
+		const requesterName = "request_read_access";
 		// Record fields for one read-grant decision: the subject is the requested
-		// path, `tool` is whoever asked (the request tool), and
-		// `class`/`kind` describe that requester. The dialog's own answers are
-		// recorded as they resolve; the catch below records everything else.
+		// path, `tool` is the request tool, and `class`/`kind` describe it.
+		// The dialog's own answers are recorded as they resolve; the catch below
+		// records everything else.
 		const base = (reason: string): PromptRecordBase => {
 			const mapping = mappedCall(requesterName, { path: requestPath });
 			return {
@@ -1337,7 +1329,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "Read grant expired; nothing saved or replayed.", (dialogSignal) => runReadGrantPrompt({
 				io: promptIO(ctx),
 				signal: dialogSignal,
-				workerName: requesterName,
 				originSuffix: originSuffix(nested),
 				requestPath,
 				suggestedRoot,

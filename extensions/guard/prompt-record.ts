@@ -124,7 +124,7 @@ export function promptActionFor(action: DecisionAction): PromptAction {
 
 /** The capped display text for one call: the command for a shell call, else the path. */
 export function promptCallText(call: GuardCall): string {
-	if (call.kind === "host-shell") return promptRecordText(call.command ?? "");
+	if (call.kind === "host-shell") return promptRecordText(call.command);
 	if (call.kind === "local-read" || call.kind === "local-write") return promptRecordText(call.path ?? "");
 	return "";
 }

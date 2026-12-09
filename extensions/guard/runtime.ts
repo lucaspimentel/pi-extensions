@@ -1,5 +1,6 @@
 /** Serialized ownership of guard's host executions and policy transitions. */
 import type { PolicyState } from "./policy/decision.ts";
+import { ALL_PROFILES } from "./policy/profiles.ts";
 
 /**
  * The readiness gate refused: the runtime is disposed, still tearing down, or
@@ -19,7 +20,6 @@ export interface TransitionOptions {
 	beforeCommit?: () => PolicyState | void;
 }
 export interface ExecutionContext {
-	policy: PolicyState;
 	signal: AbortSignal;
 	/** Installed before spawn; tightening awaits this actual teardown. */
 	setTeardown: (stop: () => Promise<void>) => void;
@@ -76,10 +76,10 @@ export class GuardRuntime {
 	}
 
 	/** Dialogs happen before taking the queue. Tokens belong to one epoch only. */
-	async run<T>(authorize: (policy: PolicyState, phase: "prompt" | "check") => Promise<boolean>, execute: (ctx: ExecutionContext) => Promise<T>, signal?: AbortSignal): Promise<T> {
+	async run<T>(authorize: (policy: PolicyState) => Promise<boolean>, execute: (ctx: ExecutionContext) => Promise<T>, signal?: AbortSignal): Promise<T> {
 		this.assertReady();
 		const epoch = this.revision;
-		if (!await authorize(this.currentPolicy, "prompt")) throw new Error("guard: execution denied");
+		if (!await authorize(this.currentPolicy)) throw new Error("guard: execution denied");
 		return this.enqueue(async () => {
 			this.assertReady();
 			const assertCurrent = () => {
@@ -89,7 +89,7 @@ export class GuardRuntime {
 			};
 			const check = async () => {
 				assertCurrent();
-				if (!await authorize(this.currentPolicy, "check")) throw new Error("guard: execution no longer authorized");
+				if (!await authorize(this.currentPolicy)) throw new Error("guard: execution no longer authorized");
 				assertCurrent();
 			};
 			const abort = new AbortController();
@@ -98,7 +98,7 @@ export class GuardRuntime {
 			this.active = { abort };
 			try {
 				await check();
-				return await execute({ policy: this.currentPolicy, signal: abort.signal, setTeardown: (stop) => { if (this.active) this.active.stop = stop; }, revalidate: check, assertCurrent, teardownFailed: (err) => { throw this.sticky(err); } });
+				return await execute({ signal: abort.signal, setTeardown: (stop) => { if (this.active) this.active.stop = stop; }, revalidate: check, assertCurrent, teardownFailed: (err) => { throw this.sticky(err); } });
 			} finally {
 				try { if (this.active?.stopping) await this.active.stopping; }
 				finally {
@@ -123,8 +123,7 @@ export class GuardRuntime {
 		// host execution. allow-edits sits between default and auto: looser than
 		// default (in-root writes allowed), tighter than nothing else in practice
 		// but ranked by ladder position for consistency.
-		const strictness = ["research", "default", "allow-edits", "auto", "trusted", "yolo", "unrestricted"];
-		const tighter = strictness.indexOf(policy.profile) < strictness.indexOf(this.currentPolicy.profile);
+		const tighter = ALL_PROFILES.indexOf(policy.profile) < ALL_PROFILES.indexOf(this.currentPolicy.profile);
 		const hostPolicyChanged = this.hostPolicyKey(policy) !== this.hostPolicyKey(this.currentPolicy);
 		const stopped = options.preempt || tighter || hostPolicyChanged ? this.stopActive() : Promise.resolve();
 		// Attach now: teardown can reject before the queue becomes available.
@@ -154,7 +153,7 @@ export class GuardRuntime {
 	}
 
 	/** Stops the active execution; the runtime refuses further work afterwards. */
-	dispose(_reason = "session shutdown"): Promise<void> {
+	dispose(): Promise<void> {
 		if (this.closed) return Promise.resolve();
 		if (this.failure) return Promise.reject(this.sticky(this.failure));
 		this.revision++;

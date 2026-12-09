@@ -75,11 +75,13 @@ function maskPredicate(event: Pick<SearchResultEvent, "toolName" | "input">, pol
 	const resolve = (file: string): string => windows
 		? path.win32.resolve(cwd, root, file).replace(/\\/g, "/")
 		: path.posix.resolve(cwd, root, file);
+	const lowerPatterns = patterns.map((p) => p.toLowerCase());
+	const lowerExceptions = exceptions.map((p) => p.toLowerCase());
 	const maskedName = (file: string): boolean => {
 		const name = path.posix.basename(file.replace(/\\/g, "/"));
 		const insensitive = windows || /^[A-Za-z]:[\\/]/.test(file) || file.startsWith("\\\\") || file.startsWith("//");
 		const normalized = insensitive ? name.toLowerCase().replace(/[ .]+$/, "") : name;
-		return isMaskedName(normalized, insensitive ? patterns.map((p) => p.toLowerCase()) : patterns, insensitive ? exceptions.map((p) => p.toLowerCase()) : exceptions);
+		return isMaskedName(normalized, insensitive ? lowerPatterns : patterns, insensitive ? lowerExceptions : exceptions);
 	};
 	const maskedRoot = maskedName(root);
 	return (file) => {

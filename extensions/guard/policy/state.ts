@@ -13,7 +13,6 @@
 import type { ResolvedGuardConfig } from "./config.ts";
 import { classifyToolCall, type ToolClass } from "./classes.ts";
 import type { GuardCall, PolicyState } from "./decision.ts";
-import { makeIsProtectedPath } from "./protected.ts";
 import { nextProfile, profileFooterLabel, type Profile } from "./profiles.ts";
 import type { InheritanceConstraint } from "./inheritance.ts";
 
@@ -99,7 +98,7 @@ export function setProfile(
 	return { ok: true };
 }
 
-/** Build the PolicyState the decision function consumes (predicate included). */
+/** Build the PolicyState the decision function consumes. */
 export function toPolicyState(
 	state: GuardSessionState,
 	config: ResolvedGuardConfig,

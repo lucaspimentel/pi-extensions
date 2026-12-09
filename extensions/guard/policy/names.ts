@@ -25,7 +25,7 @@ export const DEFAULT_MASK_EXCEPTIONS: readonly string[] = [
 ];
 
 /**
- * Top-level workspace entries bound read-only as whole entries (when they
+ * Top-level workspace entries protected from direct file writes (when they
  * exist). The entire .git directory is protected: git writes go through
  * bash or git_write.
  */
@@ -43,7 +43,7 @@ export const PROTECTED_TOP_LEVEL: readonly string[] = [
 ];
 
 /**
- * Protected names found anywhere below the workspace top level by the scan
+ * Protected names anywhere below the workspace top level
  * (nested repos, submodules, instruction files, direnv scripts).
  */
 export const PROTECTED_NESTED_NAMES: readonly string[] = [
@@ -53,20 +53,20 @@ export const PROTECTED_NESTED_NAMES: readonly string[] = [
 	".git",
 ];
 
-/** Compile a basename pattern into an anchored regex source string (`*` wildcard optional). */
-function patternToRegexSource(pattern: string, allowWildcard = true): string {
-	const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return allowWildcard
-		? `^${pattern.split("*").map(escape).join("[^/]*")}$`
-		: `^${escape(pattern)}$`;
-}
+const patternRegexCache = new Map<string, RegExp>();
 
 /** Match a filename against a mask pattern: `*` is a wildcard, everything else literal. */
 export function nameMatchesPattern(pattern: string, name: string): boolean {
-	return new RegExp(patternToRegexSource(pattern, true)).test(name);
+	let re = patternRegexCache.get(pattern);
+	if (!re) {
+		const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		re = new RegExp(`^${pattern.split("*").map(escape).join("[^/]*")}$`);
+		patternRegexCache.set(pattern, re);
+	}
+	return re.test(name);
 }
 
-/** True when the filename must be masked (/dev/null over the file). */
+/** True when the filename matches the secret mask. */
 export function isMaskedName(
 	name: string,
 	patterns: readonly string[] = DEFAULT_MASK_PATTERNS,

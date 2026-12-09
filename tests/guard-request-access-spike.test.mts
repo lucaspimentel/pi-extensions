@@ -239,7 +239,7 @@ async function spikeGrantInteraction(deps: {
 		const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, cwd), cwd);
 		const outcome = await gate.run({ signal: deps.signal }, async (dialogSignal) => {
 			return runReadGrantPrompt({
-				io: deps.io!, signal: dialogSignal, workerName: "request_read_access",
+				io: deps.io!, signal: dialogSignal,
 				requestPath, suggestedRoot,
 				scopes: ["project", "user"],
 				parseReadRoot: (text) => parseReadRootInput(text, cwd),

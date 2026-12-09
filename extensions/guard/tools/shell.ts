@@ -150,24 +150,14 @@ export const BASH_PROMPT_SNIPPET = "Run a shell command on the host (gated by gu
 export const HOST_SHELL_EXPANSION_NOTE = "In this profile, a command that expands $VAR or $(...) is ineligible for the pre-approved HostBash rules and for the read-only tier, so it prompts: when you already know a single literal value, inline it instead of assigning and expanding it, and keep variables where they do real work (loops, positional parameters, captured output, a GH_TOKEN=$(...) prefix).";
 
 /**
- * The rendered read-tool clause, or the empty string when the caller supplied
- * nothing, only whitespace, or a padded sentence. Normalizing here keeps the
- * no-clause text byte-identical and stops a stray clause from introducing a
- * leading or doubled space into the routing rule.
- */
-function renderReadToolClause(readToolClause?: string): string {
-	const clause = readToolClause?.trim();
-	return clause ? ` ${clause}` : "";
-}
-
-/**
  * The model-facing description of the bash tool. The optional `readToolClause`
  * carries this request's read-tool routing sentence before the HostBash rules
- * sentence; absent, the text is unchanged. The expansion note follows only
- * where the host shell prompts.
+ * sentence; absent or blank, the text is unchanged. The expansion note follows
+ * only where the host shell prompts.
  */
 export function bashToolDescription(native: string, hostShellPrompts = false, readToolClause?: string): string {
-	const clause = renderReadToolClause(readToolClause);
+	const trimmedClause = readToolClause?.trim();
+	const clause = trimmedClause ? ` ${trimmedClause}` : "";
 	const expansion = hostShellPrompts ? ` ${HOST_SHELL_EXPANSION_NOTE}` : "";
 	return `Host shell: runs on the host with network access and host credentials. ${native}${clause} Subject to HostBash rules and guard profile (the research profile runs only read-only-tier commands).${expansion}`;
 }
