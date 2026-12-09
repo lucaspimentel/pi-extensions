@@ -8,13 +8,14 @@ import { homedir } from "node:os";
 const WINDOWS = process.platform === "win32";
 const TRAILING_SEPARATORS = WINDOWS ? /[\\/]+$/ : /\/+$/;
 const SEPARATOR_AT = WINDOWS ? /^[\\/]/ : /^\//;
+const DRIVE_ROOT = /^[A-Za-z]:$/;
 
 /** Shorten `path` against one base, or undefined when the base does not apply. */
 function shorten(path: string, base: string, prefix: "." | "~"): string | undefined {
 	const root = base.replace(TRAILING_SEPARATORS, "");
-	// A filesystem root has nothing to strip: shortening against it would
-	// rewrite every absolute path on the machine.
-	if (!root) return undefined;
+	// A filesystem root (`/`, or a drive root such as `C:\` on Windows) has
+	// nothing to strip: shortening against it would rewrite every path on it.
+	if (!root || (WINDOWS && DRIVE_ROOT.test(root))) return undefined;
 	if (path === root) return prefix;
 	if (!path.startsWith(root)) return undefined;
 	return SEPARATOR_AT.test(path.slice(root.length)) ? prefix + path.slice(root.length) : undefined;

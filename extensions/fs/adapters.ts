@@ -173,5 +173,5 @@ export function fsManageAdapter(input: unknown, cwd: string): StructuredCall {
 
 /** The octal mode a chmod call applies, in the spelling the dialog shows. */
 export function chmodMode(mode: number): string {
-	return `0${mode.toString(8).padStart(3, "0")}`;
+	return mode.toString(8).padStart(4, "0");
 }

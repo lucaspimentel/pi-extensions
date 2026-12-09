@@ -261,13 +261,19 @@ export interface StructuredTitleInput {
 }
 
 /**
+ * `text` occurs in `summary` as a whole space-delimited run, so `/a` never
+ * matches inside `/a.bak` and a path with spaces still matches.
+ */
+function namesWhole(summary: string, text: string): boolean {
+	return ` ${summary} `.includes(` ${text} `);
+}
+
+/**
  * The collapse test: one effect, the adapter says its summary names it, and
  * the summary really does. The checks run on raw strings before shortening and
- * sanitizing. A local target matches either its raw path or its shortened
- * spelling, because adapters compose summaries through `displayPath`; the
- * shortened form is matched as a whole whitespace token so `.` and `~` cannot
- * match inside an unrelated word. A wrong flag or absent summary text only
- * costs a row, never hides the effect.
+ * sanitizing: the raw path or its shortened spelling (or a remote subject) must
+ * appear as a whole space-delimited run. A wrong flag or absent summary text
+ * only costs a row, never hides the effect.
  */
 function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
 	if (call.effects.length !== 1 || call.summaryCoversEffects !== true) return false;
@@ -276,9 +282,8 @@ function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
 	// A target the dialog cannot print verbatim gets its row: the summary would
 	// be the only description of an effect the user cannot compare text for.
 	if (sanitizeDisplayText(target) !== target) return false;
-	if (effect.kind === "remote-write") return call.summary.includes(effect.subject);
-	if (call.summary.includes(effect.path)) return true;
-	return call.summary.split(/\s+/).includes(displayPath(effect.path, cwd));
+	if (effect.kind === "remote-write") return namesWhole(call.summary, effect.subject);
+	return namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd));
 }
 
 /**
@@ -293,11 +298,7 @@ function structuredTitleLines(input: StructuredTitleInput): string[] {
 	const { tool, headline, call, cwd } = input;
 	const lines = [`guard: ${tool}: ${headline}`, call.summary];
 	if (summaryNamesEffect(call, cwd)) return lines;
-	let width = 0;
-	for (const effect of call.effects) {
-		if (effect.kind.length > width) width = effect.kind.length;
-		if (width === "remote-write".length) break;
-	}
+	const width = call.effects.reduce((max, effect) => Math.max(max, effect.kind.length), 0);
 	let rows = 0;
 	let shown = 0;
 	for (const effect of call.effects) {
@@ -323,8 +324,9 @@ export function structuredPromptTitle(input: StructuredTitleInput): string {
 /**
  * The structured title as the prompt record keeps it: shortened paths but no
  * escaping, so the ledger holds the adapter's and the path's real characters.
- * Windowed per line like the dialog, which keeps it bounded by construction
- * (a header, a summary, at most STRUCTURED_ROW_CAP rows and an overflow line).
+ * Bounded by construction unless an adapter summary or path carries a raw line
+ * break; then `promptRecordLines` cuts the extra lines, and the record's
+ * `effects` still holds every effect.
  */
 export function structuredPromptDisplay(input: StructuredTitleInput): string {
 	return structuredTitleLines(input).map((line) => truncateCommand(line)).join("\n");

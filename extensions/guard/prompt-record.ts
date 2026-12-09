@@ -130,8 +130,9 @@ export const PROMPT_RECORD_DISPLAY_LINES = STRUCTURED_ROW_CAP + 3;
 
 /**
  * Cap a multi-line display text: keep the first PROMPT_RECORD_DISPLAY_LINES
- * lines, each in the shared window. A structured title is already built within
- * this bound, so the function is a backstop for a title an adapter grew.
+ * lines, each in the shared window. A raw line break in an unescaped summary
+ * or path can push a structured title past this bound, so this cut is
+ * load-bearing.
  */
 export function promptRecordLines(text: string): string {
 	return text.split("\n").slice(0, PROMPT_RECORD_DISPLAY_LINES).map((line) => truncateCommand(line)).join("\n");

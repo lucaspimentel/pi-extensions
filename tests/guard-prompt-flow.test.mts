@@ -1226,7 +1226,15 @@ test("a single effect collapses into the summary only when the summary really na
 	// A gh summary never carries the normalized subject, so no git or gh remote
 	// effect collapses in practice; the mechanism still requires the exact text.
 	assert.equal(title(remote("comment on comment:datadog/x#1")).split("\n").length, 2);
+	assert.equal(title(remote("comment on comment:datadog/x#10")).split("\n").length, 4);
 	assert.equal(title(remote("comment on datadog/x#1")).split("\n").length, 4);
+	// A raw target never matches inside a longer path.
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a.bak", true)).split("\n").length, 3);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/ab", true)).split("\n").length, 3);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a", true)).split("\n").length, 2);
+	// A path with spaces still collapses, raw or shortened.
+	assert.equal(title(local("/elsewhere/my dir", "remove /elsewhere/my dir", true)).split("\n").length, 2);
+	assert.equal(title(local(`${STRUCTURED_CWD}/my dir`, "remove ./my dir", true)).split("\n").length, 2);
 	// A target holding a control character never collapses: the summary would
 	// have to show the escaped text, which is not the target.
 	const escaped = local(`${STRUCTURED_CWD}/a\u001bb`, `remove ./a\u001bb`, true);
@@ -1363,4 +1371,5 @@ test("paths shorten to the cwd first, then to home, then stay absolute", () => {
 	assert.equal(displayPath(`${homedir()}/proj/x`, `${homedir()}/proj`), "./x");
 	assert.equal(displayPath(homedir(), homedir()), ".");
 	assert.equal(displayPath(`${homedir()}/x`, homedir()), "./x");
+	assert.equal(displayPath("C:\\foo", "C:\\"), "C:\\foo", "a drive root base is never stripped");
 });
