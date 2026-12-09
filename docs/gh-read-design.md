@@ -148,7 +148,10 @@ escapes are a guidance problem, not an allowlist gap.
 Guidance added:
 
 - `auth status` instead of `gh api user --jq .login` (folded into the
-  `auth status` bullet).
+  `auth status` bullet; updated 2026-12-08 to name `args ['--hostname',
+  'github.com', '--active']` explicitly, call out the pre-switch active-login
+  check for work EMU / enterprise accounts, and remind that API operations
+  accept `account` directly without switching).
 - A mapping from raw endpoints to operation names (`pulls/{n}/reviews` is
   `pr reviews`, `pulls/{n}/comments` is `pr comments`,
   `issues/{n}/comments` is `issue comments`, `issues/{n}/timeline` is
@@ -1655,7 +1658,9 @@ window-mode `api-spawn` coverage (`tests/gh-read-api-spawn.test.mts`,
   `issue comments`) classify as `remote-read`; configured class overrides
   win.
 - Prompt guidance: `tests/gh-read-tool.test.mts` asserts per-topic guideline
-  substrings (auth status instead of `gh api user`, operation-name mapping
+  substrings (auth status with `['--hostname', 'github.com', '--active']`,
+  EMU/enterprise pre-switch trigger, and direct `account` reminder instead of
+  `gh api user`, operation-name mapping
   including `issues/{n}/timeline` is `issue timeline`, `pr diff --name-only`,
   `files,changedFiles`, `pull_request_review_id`, `html_url` plus
   `select(.id ==`, thread-state "do not derive it" together with the

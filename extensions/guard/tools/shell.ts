@@ -133,7 +133,7 @@ export function readToolRoutingClause(loadout: ReadToolLoadout | null | undefine
 	if (gh === "declared") parts.push(toolRoute(loadout, "codemode") === null
 		? "GitHub reads are gh_read, not a shell."
 		: "GitHub reads are gh_read, not a shell: fan several reads out from one codemode script.");
-	else if (gh === "codemode") parts.push("GitHub reads are gh_read from one codemode script, not a shell.");
+	else if (gh === "codemode") parts.push("GitHub reads (including auth status) are gh_read from one codemode script, not a shell.");
 	const git = toolRoute(loadout, "git_read");
 	if (git === "declared") parts.push("Local git reads are git_read.");
 	else if (git === "codemode") parts.push("Local git reads are git_read from one codemode script.");
@@ -142,7 +142,7 @@ export function readToolRoutingClause(loadout: ReadToolLoadout | null | undefine
 
 /** The routing bullets appended to the system prompt while the shell tool is active. */
 export const SHELL_TOOL_GUIDELINES: readonly string[] = [
-	"Read GitHub and local git state with the dedicated read tools, not the shell: the GitHub read tool is allowed as a read, while a raw `gh api` read may prompt, and a `gh api ... | jq` pipeline or a `gh pr view` loop in a script should be one codemode pass instead.",
+	"Read GitHub and local git state with the dedicated read tools, not the shell: the GitHub read tool is allowed as a read, while a raw `gh api` read may prompt, and a `gh api ... | jq` pipeline or a `gh pr view` loop in a script should be one codemode pass instead. To check the active GitHub login (for example, before switching accounts), use the GitHub read tool's `auth status` with `['--hostname', 'github.com', '--active']`, or `gh auth status --hostname github.com --active` when no GitHub read tool is loaded, instead of `gh api user --jq .login`.",
 ];
 
 export const BASH_PROMPT_SNIPPET = "Run a shell command on the host (gated by guard's HostBash rules and profile)";

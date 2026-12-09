@@ -675,6 +675,10 @@ test("gh_read guidance steers away from raw gh api and states the write boundary
 	const tool = register();
 	const has = (...parts: string[]): boolean => tool.promptGuidelines.some((line) => parts.every((p) => line.includes(p)));
 	assert.ok(has("auth status", "gh api user --jq .login"), "auth status instead of gh api user");
+	assert.ok(
+		has("auth status", "['--hostname', 'github.com', '--active']", "EMU", "pass `account` directly"),
+		"auth status names explicit active-host args, EMU/enterprise switch trigger, and direct account parameter",
+	);
 	assert.ok(has("raw `gh api`", "pulls/{n}/reviews", "'pr reviews'", "git/trees/HEAD", "'repo tree'"), "operation-name mapping");
 	assert.ok(has("'pr diff'", "--name-only"), "changed-file list via pr diff --name-only");
 	assert.ok(has("files,changedFiles"), "pr view files/changedFiles truncation check");

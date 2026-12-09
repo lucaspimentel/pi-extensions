@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { HOST_SHELL_EXPANSION_NOTE, bashToolDescription, readToolRoutingClause } from "../extensions/guard/tools/shell.ts";
+import { HOST_SHELL_EXPANSION_NOTE, SHELL_TOOL_GUIDELINES, bashToolDescription, readToolRoutingClause } from "../extensions/guard/tools/shell.ts";
 
 test("bashToolDescription describes the host shell and the research restriction", () => {
 	const text = bashToolDescription("NATIVE");
@@ -41,7 +41,11 @@ test("readToolRoutingClause names only the read tools this request can reach", (
 	const fanOut = "GitHub reads are gh_read, not a shell: fan several reads out from one codemode script.";
 	assert.equal(readToolRoutingClause(declared(["gh_read", "codemode"])), fanOut, "gh_read declared with codemode: the fan-out sentence");
 	assert.equal(readToolRoutingClause(declared(["gh_read"])), "GitHub reads are gh_read, not a shell.", "gh_read declared without codemode: no invitation to a codemode call");
-	assert.equal(readToolRoutingClause(callable(["gh_read"])), "GitHub reads are gh_read from one codemode script, not a shell.", "gh_read reachable only from codemode");
+	assert.equal(
+		readToolRoutingClause(callable(["gh_read"])),
+		"GitHub reads (including auth status) are gh_read from one codemode script, not a shell.",
+		"gh_read reachable only from codemode",
+	);
 	assert.equal(readToolRoutingClause(declared(["git_read"])), "Local git reads are git_read.", "git_read declared");
 	assert.equal(readToolRoutingClause(callable(["git_read"])), "Local git reads are git_read from one codemode script.", "git_read reachable only from codemode");
 	assert.equal(
@@ -68,5 +72,16 @@ test("readToolRoutingClause names only the read tools this request can reach", (
 	assert.equal(readToolRoutingClause({ declared: "gh_read", callable: [] } as never), "", "a non-array declared field is skipped, not thrown on");
 	assert.equal(readToolRoutingClause({ declared: [], callable: null } as never), "", "a null callable field is skipped, not thrown on");
 	assert.equal(readToolRoutingClause({ declared: [undefined as never], callable: [] } as never), "", "an undefined entry is skipped, not thrown on");
+});
+
+test("SHELL_TOOL_GUIDELINES steers active-login checks away from gh api user without naming read tools", () => {
+	assert.equal(SHELL_TOOL_GUIDELINES.length, 1);
+	const bullet = SHELL_TOOL_GUIDELINES[0];
+	assert.doesNotMatch(bullet, /\bgh_read\b|\bgit_read\b/, "remains tool-name-free");
+	assert.match(bullet, /dedicated read tools, not the shell/);
+	assert.ok(bullet.includes("auth status"), "mentions auth status");
+	assert.ok(bullet.includes("['--hostname', 'github.com', '--active']"), "names explicit auth status args");
+	assert.ok(bullet.includes("gh auth status --hostname github.com --active"), "names shell fallback when no GitHub read tool is loaded");
+	assert.ok(bullet.includes("gh api user --jq .login"), "explicitly steers away from gh api user --jq .login");
 });
 
