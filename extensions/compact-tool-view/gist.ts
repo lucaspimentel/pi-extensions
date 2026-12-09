@@ -221,9 +221,10 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 		}
 		case "gh_read":
 		case "git_read":
-		case "git_write": {
-			// Both are line-count rows (their payloads are heterogeneous, so there is
-			// no count noun), and both report a capped result the way the read row
+		case "git_write":
+		case "fs_list": {
+			// These are line-count rows (their payloads are heterogeneous, so there is
+			// no count noun), and report a capped result the way the read row
 			// does. The suffix is for a success only: a failure line already carries
 			// its reason, and appending `, truncated` to `timed out` would read badly.
 			const capped = details?.output_truncated === true || details?.truncated === true || details?.windowed === true;
@@ -288,7 +289,8 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 		}
 		case "write":
 		case "jira_update":
-		case "request_read_access": {
+		case "request_read_access":
+		case "fs_manage": {
 			return [];
 		}
 		case "codemode": {

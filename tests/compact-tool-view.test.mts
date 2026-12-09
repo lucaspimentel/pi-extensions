@@ -171,6 +171,15 @@ test("write and action tools suppress success gists and keep errors and extra li
 	);
 	assert.deepEqual(gistFor("jira_update", textResult("Updated PROJ-1"), {}), []);
 	assert.deepEqual(gistFor("request_read_access", textResult("Granted"), {}), []);
+	assert.deepEqual(gistFor("fs_manage", { content: [{ type: "text", text: "created directory /tmp/x" }], details: { action: "mkdir" } }, {}), []);
+	assert.deepEqual(
+		gistFor("fs_manage", { content: [{ type: "text", text: "created directory /tmp/x" }, { type: "text", text: "guard: note" }], details: { action: "mkdir" } }, {}),
+		[dimmed("guard: note")],
+	);
+	assert.deepEqual(
+		gistFor("fs_manage", { content: [{ type: "text", text: "fs_manage: destination exists" }], details: { action: "move", failureReason: "destination exists" }, isError: true }, {}),
+		normal("error: destination exists"),
+	);
 	assert.deepEqual(gistFor("jira_update", { content: [{ type: "text", text: "403" }], isError: true }, {}), normal("error: 403"));
 });
 
@@ -398,6 +407,12 @@ test("a capped gh_read or git_read success says so, like the read row", () => {
 	assert.deepEqual(gistFor("gh_read", success({ subcommand: "repo contents", output_truncated: false }, "a\nb"), {}), normal("2 lines"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "show", truncated: true }, "a\nb"), {}), normal("2 lines, truncated"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "status", truncated: false }, "a\nb"), {}), normal("2 lines"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "ls", truncated: true }, "a\nb\n[1 more entries; raise limit]"), {}), normal("3 lines, truncated"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat" }, "path: /x\ntype: file"), {}), normal("2 lines"));
+	assert.deepEqual(
+		gistFor("fs_list", { content: [{ type: "text", text: "fs_list: ENOENT" }], details: { action: "stat", failureReason: "ENOENT" }, isError: true }, {}),
+		normal("error: ENOENT"),
+	);
 	assert.deepEqual(gistFor("gh_write", success({ action: "pr_comment", outcome: "applied" }, "gh_write: pr_comment o/r#1\noutcome: applied"), {}), normal("applied"));
 	assert.deepEqual(gistFor("gh_write", success({ action: "resolve", outcome: "already_resolved" }, "gh_write: resolve o/r#1\noutcome: already_resolved"), {}), normal("already_resolved"));
 	assert.deepEqual(
@@ -584,7 +599,7 @@ test("config: a missing file is pure defaults with no warning", () => {
 
 test("config: the shipped defaults include codemode, tool_search, and the MCP resource tools", () => {
 	const { table } = loadModes(join(emptyDir(), "compact-tool-view.json"));
-	for (const name of ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]) {
+	for (const name of ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "fs_list", "fs_manage"]) {
 		assert.equal(resolveMode(table, name), "gist");
 	}
 	// Still excluded on purpose: it renders itself.

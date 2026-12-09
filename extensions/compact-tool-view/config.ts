@@ -35,6 +35,8 @@ export const DEFAULT_MODES: Record<string, Mode> = {
 	ls: "gist",
 	ffgrep: "gist",
 	fffind: "gist",
+	fs_list: "gist",
+	fs_manage: "gist",
 	python: "gist",
 	node: "gist",
 	gh_read: "gist",

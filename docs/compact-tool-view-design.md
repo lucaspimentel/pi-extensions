@@ -50,7 +50,7 @@ the inner call/result components), as the repo's other renderers use.
 Configured per tool name:
 
 - `gist`: low-value success gists (`read` non-truncated text, `write`,
-  `python`/`node` `ok`, `jira_update`, `request_read_access`) are suppressed to
+  `python`/`node` `ok`, `jira_update`, `request_read_access`, `fs_manage`) are suppressed to
   0 result lines; other single-line success gists inline onto line 1 of the call
   header (` · <gist>` in `muted`) when they fit and the header is plain, falling
   back below when they do not; extra dimmed lines (`extraLines`) always stay
@@ -145,7 +145,8 @@ whose base has none the extension synthesizes the same body:
   MCP tool renderers cover `mcp__*`, `ffgrep`/`fffind`, `codemode`, `tool_search`,
   and `subagent` render themselves, and guard registers one for `bash`/
   `host_bash` only. Every other default and config-only name (for example
-  `web_fetch`, `web_search`, `gh_read`, `git_read`, `jira_read`, `jira_update`,
+  `web_fetch`, `web_search`, `gh_read`, `git_read`, `fs_list`, `fs_manage`,
+  `jira_read`, `jira_update`,
   `session_search`, `session_excerpt`, `subagent_list`, `request_read_access`,
   `python`, `node`, the MCP resource tools, `gitlab_read`, `pup_*`, `memory_*`)
   depends on this synthesized body to expand.
@@ -219,8 +220,8 @@ Every entry below is `gist`.
 | `fffind` | `N files` from `details.totalMatched` |
 | `python`, `node` | suppressed (`[]`) when `details.status === "ok"`; otherwise `details.status` (`runtime_error`, ...) |
 | `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `subagent_list` | generic `N lines` |
-| `jira_update`, `request_read_access` | suppressed (`[]`) on success |
-| `gh_read`, `git_read` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (both tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
+| `jira_update`, `request_read_access`, `fs_manage` | suppressed (`[]`) on success |
+| `gh_read`, `git_read`, `fs_list` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git or `fs_list`), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (these tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
 | `write` | suppressed (`[]`) on success (`write`'s call block already previews the written content) |
 | `codemode` | see the `codemode` section below |
 | `tool_search` | `N tools loaded` from `details.loaded`, or `no matches` when the array is empty; without a `loaded` array the generic line count applies |

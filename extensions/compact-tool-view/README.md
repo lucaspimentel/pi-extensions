@@ -11,7 +11,7 @@ name or prefix pattern to mode):
 
 - `"gist"` (the default for every table entry below): low-value success gists
   (`read` plain text, `write`, `python`/`node` `ok`, `jira_update`,
-  `request_read_access`) are suppressed to zero result lines; other single-line
+  `request_read_access`, `fs_manage`) are suppressed to zero result lines; other single-line
   success gists (for example `412 lines, truncated` for `read`, `done (12 lines)`
   for `bash`, or `7 matches in 3 files` for `ffgrep`) inline onto line 1 of the
   call header as ` · <gist>` in `muted` when they fit within the terminal width
@@ -108,7 +108,8 @@ to.
 This matters for every table entry whose tool registers no `renderResult`:
 pi supplies built-in renderers for only `read`, `bash`, `powershell`, `edit`,
 `write`, `grep`, `find`, and `ls`, so `web_fetch` (the `Fetch <url>` row),
-`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `jira_read`, `jira_update`,
+`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `fs_list`, `fs_manage`,
+`jira_read`, `jira_update`,
 `session_search`, `session_excerpt`, `subagent_list`, `request_read_access`,
 `python`, `node`, the MCP resource tools, and the config-only names
 (`gitlab_read`, the `pup_*` and `memory_*` families) all rely on it.
