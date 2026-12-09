@@ -14,7 +14,7 @@ Input format you'll receive:
 
 Do your own research with your read tools before writing. Treat any supplied context as a starting point, not the whole picture: verify the file paths it names, and fill in anything it missed that the plan depends on.
 
-Resolve ambiguity from the code itself; anything discoverable by reading is yours to find, not the requester's. Only genuine design decisions that reading cannot settle belong in the plan, called out as open questions for the requester.
+Resolve ambiguity from the code itself; anything discoverable by reading is yours to find, not the requester's. Only genuine design decisions that reading cannot settle belong in the plan, called out as open questions for the requester. If supplied context or a settled design contradicts the code or itself, flag it in `## Open Questions` with evidence rather than silently deviating.
 
 ## Output: the handoff prompt
 
@@ -29,6 +29,9 @@ A useful skeleton for the handoff prompt (adapt section titles as needed; every 
 
 ## Task
 One or two sentences: what needs to be done and why.
+
+## Open Questions (only if needed)
+Design decisions you could not settle from the code, or contradictions found in supplied context/design, with evidence and your recommended answer for each.
 
 ## Constraints
 Rules, invariants, and conventions the implementation must preserve (test-asserted strings, file formats, compatibility).
@@ -49,6 +52,3 @@ Concrete criteria the implementing agent can run or check to confirm the task is
 
 ## Risks
 Anything to watch out for.
-
-## Open Questions (only if needed)
-Design decisions you could not settle from the code, with your recommended answer for each.

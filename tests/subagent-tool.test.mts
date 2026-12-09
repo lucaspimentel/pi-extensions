@@ -2261,6 +2261,7 @@ test("plan workflow templates drop scout, share session handoff, and match singl
 	}
 
 	assert.ok(plan.includes('{agent: "planner", task}'), "plan.md uses single mode with planner");
+	assert.ok(plan.includes("Relay the planner's output verbatim"), "plan.md relays planner output verbatim");
 	assert.ok(plan.includes("Do NOT implement: return the plan only."), "plan.md stops after planning");
 	assert.equal(plan.includes("chain"), false, "plan.md is not a chain");
 	assert.equal(plan.includes("worker"), false, "plan.md does not invoke worker");
