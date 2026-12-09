@@ -189,6 +189,9 @@ test("normalizeGitWrite rejects unsafe remotes, refs, branches, pathspecs, and i
 	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "delete", branch: "a", startPoint: "HEAD" }, cwd));
 	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "create", branch: "a", force: true }, cwd));
 	assert.throws(() => normalizeGitWrite({ action: "branch", operation: "rename", branch: "a", newName: "b", force: true }, cwd));
+	assert.throws(() => normalizeGitWrite({ action: "push" }, cwd), /push requires both 'remote' and 'ref'/);
+	assert.throws(() => normalizeGitWrite({ action: "push", remote: "origin" }, cwd), /'ref' must be a non-empty string/);
+	assert.throws(() => normalizeGitWrite({ action: "push", ref: "main" }, cwd), /'remote' must be a non-empty string/);
 	assert.throws(() => normalizeGitWrite({ action: "push", remote: "origin", ref: "main", force: true }, cwd));
 	assert.throws(() => normalizeGitWrite({ action: "worktree_remove", path: "../wt", force: "yes" }, cwd));
 });

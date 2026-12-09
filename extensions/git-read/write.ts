@@ -35,8 +35,8 @@ const gitWriteParams = Type.Object({
 	all: Type.Optional(Type.Boolean({ description: "For stage: stage all changes; for fetch: fetch all remotes." })),
 	message: Type.Optional(Type.String({ description: "Commit or stash message (commit, stash)." })),
 	amend: Type.Optional(Type.Boolean({ description: "For commit: amend the previous commit." })),
-	remote: Type.Optional(Type.String({ description: "Configured remote name (push, fetch, pull)." })),
-	ref: Type.Optional(Type.String({ description: "Target ref or refspec without leading + or : (push)." })),
+	remote: Type.Optional(Type.String({ description: "Configured remote name (required for push; optional for fetch, pull)." })),
+	ref: Type.Optional(Type.String({ description: "Target ref or refspec without leading + or : (required for push)." })),
 	setUpstream: Type.Optional(Type.Boolean({ description: "For push: set upstream tracking reference (--set-upstream)." })),
 	forceWithLease: Type.Optional(Type.Boolean({ description: "For push: pass --force-with-lease (never --force)." })),
 	prune: Type.Optional(Type.Boolean({ description: "For fetch: prune deleted remote-tracking branches (--prune)." })),
@@ -189,7 +189,7 @@ export function registerGitWrite(pi: ExtensionAPI): void {
 		promptSnippet: "Run Guard-enforced git write operations",
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
 		promptGuidelines: [
-			"Use git_write instead of git add/commit/push/rebase/fetch/pull/stash/restore/rm/switch/branch/worktree in a shell; pass cwd instead of cd; remotes are configured names; push never forces, use forceWithLease; force only applies to branch delete and worktree_remove.",
+			"Use git_write instead of git add/commit/push/rebase/fetch/pull/stash/restore/rm/switch/branch/worktree in a shell; pass cwd instead of cd; push requires remote and ref, remotes are configured names, and push never forces (use forceWithLease); force only applies to branch delete and worktree_remove.",
 		],
 		parameters: gitWriteParams,
 		renderCall(args, theme, context) {

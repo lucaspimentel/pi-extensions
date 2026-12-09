@@ -215,7 +215,12 @@ export function normalizeGitWrite(input: unknown, cwd: string): NormalizedGitWri
 				message: checkMessage(obj.message),
 				amend: optionalBool(obj, "amend", "git_write"),
 			};
-		case "push":
+		case "push": {
+			const missingRemote = obj.remote === undefined || obj.remote === "";
+			const missingRef = obj.ref === undefined || obj.ref === "";
+			if (missingRemote && missingRef) {
+				throw new Error("git_write: push requires both 'remote' and 'ref'");
+			}
 			return {
 				action: "push",
 				cwd: repoCwd,
@@ -224,6 +229,7 @@ export function normalizeGitWrite(input: unknown, cwd: string): NormalizedGitWri
 				setUpstream: optionalBool(obj, "setUpstream", "git_write"),
 				forceWithLease: optionalBool(obj, "forceWithLease", "git_write"),
 			};
+		}
 		case "fetch": {
 			const all = optionalBool(obj, "all", "git_write");
 			const remote = obj.remote === undefined ? undefined : checkRemoteName(obj.remote);
