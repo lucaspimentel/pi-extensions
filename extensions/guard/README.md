@@ -218,15 +218,15 @@ Registration details:
   today. An unoffered label is rejected, never treated as authority.
 - Approval prompts use the pi-tool-permissions prompt format: a friendly
   header ("Allow Bash?", or "Allow Bash subcommand?" for a multi-step
-  breakdown), the command or the code for non-shell executors, a bracketed
+  breakdown), the command, a bracketed
   icon breakdown of each reliably parsed step's decision (✓ allow, ?
   ask/classify, ✗ deny, with a » cursor on each prompting step), and a
-  trailing "Why:" line with the aggregate decision reason. Command and code
-  text is truncated to a head+tail window of 300 characters, where the cut
+  trailing "Why:" line with the aggregate decision reason. Command text is
+  truncated to a head+tail window of 300 characters, where the cut
   moves outward to whitespace rather than through a token and the marker
   (`... (+N more chars) ...`) reports the exact hidden count; the label says
-  which it is ("Full command:" or "Code:" when the text fit, "Full command
-  (truncated):" or "Code (truncated):" when it did not). That "Why:" line is
+  which it is ("Full command:" when the text fit, "Full command
+  (truncated):" when it did not). That "Why:" line is
   dropped when the reason it would show is the reason the "Breakdown
   unavailable:" line above it already printed. Unavailable breakdowns are
   explicitly marked ("Breakdown

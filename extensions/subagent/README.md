@@ -75,8 +75,10 @@ where this fork diverges.
   optional), the extension substitutes the built-in `grep`/`find` at dispatch
   time. The same agents can
   inspect diffs, history, and working-tree state via the allowlisted read-only
-  `git_read` tool (extensions/git-read/): diff, log, show, and status only,
-  with per-subcommand flag allowlists, no shell, and no repo mutation. PRs,
+  `git_read` tool (extensions/git-read/): `diff`, `log`, `show`, `status`,
+  `rev-parse`, `ls-files`, `remote`, `config`, `rev-list`, `worktree list`,
+  `branch`, `merge-base`, and `tag`, with optional `cwd`, per-subcommand flag
+  allowlists, no shell, and no repo mutation. PRs,
   issues, checks, Actions runs, and scoped GitHub API reads are reachable via
   the allowlisted read-only `gh_read` tool (extensions/gh-read/): pr
   view/diff/list/checks, issue view/list, auth status, and run list/view as
