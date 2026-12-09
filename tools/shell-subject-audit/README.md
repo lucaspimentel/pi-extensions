@@ -56,7 +56,7 @@ specimens. Origins retain raw config slot/index/text; observed and synthetic
 counts/transitions are separate. A probe is NOT evidence of actual usage.
 
 The runner verifies frozen hashes before and after evaluation. It measures all
-profiles under user-only and empty config, using full sandbox mode, no lock,
+profiles under user-only and empty config, with no lock,
 interactive prompts and unresolved classifiers. Every corpus command is judged
 as host-shell/host-bash; its original tool name is provenance only. Baseline and
 candidate run in separate Node processes and import only their own policy tree.

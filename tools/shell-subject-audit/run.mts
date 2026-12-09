@@ -63,7 +63,7 @@ if (args.includes("--side")) {
 			name,
 			coverage: ruleCoverage(row.command, analysis, config, compiled, api, side === "candidate"),
 			cells: profiles.map((profile) => {
-				const policy = { profile, config, cwd, sandboxMode: "full", workspaceLocked: false, interactive: true };
+				const policy = { profile, config, cwd, interactive: true, inherited: false };
 				const result = decision.decide(policy, { kind: "host-shell", shell: "host-bash", command: row.command }, analysis);
 				return { profile, action: result.action, reason: result.reason, matchedRule: result.matchedRule ?? null, provenance: result.provenance ?? null };
 			}),
@@ -79,7 +79,7 @@ if (args.includes("--side")) {
 	verifySources();
 	if (existsSync(join(out, "measurement-manifest.json"))) throw new Error("refusing to overwrite a frozen measurement");
 	const initialHashes = hashes();
-	const manifest = { generatedAt: new Date().toISOString(), baselineSha: source.baselineSha, hashes: initialHashes, baselineLockfile: source.baselineFiles["package-lock.json"], candidateLockfile: source.candidateFiles["package-lock.json"], runtime: { node: process.version, platform: process.platform, arch: process.arch, release: release(), home: homedir(), cwd }, commands: corpus.length, inputOrigins: { observed: corpus.filter((r) => r.tool !== "rule-probe").length, ruleProbes: corpus.filter((r) => r.tool === "rule-probe").length }, cellsPerSide: corpus.length * 14, classifier: "unresolved, no model or network calls", scope: "all corpus bash/host_bash calls evaluated as host-shell/host-bash; full sandbox mode; no project config; rules covered independently of profile/tier" };
+	const manifest = { generatedAt: new Date().toISOString(), baselineSha: source.baselineSha, hashes: initialHashes, baselineLockfile: source.baselineFiles["package-lock.json"], candidateLockfile: source.candidateFiles["package-lock.json"], runtime: { node: process.version, platform: process.platform, arch: process.arch, release: release(), home: homedir(), cwd }, commands: corpus.length, inputOrigins: { observed: corpus.filter((r) => r.tool !== "rule-probe").length, ruleProbes: corpus.filter((r) => r.tool === "rule-probe").length }, cellsPerSide: corpus.length * 14, classifier: "unresolved, no model or network calls", scope: "all corpus bash/host_bash calls evaluated as host-shell/host-bash; no project config; rules covered independently of profile/tier" };
 	writeFileSync(join(out, "measurement-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
 	for (const side of ["baseline", "candidate"]) {
 		const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--out", out, "--cwd", cwd, "--side", side], { stdio: "inherit", env: { ...process.env, PI_GUARD_INHERIT: undefined } });

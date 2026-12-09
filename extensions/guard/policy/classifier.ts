@@ -2,7 +2,7 @@
  * The LLM classifier used by guard's auto profile. Ported from
  * extensions/pi-tool-permissions/rules.ts (copied and adapted; that file is
  * never modified or imported by guard). In guard, the classifier screens only
- * host_bash, pwsh, write/edit, exfil-capable remote reads, and remote writes
+ * bash, pwsh, write/edit, exfil-capable remote reads, and remote writes
  * (see decision.ts); every other tool class skips it entirely.
  *
  * The `complete` call is injected as a seam so this is unit-testable without

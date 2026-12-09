@@ -905,10 +905,9 @@ function register(): RegisteredTool {
 			policy: {
 				profile: "default",
 				config: mergeConfig({}, {}, req.ctx.cwd),
-				sandboxMode: "full",
 				cwd: req.ctx.cwd,
-				workspaceLocked: false,
 				interactive: true,
+				inherited: false,
 			},
 		})),
 	);

@@ -3,7 +3,7 @@
  *
  * `wrapToolDefinition` drops the native definition's renderers, and guard re-registers the shell
  * tools under new names, so the call header is rebuilt here and the native result renderer is
- * reused: without it, tools whose name has no built-in renderer entry (host_bash) fall back to
+ * reused: without it, tools whose name has no built-in renderer entry (the guard `bash` registration) fall back to
  * plain-text output and never show the Elapsed/Took duration line.
  */
 import { createBashToolDefinition, type Theme } from "@earendil-works/pi-coding-agent";

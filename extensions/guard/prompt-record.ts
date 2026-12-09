@@ -124,7 +124,7 @@ export function promptActionFor(action: DecisionAction): PromptAction {
 
 /** The capped display text for one call: the command for a shell call, else the path. */
 export function promptCallText(call: GuardCall): string {
-	if (call.kind === "host-shell" || call.kind === "sandboxed-exec") return promptRecordText(call.command ?? "");
+	if (call.kind === "host-shell") return promptRecordText(call.command ?? "");
 	if (call.kind === "local-read" || call.kind === "local-write") return promptRecordText(call.path ?? "");
 	return "";
 }
@@ -133,7 +133,7 @@ export function promptCallText(call: GuardCall): string {
  * Guard's canonical per-step subjects for a host-shell call: the analysis's
  * per-call subjects, which are the strings the dialog's steps and the rule
  * prefills are built from, falling back to the raw spelling. No analysis (a
- * sandboxed call, or a failure before one was built) yields none, and the
+ * call that never ran, or a failure before one was built) yields none, and the
  * caller still has `display`.
  */
 export function hostShellSubjects(analysis: ShellCommandAnalysis | null): string[] {

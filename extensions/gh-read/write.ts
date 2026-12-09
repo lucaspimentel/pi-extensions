@@ -917,8 +917,8 @@ export function registerGhWrite(pi: ExtensionAPI): void {
 		promptSnippet: "Perform scoped GitHub writes (reply, resolve, submit_review, pr_comment, pr_edit, pr_create, pr_merge, run_rerun) with optional account selection",
 		annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 		promptGuidelines: [
-			"Use gh_write instead of host_bash `gh` or `gh api` mutations for PR review replies, resolving review threads, submitting reviews, PR conversation comments, creating/editing/merging PRs, and rerunning Actions runs.",
-			"Pass `account` on gh_write whenever targeting a repo that requires a non-active GitHub login (e.g. a work EMU account on ddoghq/*), instead of `gh auth switch` or `GH_TOKEN=$(gh auth token ...)` in host_bash.",
+			"Use gh_write instead of bash `gh` or `gh api` mutations for PR review replies, resolving review threads, submitting reviews, PR conversation comments, creating/editing/merging PRs, and rerunning Actions runs.",
+			"Pass `account` on gh_write whenever targeting a repo that requires a non-active GitHub login (e.g. a work EMU account on ddoghq/*), instead of `gh auth switch` or `GH_TOKEN=$(gh auth token ...)` in bash.",
 			"gh_write never retries automatically: if it returns `outcome: unknown`, verify the remote state with `gh_read` before considering a retry.",
 			"Keep `reply` and `resolve` separate: if `reply` returns `outcome: unknown`, do not call `resolve` until `gh_read` confirms the reply landed.",
 		],

@@ -1157,8 +1157,8 @@ test("schema: pr batch is registered with its parameters, description, and fan-o
 	for (const field of ["targets", "fields", "account"]) assert.ok(schema.includes(field), `${field} is registered`);
 	assert.ok(tool.description.includes("pr batch"), "the description names the operation");
 	assert.ok(
-		tool.promptGuidelines.some((line) => line.includes("pr batch") && line.includes("host_bash")),
-		"the fan-out guidance steers away from a host_bash loop",
+		tool.promptGuidelines.some((line) => line.includes("pr batch") && line.includes("in bash")),
+		"the fan-out guidance steers away from a bash loop",
 	);
 });
 

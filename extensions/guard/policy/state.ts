@@ -1,33 +1,24 @@
 /**
- * Pure session-state helpers for profiles and workspace locks.
+ * Pure session-state helpers for profiles.
  * Runtime teardown precedes every mutation and publication in index.ts.
  * The footer, profile event and observation hook consume the derived views.
  *
  * Session-only: every session starts at "default"; nothing is persisted.
- * Runtime failure checks precede /guard ack. Step 5 adds the subagent
+ * Step 5 adds the subagent
  * inheritance constraint: a child session starts in its inherited profile
  * and may only keep it or move to research; an invalid ambient contract
  * blocks the session entirely.
  */
 
-import type { SandboxDetection } from "../sandbox/detect.ts";
-import type { WorkspaceMode } from "../sandbox/spec.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
 import { classifyToolCall, type ToolClass } from "./classes.ts";
-import { bashWorkspaceMode, type GuardCall, type PolicyState } from "./decision.ts";
+import type { GuardCall, PolicyState } from "./decision.ts";
 import { makeIsProtectedPath } from "./protected.ts";
 import { nextProfile, profileFooterLabel, type Profile } from "./profiles.ts";
 import type { InheritanceConstraint } from "./inheritance.ts";
 
-export type SandboxMode = SandboxDetection["mode"];
-
 export interface GuardSessionState {
 	profile: Profile;
-	/** Audit violations/incomplete containment lock the workspace until safe acknowledgment. */
-	workspaceLocked: boolean;
-	workspaceLockReason: string | null;
-	/** Detection result from session start; refreshed on demand. */
-	sandbox: SandboxDetection | null;
 	/** Resolved classifier model id for the auto footer label, when known. */
 	classifierLabel: string | null;
 	/**
@@ -42,7 +33,6 @@ export interface GuardSessionState {
 
 export interface CreateStateOptions {
 	config: ResolvedGuardConfig;
-	sandbox: SandboxDetection | null;
 	cwd: string;
 	interactive: boolean;
 	/** Step-5 inheritance constraint captured once by the extension factory. */
@@ -55,9 +45,6 @@ export function createSessionState(options: CreateStateOptions): GuardSessionSta
 	void options.interactive;
 	return {
 		profile: options.inherited && "profile" in options.inherited ? options.inherited.profile : "default",
-		workspaceLocked: false,
-		workspaceLockReason: null,
-		sandbox: options.sandbox,
 		classifierLabel: null,
 		inherited: options.inherited ?? null,
 	};
@@ -112,21 +99,6 @@ export function setProfile(
 	return { ok: true };
 }
 
-/** Lock the workspace (step 3 calls this on audit lockWrites). */
-export function lockWorkspace(state: GuardSessionState, reason: string): void {
-	state.workspaceLocked = true;
-	state.workspaceLockReason = reason;
-}
-
-/** Pure ack mutation. The caller must first pass the runtime teardown barrier. */
-export function ackWorkspaceLock(state: GuardSessionState): { cleared: boolean; notice: string } {
-	if (!state.workspaceLocked) return { cleared: false, notice: "Workspace is not locked." };
-	state.workspaceLocked = false;
-	const notice = `Workspace lock cleared (${state.workspaceLockReason ?? "no reason recorded"}).`;
-	state.workspaceLockReason = null;
-	return { cleared: true, notice };
-}
-
 /** Build the PolicyState the decision function consumes (predicate included). */
 export function toPolicyState(
 	state: GuardSessionState,
@@ -137,10 +109,7 @@ export function toPolicyState(
 	return {
 		profile: state.profile,
 		config,
-		sandboxMode: state.sandbox?.mode ?? "degraded",
-		sandboxBackend: state.sandbox?.backend,
 		cwd,
-		workspaceLocked: state.workspaceLocked,
 		interactive,
 		inherited: state.inherited !== null,
 	};
@@ -149,29 +118,14 @@ export function toPolicyState(
 /** Published after the runtime transition has completed. */
 export interface ProfileEventPayload {
 	profile: Profile;
-	sandbox: {
-		mode: SandboxMode;
-		/** Bash workspace mode; workers independently use overlay/ro. "none" means fully raw. */
-		workspaceMode: WorkspaceMode | "none";
-		readRoots: string[];
-	};
-	workspaceLocked: boolean;
+	readRoots: string[];
 }
 
-export function profileEventPayload(state: GuardSessionState, config: ResolvedGuardConfig, cwd: string, interactive: boolean): ProfileEventPayload {
-	const policy = toPolicyState(state, config, cwd, interactive);
-	return {
-		profile: state.profile,
-		sandbox: {
-			mode: policy.sandboxMode,
-			workspaceMode: bashWorkspaceMode(policy),
-			readRoots: config.readRoots,
-		},
-		workspaceLocked: state.workspaceLocked,
-	};
+export function profileEventPayload(state: GuardSessionState, config: ResolvedGuardConfig): ProfileEventPayload {
+	return { profile: state.profile, readRoots: config.readRoots };
 }
 
-/** Footer label for the current state (blank in default + full sandbox). */
+/** Footer label for the current state (blank in default). */
 export function footerLabel(state: GuardSessionState): string {
 	const parts: string[] = [];
 	if (state.inherited) {
@@ -180,10 +134,6 @@ export function footerLabel(state: GuardSessionState): string {
 	}
 	const label = profileFooterLabel(state.profile, state.classifierLabel ?? undefined);
 	if (label) parts.push(label);
-	if (state.sandbox?.mode === "degraded") parts.push("no sandbox");
-	else if (state.sandbox?.backend === "gondolin") parts.push("gondolin sandbox (bash only)");
-	else if (state.sandbox?.mode === "reduced") parts.push("reduced sandbox");
-	if (state.workspaceLocked) parts.push("workspace locked (/guard ack)");
 	return parts.join(" | ");
 }
 
@@ -225,10 +175,6 @@ export function mapToolCallToGuardCall(
 			const name = toolName.toLowerCase();
 			const shell = name === "pwsh" || name === "powershell" ? "pwsh" : "host-bash";
 			return { cls, call: { kind: "host-shell", shell, command: String(input.command ?? "") } };
-		}
-		case "sandboxed-exec": {
-			const command = typeof input.command === "string" && input.command ? input.command : undefined;
-			return { cls, call: { kind: "sandboxed-exec", tool: toolName, command } };
 		}
 		case "local-read":
 			return { cls, call: { kind: "local-read", tool: toolName, path: extractPath(input) } };

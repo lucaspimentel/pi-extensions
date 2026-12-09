@@ -130,10 +130,9 @@ test("read suppresses plain line counts and keeps truncation, image, and error g
 	assert.deepEqual(gistFor("read", { content: [{ type: "text", text: "ENOENT" }], isError: true }, {}), normal("error: ENOENT"));
 });
 
-test("bash, host_bash, and powershell gist the structured output line count", () => {
+test("bash and powershell gist the structured output line count", () => {
 	const result = { content: [{ type: "text", text: "a\nb\nc" }], structuredContent: { output: "a\nb\nc", exit_code: 0 } };
 	assert.deepEqual(gistFor("bash", result, {}), normal("done (3 lines)"));
-	assert.deepEqual(gistFor("host_bash", result, {}), normal("done (3 lines)"));
 	assert.deepEqual(gistFor("powershell", result, {}), normal("done (3 lines)"));
 });
 

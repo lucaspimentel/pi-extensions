@@ -1514,11 +1514,23 @@
 	},
 	{
 		"id": "research-deny",
-		"command": "ls",
+		"command": "touch x",
 		"profile": "research",
 		"shell": "host-bash",
 		"expected": {
 			"action": "deny",
+			"cause": "complete",
+			"matchedRule": null,
+			"steps": []
+		}
+	},
+	{
+		"id": "research-tier-allow",
+		"command": "ls",
+		"profile": "research",
+		"shell": "host-bash",
+		"expected": {
+			"action": "allow",
 			"cause": "complete",
 			"matchedRule": null,
 			"steps": []

@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { DEFAULT_MASK_PATTERNS, DEFAULT_MASK_EXCEPTIONS, isMaskedName } from "./sandbox/spec.ts";
+import { DEFAULT_MASK_PATTERNS, DEFAULT_MASK_EXCEPTIONS, isMaskedName } from "./policy/names.ts";
 
 export interface SearchResultEvent<Content extends { type: string; text?: string } = { type: string; text?: string; [key: string]: unknown }> {
 	toolName: string;

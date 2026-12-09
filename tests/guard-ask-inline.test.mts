@@ -29,7 +29,7 @@ const PAGE_DOWN = "\x1b[6~";
 const plain = (lines: string[]): string[] => lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
 
 function longTitle(lines: number): string {
-	return ["guard: host_bash", "ask rule matched", ...Array.from({ length: lines }, (_, i) => `detail line ${i + 1}`)].join("\n");
+	return ["guard: bash", "ask rule matched", ...Array.from({ length: lines }, (_, i) => `detail line ${i + 1}`)].join("\n");
 }
 
 const askSelect = createGuardAskSelect({ matchesKey, isKeyRelease, isKeyRepeat, ExtensionSelectorComponent });

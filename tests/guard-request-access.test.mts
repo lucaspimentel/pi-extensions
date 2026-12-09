@@ -1,12 +1,10 @@
 // Harness-level tests for the request_read_access guard tool (extensions/guard/index.ts):
-// the typed GrantOutcome helper (requestReadGrant) shared with the python/node
-// worker path, the decision contract around the guard-internal decisionFor
+// the typed GrantOutcome helper (requestReadGrant), the decision contract around the guard-internal decisionFor
 // self-check, the isAbsolute entry check, grant outcomes (session/project/user),
 // denial steering, cancellation, no-UI and capability-limited diagnostics,
 // abort/concurrency/staleness, and the config-race revalidations. The real
-// extension closure runs against a fake pi API; the sandbox detection is not
-// exercised (no bwrap process runs) and grantable fixtures live under the real
-// home directory, never under /tmp (a reserved sandbox mount).
+// extension closure runs against a fake pi API; grantable fixtures live under the
+// real home directory, never under /tmp (a reserved location for read grants).
 //
 // Run: node --test tests/guard-request-access.test.mts
 import assert from "node:assert/strict";
@@ -37,7 +35,7 @@ function tempDir(prefix: string): string {
 }
 
 /** External grantable directory: under the real home, never /tmp, created
- * BEFORE any HOME override so sandbox mount resolution sees the real path. */
+ * BEFORE any HOME override so grant validation sees the real path. */
 function externalDir(): string {
 	return tempDir(path.join(os.homedir(), ".guard-req-access-"));
 }
@@ -255,8 +253,8 @@ function resultText(result: { content: Array<{ type: string; text?: string }>; i
 
 function effectiveReadRoots(h: Harness): string[] {
 	const events = h.emitted.filter(([channel]) => channel === "guard:profile");
-	const last = events.at(-1)?.[1] as { sandbox: { readRoots: string[] } } | undefined;
-	return last?.sandbox.readRoots ?? [];
+	const last = events.at(-1)?.[1] as { readRoots: string[] } | undefined;
+	return last?.readRoots ?? [];
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5000, stepMs = 5): Promise<void> {
@@ -560,7 +558,7 @@ test("classifierEnvironment and classifierAllow reach the prompt without bypassi
 
 // ── Grant outcomes ───────────────────────────────────────────────────────────
 
-test("a session grant names the root, scope, and worker-disposal consequence without touching disk config", posixGrantPaths, async () => {
+test("a session grant names the root and scope without touching disk config", posixGrantPaths, async () => {
 	const external = externalDir();
 	writeFileSync(path.join(external, "data.txt"), "granted-read");
 	await withTempHome(async () => {
@@ -575,7 +573,7 @@ test("a session grant names the root, scope, and worker-disposal consequence wit
 		const text = resultText(result);
 		assert.match(text, new RegExp(external.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 		assert.match(text, /session scope/);
-		assert.match(text, /Running interpreter workers were stopped; their state was discarded; previously run code was not replayed\./);
+		assert.match(text, /Nothing was re-run; previously run code was not replayed\./);
 		assert.equal(existsSync(projectConfigPath(cwd)), false, "disk config unchanged");
 		assert.deepEqual(loadConfig(cwd).readRoots, []);
 		assert.ok(effectiveReadRoots(h).includes(external), "the granted root is live for the session");
@@ -829,7 +827,7 @@ test("a config write after the post-dialog snapshot fails closed at the signatur
 		// teardown waits for a setsid'd grandchild (new session, own group)
 		// that keeps the child's stdio pipe open for a fixed interval.
 		const marker = path.join(cwd, "race-marker");
-		const active = h.registeredTools.get("host_bash")!.execute("id", { command: `setsid sleep 3 & touch ${JSON.stringify(marker)}; sleep 30` }, undefined, undefined, ctx);
+		const active = h.registeredTools.get("bash")!.execute("id", { command: `setsid sleep 3 & touch ${JSON.stringify(marker)}; sleep 30` }, undefined, undefined, ctx);
 		void active.catch(() => {});
 		await waitFor(() => existsSync(marker));
 		gate.resolve("Grant for session");

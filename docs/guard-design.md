@@ -16,6 +16,8 @@ user (2026-10-09). The save/deny/compound prompt contract below was confirmed
 (`extensions/pi-tool-permissions/` was deleted 2026-11-01, see the decision
 log), so the coexistence notes below are historical.**
 
+**Retirement note (2026-12-08): the guard sandbox, the persistent `python`/`node` workers, the protected-path audit and workspace lock, and the Gondolin backend were removed. `bash` is now the single host shell, under the former `host_bash` policy; research runs only read-only-tier `bash`. Guard relies on an external OS sandbox (`pi-yolo`). Sections below that describe the sandbox, workers, audit, lock, `host_bash`, or Gondolin are historical.**
+
 Scope: a new `guard` extension that replaces `extensions/pi-tool-permissions/`
 (deleted 2026-11-01; see the decision log), `extensions/python/`, and
 `extensions/node/` (the two standalone directories were deleted 2026-10-28;
@@ -741,7 +743,7 @@ allow-edits / auto / trusted / yolo / unrestricted.
 | | research | default | allow-edits | auto | trusted | yolo | unrestricted |
 |---|---|---|---|---|---|---|---|
 | Sandboxed workspace | throwaway overlay (per call for bash, per worker lifetime for python/node) | bash read-write with protected paths read-only (read-only for a child whose write/edit gate denies, see Write/edit enforcement); python/node worker-lifetime overlay | same as default | same as default | same as default | **no sandbox** for bash, python, or node | **no sandbox** |
-| host_bash | deny (rules ignored) | prompt unless rule-allowed; also offers the computed profile switch | as default | classifier | allowed | allowed | allowed |
+| bash (formerly host_bash; research: read-only tier only, rules ignored) | deny (rules ignored) | prompt unless rule-allowed; also offers the computed profile switch | as default | classifier | allowed | allowed | allowed |
 | write/edit | deny | prompt every non-protected write/edit (see below) | allowed in cwd and write roots, prompt outside (the rung's purpose) | roots gate, then classifier (see below) | allowed | allowed | allowed |
 | Protected paths | deny | prompt | prompt | prompt | prompt | allowed | allowed |
 | Local reads (read/grep/find/ls) | as default | allowed in cwd and read roots, prompt outside | as default | as default | as default | allowed | allowed |
@@ -839,7 +841,7 @@ the observe-only hook computed these decisions without acting on them):
 
 ### Rule precedence
 
-| Profile | Host shell (host_bash in every mode, pwsh where enabled; `bash` is sandbox-only) |
+| Profile | Host shell (`bash`; formerly `host_bash`, the sandbox split was retired 2026-12-08) |
 |---|---|
 | research | Absolute: rules change nothing. host_bash and pwsh deny in full/reduced mode; in degraded mode host_bash runs only commands the read-only tier proves safe, and allow rules do not widen it. (Superseded 2026-10-26: that tier used to run as the degraded sandboxed bash; `bash` is now denied by name there.) |
 | default, auto, trusted | HostBash deny > ask > allow, then the tightened read-only tier, then the profile cell (and in auto, the classifier for the remainder). |
@@ -974,43 +976,36 @@ the line only routes.
 
 One line, fixed clause order, semicolon separated:
 
-`guard: profile <name>[ (inherited, cannot be loosened)]; sandbox <mode>; host shell <consequence>; writes <consequence>[; /guard ack clears the lock]`
+`guard: profile <name>[ (inherited, cannot be loosened)]; host shell <consequence>; writes <consequence>`
 
 - `profile` names the ladder value verbatim for every profile, `yolo` and
   `unrestricted` included; only the classifier identity is left out (the
   footer's classifier label exists for the user).
-- `sandbox` is `full`, `reduced (workspace overlay degrades to read-only)`,
-  `degraded (no sandbox; bash and interpreters unavailable)`, or
-  `none (tools run raw)` for an unlocked raw profile, and switches to
-  `<mode> (workspace locked: read-only)` under the workspace lock. A locked
-  raw profile therefore loses the raw clause, mirroring `bashRunsOnHost`.
-- `host shell` and `writes` state the cell-level consequence: `denied`
-  (research), `rules, then read-only tier, then prompt` (default,
-  allow-edits), `rules, then read-only tier, then classifier` (auto),
-  `rules, then read-only tier, then allow` (trusted),
-  `deny/ask rules, else allow` (yolo), `allow` (unrestricted),
-  `prompted (in-root or not), and sandboxed bash writes the workspace
-  directly` (default writes),
+- `host shell` and `writes` state the cell-level consequence: `read-only tier
+  only` (research host shell), `denied` (research writes), `rules, then
+  read-only tier, then prompt` (default, allow-edits), `... then classifier`
+  (auto), `... then allow` (trusted), `deny/ask rules, else allow` (yolo),
+  `allow` (unrestricted), `prompted (in-root or not)` (default writes),
   `in-root allowed, out-of-root prompt` (allow-edits),
   `in-root classified, out-of-root prompt` (auto), `allowed`
-  (trusted/yolo/unrestricted). Degraded research renders
-  `read-only tier only (degraded)`, and the lock rewrites them to
-  `denied (workspace locked)` and `writes stopped (workspace locked)` with the
-  `/guard ack clears the lock` tail. Per-command rules, session grants, and
-  the remote/secret-mask cells are deliberately absent: they are too granular
-  for one line or already covered by the tool descriptions and the deny
-  reasons the model reads when it hits them.
-- One health clause can be inserted after `writes` and before the lock tail:
+  (trusted/yolo/unrestricted). With no UI (non-interactive child) prompts
+  collapse to deny: the host shell clause renders `then denied (no UI, so
+  prompts collapse)` and the writes clause `denied (no UI, so prompts
+  collapse)`. Per-command rules, session grants, and the remote/secret-mask
+  cells are deliberately absent: they are too granular for one line or already
+  covered by the tool descriptions and the deny reasons the model reads when
+  it hits them.
+- One health clause can be inserted after `writes`:
   `bash parser unavailable (<diagnostic>); host shell commands fail closed to
   a prompt` whenever the shell-ast parser is unavailable.
-- Expected text at full sandbox, unlocked, not inherited:
-  - research: `guard: profile research; sandbox full; host shell denied; writes denied`
-  - default: `guard: profile default; sandbox full; host shell rules, then read-only tier, then prompt; writes prompted (in-root or not), and sandboxed bash writes the workspace directly`
-  - allow-edits: `guard: profile allow-edits; sandbox full; host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt`
-  - auto: `guard: profile auto; sandbox full; host shell rules, then read-only tier, then classifier; writes in-root classified, out-of-root prompt`
-  - trusted: `guard: profile trusted; sandbox full; host shell rules, then read-only tier, then allow; writes allowed`
-  - yolo: `guard: profile yolo; sandbox none (tools run raw); host shell deny/ask rules, else allow; writes allowed`
-  - unrestricted: `guard: profile unrestricted; sandbox none (tools run raw); host shell allow; writes allowed`
+- Expected text, interactive, not inherited:
+  - research: `guard: profile research; host shell denied; writes denied`
+  - default: `guard: profile default; host shell rules, then read-only tier, then prompt; writes prompted (in-root or not)`
+  - allow-edits: `guard: profile allow-edits; host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt`
+  - auto: `guard: profile auto; host shell rules, then read-only tier, then classifier; writes in-root classified, out-of-root prompt`
+  - trusted: `guard: profile trusted; host shell rules, then read-only tier, then allow; writes allowed`
+  - yolo: `guard: profile yolo; host shell deny/ask rules, else allow; writes allowed`
+  - unrestricted: `guard: profile unrestricted; host shell allow; writes allowed`
 - Blocked states replace the line: `guard: session blocked (inherited
   contract invalid); tool execution denied` (invalid ambient inheritance
   contract, so no executable runtime exists) and `guard: execution blocked
@@ -1557,6 +1552,7 @@ Deliverable: one custom session entry per interactive prompt and per refusal.
 | Host-shell expansion note in the `host_bash` description (2026-12-07) | Trigger: verified policy evaluation (`d=...; grep ... "$d/..."` under `default` prompts with `allow rule 'HostBash(grep *)' cannot authorize active shell expansion` while the literal-path command is allowed; `echo "$d"` prompts too). Fix: `HOST_SHELL_EXPANSION_NOTE` in `extensions/guard/tools/shell.ts` appended after `Subject to HostBash rules and guard profile.`, gated by `SandboxPaths.hostShellPrompts` filled from `hostShellCell(rt.policy.profile) === "prompt"` in `sandboxPaths()` (`extensions/guard/index.ts`, active in `default` and `allow-edits` only). `promptGuidelines` is registration-time and cannot be profile-gated, so no guideline bullet was added; the static pre-runtime fallback omits the note. Known limit: `prepareLoadout` re-runs when the active tool set changes, not on every request, so a mid-session profile switch can leave the note stale until the next loadout application (matching `bashReadOnlyReason`). Excluded: a call-time tool-result advisory (record-only policy) and statically resolving literal assignments (revisit candidates if the rate does not move). Suites: `tests/guard-shell-hints.test.mts` (note text, placement, gating, static fallback) and `tests/guard-harness.test.mts` (profile gating through `prepareLoadout`). Baseline measurement: not collected (`duckdb` absent on this host). |
 | Step 2 Increment A: `fs_list` and `fs_manage` structured enrollment (2026-12-07) | Enrolled `fs_list` (`ls`, `stat`, `wc`) and `fs_manage` (`mkdir`, `move`, `copy`, `remove`, `chmod`, `ln`) in `STRUCTURED_ADAPTERS` and `BUILTIN_CLASSES` (`extensions/fs/`). `executeStructured` now hands off `StructuredGrant` (`PolicyState`) from `enforceStructured` so synchronous execution-time checks (`extensions/fs/safety.ts`: `realpathSync`, `realExistingPrefix`, `maskedReadPathReason`, `makeIsProtectedPath`, `isCwdOrAncestorOrRoot`) use the authorized policy and session read roots; its `WeakMap` registry lives at a non-writable, non-configurable `globalThis` `Symbol.for` slot (`pi-extensions.guard.structuredRequests.v1`) with frozen entries and single-use `deliver()` poisoning so separate jiti extension module graphs (`guard` vs `fs`) share authorization without allowing grant forgery. `decideStructuredCall` auto-allows safe in-root `local-read` effects unless `toolRules.deny` or `toolRules.ask` matches, while `local-write` still requires a matching `allow` rule or once approval. `fs_list` is added alongside `ls` in read-only subagent tool lists and `JUDGE_TOOL_NAMES`. Suites: `tests/fs-tools.test.mts`, `tests/guard-tool-rules.test.mts`, `tests/guard-structured-hook.test.mts`, `tests/guard-classes.test.mts`, `tests/subagent-panels.test.mts`, `tests/subagent-tool.test.mts`, plus live-TUI verification of `fs_list` auto-allow and `fs_manage` approval. |
 | Step 2 Increment B: `git_read` cwd/gap-fill and `git_write` structured enrollment (2026-12-08) | Enrolled `git_read` (`local-read` on `cwd`, subject `<subcommand>:<cwd>`, plus `readRefusal` on `cwd`) and `git_write` (bundled in `extensions/git-read/`, typed `action` schema, `local-write` on `cwd` and worktree targets, `remote-write` on `push`, `writeRefusal` + `pathExistsLstat` / `isCwdOrAncestorOrRoot` safeguards on `cwd` and worktree targets) in `STRUCTURED_ADAPTERS` and `BUILTIN_CLASSES`. `git_read` adds `cwd` plus Step 0 read subcommands (`rev-parse`, `ls-files`, `remote`, `config`, `rev-list`, `worktree list`, `branch`, `merge-base`, `tag`), `config` scope/display flags (`--local`, `--global`, `--system`, `--show-origin`, `--show-scope`) with `userConfig` omitting `/dev/null` only for `config`, group-aware `--null` filtering blocking `credential.*` and `*.extraheader`, and URL credential redaction. `git_write` inherits user/system git config and allows repo hooks (`GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_EDITOR=true`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`) under a 120s timeout, plus `force` on `branch` delete (`-D`, subject `branch-force:<cwd>`) and `worktree_remove` (`--force`, subject `worktree_remove-force:<cwd>` / `worktree_remove-force:target:<path>`); `tag`/`merge`/`cherry-pick`/`reset` are deferred in `TODO.md`. Also added Guard-absent passthrough (`STRUCTURED_AUTHORIZER_KEY` marker so pi's try/catch event bus stays fail-closed once Guard registers, while passing `grant = null` when Guard is not loaded). Residual TOCTOU between synchronous `realExistingPrefix` checks and async git spawn is documented in `docs/git-read-design.md`. Suites: `tests/structured-passthrough.test.mts`, `tests/guard-structured-hook.test.mts`, `tests/git-read-validate.test.mts`, `tests/git-read-spawn.test.mts`, `tests/git-write.test.mts`, `tests/guard-tool-rules.test.mts`, `tests/guard-classes.test.mts`. |
+| Sandbox retirement and single host bash (2026-12-08) | Guard's own sandbox was removed because guard is now paired with `pi-yolo`, which provides OS-level isolation; the redundant sandbox pushed macOS `bash` into the degraded `bash`/`host_bash` split. Behavior change: a `default` child process has no UI, so any `bash` call outside the read-only tier is denied (prompts collapse to deny). Deleted: the bubblewrap/seccomp launcher, the Gondolin macOS VM backend, the protected-path audit and workspace lock, the persistent `python`/`node` workers, the session scratch directory, and the `/guard ack` subcommand. `host_bash` was merged into a single guard-owned `bash` tool that runs on the host under the former `host_bash` policy (HostBash rules, the read-only tier, profiles, approval and save dialogs, session grants). Research semantics are the former degraded research: only a single complete call the tightened read-only tier proves read-only runs, everything else is denied, allow and deny rules are ignored (allow rules never widen the tier), and pwsh is still denied. Retired config keys: `gondolin` (a user-file `"gondolin"` key emits one warning from `mergeConfig().warnings`; a project key is ignored) and `discoveryPruneNames`/`discoveryMatchCap`/`discoveryTimeoutMs` (ignored silently). The `guard:profile` event payload is now `{ profile, readRoots }`. Read-grant validation (`validateReadGrant`, `validateReadRootSave`) moved to `policy/read-grants.ts` and was kept verbatim, including the reserved-location list. Unchanged: write/edit enforcement, the structured adapters, `request_read_access`, read roots, masks, protected paths, `PI_GUARD_INHERIT`, the `hostBash` key and rule syntax, and the `guard-prompt-v1` record format. |
 
 The Gondolin Python probe and snapshot helper use isolated mode (`-I`) to ignore
 `PYTHON*` environment variables and user site packages. Snapshot staging excludes

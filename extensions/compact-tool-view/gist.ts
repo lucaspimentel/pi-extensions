@@ -237,7 +237,6 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			return one(`${total} lines, truncated`);
 		}
 		case "bash":
-		case "host_bash":
 		case "powershell": {
 			// structuredContent is normally not forwarded (see failureGist), so the
 			// model-facing first text block is the count source in practice.

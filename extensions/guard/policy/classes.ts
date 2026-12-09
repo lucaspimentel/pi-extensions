@@ -23,7 +23,6 @@ import { compilePattern } from "./rules.ts";
 /** The classes of guard's profile table. */
 export type ToolClass =
 	| "host-shell"
-	| "sandboxed-exec"
 	| "local-read"
 	| "local-write"
 	| "exfil-remote-read"
@@ -33,7 +32,6 @@ export type ToolClass =
 
 export const TOOL_CLASSES: readonly ToolClass[] = [
 	"host-shell",
-	"sandboxed-exec",
 	"local-read",
 	"local-write",
 	"exfil-remote-read",
@@ -108,16 +106,11 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	memory_restore: "local-write",
 	scratchpad: "local-write",
 	// Host shells.
-	host_bash: "host-shell",
+	bash: "host-shell",
 	pwsh: "host-shell",
 	// pi's built-in opt-in PowerShell tool. It shares the pwsh shell tier:
 	// Pwsh(...) rules and the pwsh host-shell cells govern it.
 	powershell: "host-shell",
-	// Sandboxed execution (the kernel sandbox is the guarantee; never
-	// classified). python/node reset/status actions count too.
-	bash: "sandboxed-exec",
-	python: "sandboxed-exec",
-	node: "sandboxed-exec",
 	// Remote reads (not attacker-readable sinks).
 	web_search: "remote-read",
 	pup_logs_search: "remote-read",
@@ -218,7 +211,7 @@ export interface ClassifyCallOptions {
  * Classify one tool call. `toolName` is the pi tool name; `input` is the call
  * input (used for web_fetch URLs, pup_run verbs, and MCP proxy names).
  */
-export const OWNED_EXECUTORS = ["bash", "host_bash", "python", "node"] as const;
+export const OWNED_EXECUTORS = ["bash"] as const;
 export type OwnedExecutor = typeof OWNED_EXECUTORS[number];
 export function isOwnedExecutor(name: string): name is OwnedExecutor {
 	return (OWNED_EXECUTORS as readonly string[]).includes(name);
@@ -227,7 +220,7 @@ export function isOwnedExecutor(name: string): name is OwnedExecutor {
 export function classifyToolCall(toolName: string, input: Record<string, unknown> = {}, options: ClassifyCallOptions = {}): ToolClass {
 	const name = classificationName(toolName, input);
 	// These registrations are authoritative executors, not configurable hints.
-	if (isOwnedExecutor(toolName)) return toolName === "host_bash" ? "host-shell" : "sandboxed-exec";
+	if (isOwnedExecutor(toolName)) return "host-shell";
 
 	// 1. guard.json toolClasses: exact key, then glob keys.
 	const toolClasses = options.toolClasses;

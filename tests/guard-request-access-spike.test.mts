@@ -1,13 +1,11 @@
 // Spike test for the PR 2 groundwork: proves the read-grant primitives
 // (GuardRuntime.transition, DialogGate, runReadGrantPrompt, validateReadGrant,
 // readGrantSuggestion, validateReadRootSave, addToConfigScope) compose into a
-// working read-grant interaction WITHOUT a python/node worker, as
-// request_read_access will need. This is a test-local reproduction of the
-// handleReadGrant body (extensions/guard/index.ts), not a test of the
-// production closure or of a registered tool; that boundary is recorded in
-// docs/guard-design.md. No production code is exercised beyond the exported
-// primitives, and no bwrap process runs: the runtime gets an injected
-// detection and a fake worker controller.
+// working read-grant interaction, as request_read_access needs. This is a
+// test-local reproduction of the requestReadGrant body
+// (extensions/guard/index.ts), not a test of the production closure or of a
+// registered tool; that boundary is recorded in docs/guard-design.md. No
+// production code is exercised beyond the exported primitives.
 //
 // Run: node --test tests/guard-request-access-spike.test.mts
 import assert from "node:assert/strict";
@@ -19,14 +17,14 @@ import * as fs from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 
-import { GuardRuntime, validateReadGrant, validateReadRootSave, type WorkerController } from "../extensions/guard/runtime.ts";
+import { GuardRuntime } from "../extensions/guard/runtime.ts";
+import { validateReadGrant, validateReadRootSave } from "../extensions/guard/policy/read-grants.ts";
 import { readGrantSuggestion, addToConfigScope } from "../extensions/guard/policy/suggest.ts";
 import { loadConfig, loadUserConfigRaw, loadProjectConfigRaw, projectConfigPath, userConfigPath, mergeConfig, withGuardConfigTransaction, setUserModelPin, type GuardConfig, type ResolvedGuardConfig } from "../extensions/guard/policy/config.ts";
 import { parseReadRootInput } from "../extensions/guard/policy/save.ts";
 import { DialogGate } from "../extensions/guard/dialogs.ts";
 import { runReadGrantPrompt, type PromptFlowIO, type ReadFlowOutcome } from "../extensions/guard/prompt-flow.ts";
 import type { PolicyState } from "../extensions/guard/policy/decision.ts";
-import type { SandboxDetection } from "../extensions/guard/sandbox/detect.ts";
 
 const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
 const suggestModule = new URL("../extensions/guard/policy/suggest.ts", import.meta.url).href;
@@ -133,14 +131,13 @@ test("config persistence preserves files and releases locks on failures", () => 
 // ── Infrastructure ───────────────────────────────────────────────────────────
 
 const posixGrantPaths = { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false };
-const detection: SandboxDetection = { mode: "full", bwrapPath: "/usr/bin/bwrap", launcherPath: "/test/launcher", fdPath: null, prlimitPath: null, scanner: null, diagnostics: [] };
 
 function tempDir(prefix: string): string {
 	return realpathSync(mkdtempSync(path.join(prefix.startsWith("/") || prefix.includes(os.homedir()) ? prefix : path.join(os.tmpdir(), prefix))));
 }
 
 /** External grantable directory: under the real home, never under /tmp
- * (reserved sandbox mount) and never matching a sensitive host path. */
+ * (a reserved location) and never matching a sensitive host path. */
 function externalDir(): string {
 	return tempDir(path.join(os.homedir(), ".guard-spike-"));
 }
@@ -151,31 +148,18 @@ interface Spike {
 	external: string;
 	sessionRoots: string[];
 	gate: DialogGate;
-	workerDisposals: string[];
-	workerExecuteCalls: number;
 	cleanup: () => void;
 }
 
 function setup(): Spike {
 	const cwd = tempDir("guard-spike-ws-");
 	const external = externalDir();
-	const root = path.join(cwd, "runtime");
-	const disposals: string[] = [];
-	let executeCalls = 0;
-	const createWorker = (): WorkerController => ({
-		execute: async () => { executeCalls++; return { status: "ok" }; },
-		dispose: async (reason?: string) => { disposals.push(reason ?? "(none)"); },
-		status: () => ({ workerRunning: false }),
-		reset: async () => {},
-	} as unknown as WorkerController);
-	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), sandboxMode: "full", workspaceLocked: false, profile: "default", interactive: true };
-	const runtime = new GuardRuntime({ policy, detection, runtimeRoot: root, createWorker });
+	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), profile: "default", interactive: true, inherited: false };
+	const runtime = new GuardRuntime({ policy });
 	const sessionRoots: string[] = [];
 	const gate = new DialogGate();
 	return {
 		runtime, cwd, external, sessionRoots, gate,
-		workerDisposals: disposals,
-		get workerExecuteCalls() { return executeCalls; },
 		cleanup: () => {
 			void runtime.dispose().catch(() => {});
 			rmSync(cwd, { recursive: true, force: true });
@@ -230,10 +214,10 @@ export interface SpikeGrantResult {
 
 /**
  * Test-local reproduction of the handleReadGrant body (index.ts) with the
- * worker framing removed and the requester relabeled. Deliberately mirrors
+ * requester labeled as the request tool. Deliberately mirrors
  * the production order: epoch capture, suggestion validation, the dialog
  * gate, the prompt flow, typed outcomes, then the transition with
- * expectedEpoch, preempt, invalidateWorkers, and the beforeCommit
+ * expectedEpoch, preempt, and the beforeCommit
  * revalidation (config-race check first, then validation, then persistence).
  */
 async function spikeGrantInteraction(deps: {
@@ -249,8 +233,7 @@ async function spikeGrantInteraction(deps: {
 	const { runtime: rt, cwd, gate, sessionRoots } = spike;
 	try {
 		if (deps.signal?.aborted) return { diagnostic: "No read grant: call aborted.", dialogOpened: false };
-		// The worker path returns the payload unchanged without a UI; the tool
-		// spec (docs/guard-design.md) requires an actionable diagnostic here.
+		// The tool spec (docs/guard-design.md) requires an actionable diagnostic here.
 		if (!deps.hasUI || !deps.io) return { diagnostic: "No read grant: no interactive UI is available to approve it.", dialogOpened: false };
 		const epoch = rt.epoch;
 		const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, cwd), cwd);
@@ -276,9 +259,9 @@ async function spikeGrantInteraction(deps: {
 		// Mirror the extension wrapper: invalidate pending dialogs synchronously
 		// before the transition (a settled dialog's own grant cannot cancel itself).
 		gate.invalidate("approval expired after a policy change");
-		const base: PolicyState = { cwd, config: diskConfig, sandboxMode: "full", workspaceLocked: false, profile: "default", interactive: true };
-		await rt.transition({ ...base, config: { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] } }, undefined, undefined, undefined, {
-			preempt: true, invalidateWorkers: true, expectedEpoch: epoch,
+		const base: PolicyState = { cwd, config: diskConfig, profile: "default", interactive: true, inherited: false };
+		await rt.transition({ ...base, config: { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] } }, undefined, undefined, {
+			preempt: true, expectedEpoch: epoch,
 			beforeCommit: () => {
 				if (signature(loadConfig(cwd)) !== signature(diskConfig)) throw new Error("guard: config changed while waiting; nothing saved or replayed");
 				if (outcome.kind === "save-root") validateReadRootSave(root, requestPath, cwd);
@@ -307,7 +290,6 @@ test("spike: session grant adds the root to session roots and the published poli
 		assert.equal(result.outcome?.kind, "grant-session");
 		assert.deepEqual(spike.sessionRoots, [spike.external]);
 		assert.ok(spike.runtime.policy.config.readRoots.includes(spike.external), "the published policy carries the granted root");
-		assert.equal(spike.workerExecuteCalls, 0, "nothing was executed or replayed");
 	} finally { spike.cleanup(); }
 });
 
@@ -357,7 +339,6 @@ test("spike: explicit denial delivers steering and persists nothing", posixGrant
 		assert.equal(result.steering, "stop reading there");
 		assert.deepEqual(spike.sessionRoots, []);
 		assert.equal(spike.runtime.policy.config.readRoots.length, 0);
-		assert.equal(spike.workerExecuteCalls, 0);
 	} finally { spike.cleanup(); }
 });
 
@@ -420,7 +401,7 @@ test("spike: a stale epoch fails closed at commit and persists nothing", posixGr
 			spike, requestPath, hasUI: true, io,
 			afterOutcome: async () => {
 				// A concurrent transition between dialog settle and commit.
-				await spike.runtime.transition({ cwd: spike.cwd, config: loadConfig(spike.cwd), sandboxMode: "full", workspaceLocked: false, profile: "default", interactive: true });
+				await spike.runtime.transition({ cwd: spike.cwd, config: loadConfig(spike.cwd), profile: "default", interactive: true, inherited: false });
 			},
 		});
 		assert.match(result.diagnostic, /refused|expired/i);
@@ -450,30 +431,20 @@ test("spike: a config race while the dialog is open fails closed before any writ
 	} finally { spike.cleanup(); }
 });
 
-// ── Transition semantics without workers ─────────────────────────────────────
+// ── Transition semantics ─────────────────────────────────────
 
-test("spike: the grant transition disposes the fake worker, preempts the active execution, and invalidates the queued one", posixGrantPaths, async () => {
+test("spike: the grant transition preempts the active execution and invalidates the queued one", posixGrantPaths, async () => {
 	const spike = setup();
 	try {
 		const allow = async () => true;
 		const started = Promise.withResolvers<void>();
 		let tornDown = false;
-		const workerCtx = {
-			policy: spike.runtime.policy, detection, runtimeDir: path.join(spike.cwd, "rt"), scratchDir: path.join(spike.cwd, "scratch"),
-			signal: new AbortController().signal, warnings: [] as string[],
-			setTeardown: () => {},
-			revalidate: async () => {}, assertCurrent: () => {},
-			teardownFailed: (err: unknown) => { throw err; },
-		};
 		const active = spike.runtime.run(allow, async (execution) => {
 			execution.setTeardown(async () => { tornDown = true; });
 			started.resolve();
 			await new Promise<void>((resolve) => execution.signal.addEventListener("abort", () => resolve(), { once: true }));
 		});
 		await started.promise;
-		// Register the fake worker so invalidateWorkers has something to dispose.
-		await spike.runtime.worker("python", { code: "1" }, workerCtx as never);
-		const executeCallsBefore = spike.workerExecuteCalls;
 		const queuedEpoch = spike.runtime.epoch;
 		const queued = spike.runtime.run(allow, async () => { throw new Error("must not run"); });
 		void queued.catch(() => {});
@@ -484,9 +455,7 @@ test("spike: the grant transition disposes the fake worker, preempts the active 
 		await active; // the preempted active settles normally after abort (the tool layer turns that into "aborted")
 		await assert.rejects(queued, /expired|changed|transition/);
 		assert.equal(queuedEpoch !== spike.runtime.epoch, true, "the grant transition advanced the epoch");
-		assert.ok(spike.workerDisposals.some((r) => r.includes("policy mounts changed")), `worker disposed for the mount change: ${JSON.stringify(spike.workerDisposals)}`);
 		assert.equal(tornDown, true, "the active execution's teardown ran before the commit");
-		assert.equal(spike.workerExecuteCalls, executeCallsBefore, "no code replay");
 	} finally { spike.cleanup(); }
 });
 

@@ -41,7 +41,7 @@ const askSelect = createGuardAskSelect({ matchesKey, isKeyRelease, isKeyRepeat, 
 const tick = stageMountTick;
 
 function longTitle(lines: number): string {
-	return ["guard: host_bash", "ask rule matched", ...Array.from({ length: lines }, (_, i) => `detail line ${i + 1}`)].join("\n");
+	return ["guard: bash", "ask rule matched", ...Array.from({ length: lines }, (_, i) => `detail line ${i + 1}`)].join("\n");
 }
 
 // ── Fake host scaffolding ─────────────────────────────────────────────────────
@@ -209,7 +209,7 @@ test("the stage mounts through Pi's overlay mode with the blocked status and no 
 	const overlayMount = host.mountCalls[1];
 	assert.equal(overlayMount.overlay, true, "the stage remounts through Pi's overlay mode");
 	assert.deepEqual(overlayMount.overlayOptions, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: { left: 0, right: 0, bottom: 0 } }, "full-width bottom-anchored geometry");
-	assert.deepEqual(overlayMount.blocked, { kind: "permission", message: "guard: host_bash" }, "the blocked status carries the dialog title's first line");
+	assert.deepEqual(overlayMount.blocked, { kind: "permission", message: "guard: bash" }, "the blocked status carries the dialog title's first line");
 	assert.equal(host.mounts.length, 1, "the dialog mounted through TUI.showOverlay");
 	assert.deepEqual(host.mounts[0].options.overlayOptions, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: { left: 0, right: 0, bottom: 0 } }, "the geometry reaches the renderer");
 	assert.equal(hideOverlayCount(), 0, "TUI.hideOverlay is never used");

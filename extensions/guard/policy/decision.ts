@@ -6,19 +6,17 @@
  * the observe-only hook (index.ts) use.
  *
  * Principles (docs/guard-design.md):
- *   - The kernel enforces; rules only route. A rule can never make an
- *     unconfined action safe.
- *   - No auto-routing: a sandboxed bash call never resolves to host execution
- *     because of a rule.
+ *   - Guard is a policy gate, not a containment boundary: it assumes an
+ *     external OS sandbox contains whatever the policy lets through.
  *   - Fail closed: non-interactive prompts collapse to deny.
  *   - Host-shell precedence: deny rules > ask rules > the tightened read-only
  *     tier (host vetoes first) > redirect-aware allow rules > the profile
  *     cell (then the classifier in auto).
  *
  * Host-shell per profile:
- *   research     absolute: rules ignored, deny (degraded host_bash: only
- *                tier-proven read-only commands, allow rules never widen
- *                that set).
+ *   research     rules ignored: bash runs only a single complete call the
+ *                read-only tier proves read-only (allow rules never widen
+ *                that set); pwsh is denied.
  *   default/auto/trusted  deny > ask > tier > redirect-aware allow rules >
  *                cell. A top-level file redirect (outside the writeRoots
  *                exemptions) is allowed ONLY by a redirect-aware rule (one
@@ -32,8 +30,7 @@ import {
 	DEFAULT_MASK_EXCEPTIONS,
 	DEFAULT_MASK_PATTERNS,
 	isMaskedName,
-	type WorkspaceMode,
-} from "../sandbox/spec.ts";
+} from "./names.ts";
 import {
 	hasBlockingInputRedirect,
 	hasTopLevelFileRedirect,
@@ -61,21 +58,18 @@ import {
 	metaCell,
 	otherRemoteReadCell,
 	remoteWriteCell,
-	sandboxedExecCell,
 	protectedPathCell,
-	workspaceModeForProfile,
 	writeEditCell,
 	type Profile,
 } from "./profiles.ts";
 
 /**
  * A tool call in guard's domain, already mapped through policy/classes.ts.
- * The class is encoded in the kind: sandboxed execution, host shells, local
+ * The class is encoded in the kind: host shells, local
  * reads/writes, and class-tagged remote calls (exfil-capable web_fetch is
  * its own kind; plain remote reads and remote writes carry the tool name).
  */
 export type GuardCall =
-	| { kind: "sandboxed-exec"; tool: string; command?: string }
 	| { kind: "host-shell"; shell: "host-bash" | "pwsh"; command: string }
 	| { kind: "local-read"; tool: string; path?: string }
 	| { kind: "local-write"; tool: string; path?: string }
@@ -84,7 +78,7 @@ export type GuardCall =
 	| { kind: "remote-write"; tool: string; input?: Record<string, unknown> }
 	| { kind: "meta"; tool: string };
 
-/** Non-sandbox cell actions; "classify" is resolved by the injected strategy. */
+/** Cell actions; "classify" is resolved by the injected strategy. */
 export type DecisionAction = "allow" | "prompt" | "deny" | "classify";
 
 export interface Decision {
@@ -106,18 +100,12 @@ export interface Decision {
 export interface PolicyState {
 	profile: Profile;
 	config: ResolvedGuardConfig;
-	sandboxMode: "full" | "reduced" | "degraded";
-	/** Active sandbox backend; undefined defaults to bwrap semantics. */
-	sandboxBackend?: "bwrap" | "gondolin";
 	cwd: string;
-	/** Set when the audit found lockWrites; step 3 forces workspace ro until /guard ack. */
-	workspaceLocked: boolean;
 	/** False in print/JSON mode: prompt collapses to deny. */
 	interactive: boolean;
 	/**
 	 * True in a subagent child (an inherited PI_GUARD_INHERIT constraint). Used
-	 * only to decide the bash workspace mode: a child whose write/edit gate
-	 * collapses to deny gets a read-only workspace (see bashWorkspaceMode).
+	 * only for the child write-denial reason (see childWriteDeniesWorkspace).
 	 */
 	inherited: boolean;
 }
@@ -167,7 +155,7 @@ export function maskedReadPathReason(path: string, config: ResolvedGuardConfig):
 }
 
 /**
- * Host-tier vetoes applied BEFORE the read-only tier for host_bash and pwsh
+ * Host-tier vetoes applied BEFORE the read-only tier for bash and pwsh
  * (the tightened host tier). Returns a veto reason or null.
  */
 export function hostTierVetoReason(
@@ -218,7 +206,7 @@ interface HostTierInput {
 }
 
 /**
- * The tightened read-only tier for host_bash (pwsh has no read-only tier).
+ * The tightened read-only tier for bash (pwsh has no read-only tier).
  * Judged on the call's UNWRAPPED argv, its redirects, and its assignment flag,
  * never on the subject text. Returns an allow reason, or null when the tier
  * cannot prove the command read-only.
@@ -245,14 +233,13 @@ function hostTierAllowReason(step: HostTierInput, config: ResolvedGuardConfig): 
 }
 
 /**
- * The tier for host_bash in degraded mode (research): the tightened host tier
- * applies (host vetoes included: degraded execution is host execution, so
- * env/printenv, $ expansion, and secret-mask file arguments are not proven
+ * The tier for bash in research: the tightened host tier applies (host vetoes
+ * included, so env/printenv, $ expansion, and secret-mask file arguments are not proven
  * read-only). Allow rules never widen this set. A compound is not provable as
  * one whole-command tier check (its per-call argv cannot be collapsed), so
  * only a complete single call is judged. Returns an allow reason or null.
  */
-function degradedResearchTierReason(analysis: ShellCommandAnalysis | null, config: ResolvedGuardConfig): string | null {
+function researchTierReason(analysis: ShellCommandAnalysis | null, config: ResolvedGuardConfig): string | null {
 	if (analysis === null || analysis.cause !== null || analysis.calls.length !== 1) return null;
 	const call = analysis.calls[0];
 	if (!call.complete) return null;
@@ -262,9 +249,9 @@ function degradedResearchTierReason(analysis: ShellCommandAnalysis | null, confi
 		redirects: call.redirects,
 		hasParameterExpansion: call.hasParameterExpansion,
 		pureAssignment: call.pureAssignment,
-		requiresRedirectAwareAllow: hasWritableRedirect(call.redirects, config.writeRoots, { cwd: config.cwd }),
+		requiresRedirectAwareAllow: hasWritableRedirect(call.redirects, [], { cwd: config.cwd }),
 	}, config);
-	return tier === null ? null : `${tier} (degraded research)`;
+	return tier === null ? null : `${tier} (research)`;
 }
 
 function cellAction(cell: "allow" | "prompt" | "deny" | "classify", what: string): Decision {
@@ -377,7 +364,7 @@ function evaluateHostShellSub(step: EvaluableStep, policy: PolicyState, shell: "
 	if (profile === "yolo") return { decision: { action: "allow", reason: "host shell: yolo allows everything else" }, subject, allowSubject, requiresRedirectAwareAllow };
 	// An unfaithful step prompts here: no tier or allow rule may authorize it.
 	if (step.incompleteReason !== null || cmd === null) return { decision: { action: "prompt", reason: step.incompleteReason ?? "the command has no canonical rule subject" }, subject, allowSubject, requiresRedirectAwareAllow };
-	// Tightened read-only tier (host_bash only; host vetoes first). Judged on
+	// Tightened read-only tier (bash only; host vetoes first). Judged on
 	// the unwrapped argv and the structured redirects, never the subject text.
 	if (shell === "host-bash") {
 		const tier = hostTierAllowReason(step, config);
@@ -428,21 +415,18 @@ function evaluateHostShell(
 ): HostShellExplanation {
 	const { profile, config } = policy;
 	const shell = call.shell;
-	if (policy.workspaceLocked) return { decision: { action: "deny", reason: "workspace locked: host execution is unavailable until /guard ack" }, steps: [], breakdown: { available: false, reason: "the workspace is locked; host execution is unavailable" } };
 	if (profile === "unrestricted") return { decision: { action: "allow", reason: "host shell: unrestricted profile allows everything" }, steps: [], breakdown: { available: false, reason: "the unrestricted profile allows everything; no breakdown is needed" } };
 	if (profile === "research") {
-		// Degraded mode is the one place research has no sandbox at all, so
-		// host_bash takes the whole-command read-only tier there (the same rule
-		// set that used to run as the degraded "sandboxed" bash). Allow rules
-		// never widen it, and no per-step breakdown is fabricated: the tier
-		// judges the whole command.
-		if (policy.sandboxMode === "degraded" && shell === "host-bash") {
-			const degradedResearchBreakdown: BreakdownReliability = { available: false, reason: "degraded research runs a whole-command read-only-tier check" };
+		// Research takes the whole-command read-only tier. Allow rules never
+		// widen it, and no per-step breakdown is fabricated: the tier judges
+		// the whole command.
+		if (shell === "host-bash") {
+			const researchBreakdown: BreakdownReliability = { available: false, reason: "research runs a whole-command read-only-tier check" };
 			const cmd = call.command ?? "";
-			if (cmd.trim() === "") return { decision: { action: "deny", reason: "degraded research: no command to prove read-only" }, steps: [], breakdown: degradedResearchBreakdown };
-			const tier = degradedResearchTierReason(analysis, config);
-			if (tier !== null) return { decision: { action: "allow", reason: tier }, steps: [], breakdown: degradedResearchBreakdown };
-			return { decision: { action: "deny", reason: "degraded research: only read-only-tier commands run on the host" }, steps: [], breakdown: degradedResearchBreakdown };
+			if (cmd.trim() === "") return { decision: { action: "deny", reason: "research: no command to prove read-only" }, steps: [], breakdown: researchBreakdown };
+			const tier = researchTierReason(analysis, config);
+			if (tier !== null) return { decision: { action: "allow", reason: tier }, steps: [], breakdown: researchBreakdown };
+			return { decision: { action: "deny", reason: "research: only read-only-tier commands run" }, steps: [], breakdown: researchBreakdown };
 		}
 		return { decision: { action: "deny", reason: "host shell: denied in research (rules are ignored)" }, steps: [], breakdown: { available: false, reason: "research denies host execution regardless of steps" } };
 	}
@@ -535,13 +519,12 @@ function pwshMalformedReason(cmd: string): string | null {
 }
 
 /**
- * Decide a host shell call (host_bash or pwsh). Bash compounds are split by
+ * Decide a host shell call (bash or pwsh). Bash compounds are split by
  * the AST adapter and each call is evaluated independently; pwsh is one
  * whole-command step. Aggregation: deny > prompt > classify > allow,
  * attributed to the worst call. Per profile:
- *   research     absolute deny (rules ignored); degraded mode is the one
- *                exception, where host_bash takes the whole-command
- *                read-only tier and allow rules never widen it.
+ *   research     rules ignored: bash takes the whole-command read-only
+ *                tier (allow rules never widen it); pwsh is denied.
  *   yolo         deny rules block, ask rules prompt, everything else allows.
  *   unrestricted allow, rules ignored.
  *   otherwise    evaluateHostShellSub per call.
@@ -676,9 +659,6 @@ export function decideLocalRead(call: Extract<GuardCall, { kind: "local-read" }>
 export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" }>, policy: PolicyState): Decision {
 	const { profile, config } = policy;
 	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
-	// The workspace lock (step-3 audit findings) blocks every host write
-	// channel, path-carrying or not, until /guard ack.
-	if (policy.workspaceLocked) return { action: "deny", reason: "workspace locked: write/edit is unavailable until /guard ack" };
 	// Local writes without a path (memory_write, scratchpad, ...) are allowed
 	// in every profile except research; pi's tool-call rendering shows them.
 	if (call.path === undefined || call.path.trim() === "") {
@@ -694,11 +674,10 @@ export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" 
 		const base = pathInsideWriteRoots(call.path, config)
 			? "write/edit requires approval in the default profile"
 			: "write outside cwd and every write root";
-		// A child's prompt has no UI to answer it, so the denial must be a real
-		// barrier: its sandboxed workspace is read-only (bashWorkspaceMode), and
-		// the reason says so, so the model does not route the write through bash.
+		// A child's prompt has no UI to answer it, so the denial reason says so
+		// and the model does not route the write through bash.
 		if (childWriteDeniesWorkspace(policy)) {
-			return { action: "prompt", reason: `${base}; this subagent has no UI, so the write is denied and its sandboxed workspace is read-only: do not route the write through bash, and ask the parent session to switch to allow-edits or auto and re-dispatch` };
+			return { action: "prompt", reason: `${base}; this subagent has no UI, so the write is denied: do not route the write through bash, and ask the parent session to switch to allow-edits or auto and re-dispatch` };
 		}
 		return { action: "prompt", reason: base };
 	}
@@ -727,50 +706,12 @@ export function isExfilCapableFetch(url: string, config: ResolvedGuardConfig): b
 }
 
 /**
- * Whether a `bash` call would run on the host instead of inside the sandbox:
- * degraded mode has no sandbox at all, and the unlocked raw profiles (yolo,
- * unrestricted) run everything raw. The workspace lock forces the sandbox
- * back on, so a locked raw session keeps its read-only sandboxed bash. Both
- * the decision layer (the bash ban) and the execution layer (executeShell)
- * must use this predicate, so the two can never drift apart.
- */
-export function bashRunsOnHost(policy: PolicyState): boolean {
-	return policy.sandboxMode === "degraded" || (!policy.workspaceLocked && (policy.profile === "yolo" || policy.profile === "unrestricted"));
-}
-
-/**
  * The pure decision function. Total over all GuardCall shapes and profiles;
  * "classify" results must be resolved through resolveDecision().
  */
 export function decide(policy: PolicyState, call: GuardCall, analysis: ShellCommandAnalysis | null): Decision {
 	const { profile, config } = policy;
-	if (policy.workspaceLocked && (call.kind === "host-shell" || (call.kind === "sandboxed-exec" && policy.sandboxMode === "degraded"))) {
-		return { action: "deny", reason: "workspace locked: host/raw execution is unavailable until /guard ack" };
-	}
-
 	switch (call.kind) {
-		case "sandboxed-exec": {
-			// bash is sandbox-only: wherever the sandbox is unavailable and a
-			// bash call would run on the host (degraded mode, or the unlocked raw
-			// profiles), deny it and name the explicit host tool rather than
-			// silently switching where the command runs.
-			if (call.tool === "bash" && bashRunsOnHost(policy)) {
-				return { action: "deny", reason: policy.sandboxMode === "degraded"
-					? "bash is sandbox-only and this host has no sandbox (degraded mode): use host_bash instead"
-					: `bash is sandbox-only; in ${profile} it would run on the host: use host_bash (same permissions here) instead` };
-			}
-			// Degraded mode has no sandbox at all, so the workers are unavailable.
-			if (policy.sandboxMode === "degraded") return { action: "deny", reason: "persistent workers unavailable in degraded mode" };
-			// Gondolin v1 supports bash only; persistent workers stay unavailable.
-			if (policy.sandboxBackend === "gondolin" && call.tool !== "bash") {
-				return { action: "deny", reason: "persistent workers are unavailable with the Gondolin macOS backend (bash only)" };
-			}
-			// The unlocked raw profiles run python/node without a sandbox.
-			if ((profile === "yolo" || profile === "unrestricted") && !policy.workspaceLocked) {
-				return { action: "allow", reason: `${call.tool}: raw execution in ${profile}, no sandbox or resource limits` };
-			}
-			return cellAction(sandboxedExecCell(profile), "sandboxed execution (kernel-enforced sandbox)");
-		}
 		case "host-shell":
 			return decideHostShellCommand(call, policy, analysis);
 		case "local-read":
@@ -838,70 +779,14 @@ function finalize(
 }
 
 /**
- * Effective sandbox workspace mode for the profile, adjusted for the runtime
- * mode: research's overlay degrades to read-only unless the sandbox is full;
- * yolo and unrestricted are "none".
- */
-export function effectiveWorkspaceMode(policy: PolicyState): WorkspaceMode | "none" {
-	if (policy.workspaceLocked) return "ro";
-	if (policy.profile === "yolo" || policy.profile === "unrestricted") return "none";
-	const base = workspaceModeForProfile(policy.profile);
-	if (base === "overlay" && policy.sandboxMode !== "full") return "ro";
-	return base;
-}
-
-/**
  * True when this session is a subagent child whose write/edit gate collapses
  * to deny: an inherited profile on the prompt cell (today only `default`) with
- * no UI to answer the prompt and no workspace lock. `auto` and `allow-edits`
- * are excluded because their in-root gate can still resolve to allow without a
- * UI (the classifier runs headless), `research` is excluded because its
- * workspace is already a throwaway overlay, and a locked session is excluded
- * because the lock is the cause and renders its own clauses. Every true result
- * implies bashWorkspaceMode() === "ro", which the mode-line suite asserts.
+ * no UI to answer the prompt. `auto` and `allow-edits` are excluded because
+ * their in-root gate can still resolve to allow without a UI (the classifier
+ * runs headless), and `research` is excluded because its write cell is deny.
  */
 export function childWriteDeniesWorkspace(policy: PolicyState): boolean {
-	return policy.inherited && !policy.interactive && !policy.workspaceLocked && writeEditCell(policy.profile) === "prompt";
-}
-
-/**
- * The bash workspace mode for this session: effectiveWorkspaceMode, except that
- * a child whose write/edit gate denies gets `ro` instead of `rw`, so the denied
- * write cannot be performed through sandboxed bash (or any process bash runs).
- * python/node deliberately keep the profile-derived mode from
- * effectiveWorkspaceMode: their worker-lifetime overlay already prevents
- * workspace writes from reaching the host, so `ro` there would only turn
- * discarded writes into EROFS failures.
- *
- * Gondolin resolves the profile intent itself rather than reusing
- * effectiveWorkspaceMode. It mounts a fresh per-call copy of the workspace, so a
- * writable mount cannot reach the checkout and carries overlay semantics: every
- * profile whose bwrap counterpart is `rw` or `overlay` gets `overlay`, and the
- * writes are discarded with the copy. effectiveWorkspaceMode's reduced-mode
- * degradation exists because a reduced bwrap run has no launcher to mount
- * overlayfs, which does not apply to a provider over a copy. A locked session
- * and a write-denied child keep `ro`, and the raw profiles stay `none`.
- */
-export function bashWorkspaceMode(policy: PolicyState): WorkspaceMode | "none" {
-	if (policy.sandboxBackend === "gondolin") {
-		if (policy.workspaceLocked) return "ro";
-		if (policy.profile === "yolo" || policy.profile === "unrestricted") return "none";
-		return childWriteDeniesWorkspace(policy) ? "ro" : "overlay";
-	}
-	const mode = effectiveWorkspaceMode(policy);
-	return mode === "rw" && childWriteDeniesWorkspace(policy) ? "ro" : mode;
-}
-
-/**
- * Why the sandboxed bash workspace is read-only, when it is: a locked workspace
- * (the lock outranks everything), a child whose write/edit gate denies without a
- * UI, or nothing. Derived here so the hints, the workspace-boundary prose, and
- * the tool description cannot disagree about the mount. A reduced bwrap overlay
- * is also read-only but is neither of these, and renders its own clause.
- */
-export function bashWorkspaceReadOnlyReason(policy: PolicyState): "locked" | "child-write-denied" | null {
-	if (policy.workspaceLocked) return "locked";
-	return childWriteDeniesWorkspace(policy) ? "child-write-denied" : null;
+	return policy.inherited && !policy.interactive && writeEditCell(policy.profile) === "prompt";
 }
 
 /**

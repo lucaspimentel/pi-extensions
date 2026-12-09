@@ -160,7 +160,7 @@ Notes:
 - Worker has no `tools:` line and therefore gets the child process's default
   tool set (your `defaultTools` settings apply). Child processes are
   non-interactive, so any guard-owned prompt in a child is denied regardless
-  of the legacy `nonInteractiveAsk` setting; sandboxed work stays free.
+  of the legacy `nonInteractiveAsk` setting; so any `bash` call outside the read-only tier is denied.
 - **Guard coupling (guard step 5)**: every dispatch asks the parent
   session's guard extension for a fresh snapshot of its effective profile
   immediately before each spawn (single, parallel, chain, panel, judge, and

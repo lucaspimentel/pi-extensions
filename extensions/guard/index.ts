@@ -1,4 +1,4 @@
-/** Guard owns four executors and enforces write/edit; other non-owned tool decisions remain observe-only. */
+/** Guard owns the bash executor and enforces write/edit; other non-owned tool decisions remain observe-only. */
 import { createBashTool, ExtensionSelectorComponent, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type ToolAnnotations, type ToolLoadout, type ToolLoadoutChanges, type AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -7,19 +7,15 @@ import { createGuardAskSelect } from "./ask-overlay.ts";
 import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { GuardRuntime, validateReadGrant, validateReadRootSave } from "./runtime.ts";
+import { GuardRuntime } from "./runtime.ts";
+import { validateReadGrant, validateReadRootSave } from "./policy/read-grants.ts";
 import { DialogGate } from "./dialogs.ts";
-import { FAILURE_STATUSES as PYTHON_FAILURES } from "./tools/python/session.ts";
-import { FAILURE_STATUSES as NODE_FAILURES } from "./tools/node/session.ts";
-import { BASH_PROMPT_SNIPPET, HOST_BASH_PROMPT_SNIPPET, SANDBOX_FAILURE_HINT, SANDBOX_TOOL_GUIDELINES, bashToolDescription, createGuardShellOperations, genericSandboxFailureHint, hostBashToolDescription, readToolRoutingClause, sandboxFailureHint, workerToolDescription, type SandboxPaths } from "./tools/shell.ts";
-import type { MountEntry } from "./sandbox/bwrap.ts";
+import { BASH_PROMPT_SNIPPET, SHELL_TOOL_GUIDELINES, bashToolDescription, createGuardShellOperations, readToolRoutingClause } from "./tools/shell.ts";
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
-import { detectSandboxMode } from "./sandbox/detect.ts";
-import { PROTECTED_TOP_LEVEL, SCAN_MATCH_CAP_DEFAULT, SCAN_TIMEOUT_MS_DEFAULT } from "./sandbox/spec.ts";
-import { effectivePruneNames } from "./sandbox/scan.ts";
-import { clearUserModelPin, discoveryCollisionWarningsFor, discoveryNoticeText, discoveryWeakeningSignature, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveExactToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
-import { bashRunsOnHost, bashWorkspaceReadOnlyReason, childWriteDeniesWorkspace, decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
+import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
+import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveExactToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
@@ -31,7 +27,7 @@ import { parseReadRootInput, parseShellRuleLines, planAllowSave, planDenyRules, 
 import { runExecutionPrompt, runReadGrantPrompt, runWriteEditPrompt, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, promptActionFor, promptCallSubjects, promptCallText, PromptRefusalError, promptRefusal, recordedRefusal, refusalOutcomeFor, refusalReason, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
-import { ackWorkspaceLock, createSessionState, footerLabel, lockWorkspace, mapToolCallToGuardCall, profileEventPayload, profileChangeAllowed, setProfile, toPolicyState, type GuardSessionState } from "./policy/state.ts";
+import { createSessionState, footerLabel, mapToolCallToGuardCall, profileEventPayload, profileChangeAllowed, setProfile, toPolicyState, type GuardSessionState } from "./policy/state.ts";
 import { constraintFromParse, INHERIT_ENV, INHERITANCE_VERSION, parseInheritance, type InheritanceConstraint, type InheritanceContract } from "./policy/inheritance.ts";
 import { CHILD_CONTRACT_ACK, CHILD_CONTRACT_REQUEST, EXTENSION_PRESENT_ACK, EXTENSION_PRESENT_REQUEST, SUBAGENT_SNAPSHOT_ACK, SUBAGENT_SNAPSHOT_REQUEST, type SubagentAckBase } from "./policy/handshake.ts";
 import { resolveWorkspaceScope, scopeContains, SessionShellRuleStore, type SessionShellScope } from "./session-shell-rules.ts";
@@ -97,12 +93,6 @@ function ackId(request: Record<string, unknown> | null): string | null {
 function ackNonce(request: Record<string, unknown> | null): string | null {
 	return request && typeof request.nonce === "string" && request.nonce ? request.nonce : null;
 }
-const workerParameters = Type.Object({
-	action: Type.Optional(Type.Union([Type.Literal("execute"), Type.Literal("status"), Type.Literal("reset")])),
-	code: Type.Optional(Type.String()),
-	timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 120 })),
-});
-
 export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRegistry = STRUCTURED_ADAPTERS) {
 	// Step 5: parse the subagent inheritance contract once per process. Later
 	// environment changes must not relax an already-initialized child, and an
@@ -127,9 +117,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	// config reloads, and profile changes preserve them.
 	const sessionShellRules = new SessionShellRuleStore();
 	let sessionReadRoots: string[] = [];
-	// Signature of the last discovery weakening notice shown this session; reset
-	// on a fresh session start, written only from publish().
-	let discoveryNoticeSignature: string | null = null;
 	let annotationSnapshot: Array<{ name: string; annotations?: ToolAnnotations }> | null = null;
 	const classifierCache = new Map<string, { verdict: "allow" | "soft_deny" | "hard_deny" | "no_match"; reason: string }>();
 	// Once-per-session dedupe for the ignored classifier pin notice (keyed by
@@ -147,9 +134,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		if (annotationSnapshot === null) annotationSnapshot = pi.getAllTools().map((t) => ({ name: t.name, annotations: t.annotations }));
 		return annotationSnapshot.find((t) => t.name === name)?.annotations;
 	}
-	// Every detection call passes the configured backend switch, so the mapping
-	// sits here instead of at five call sites that could drift apart.
-	const detectForConfig = (cfg: ResolvedGuardConfig) => detectSandboxMode({ gondolinEnabled: cfg.gondolin });
 
 	function effectiveConfig(): ResolvedGuardConfig {
 		if (!config) throw new Error("guard session state not initialized");
@@ -171,29 +155,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		} catch { /* best effort */ }
 	}
 	function emitProfile(ctx: ExtensionContext): void {
-		if (state && config) pi.events.emit("guard:profile", profileEventPayload(state, effectiveConfig(), ctx.cwd, ctx.hasUI));
+		if (state && config) pi.events.emit("guard:profile", profileEventPayload(state, effectiveConfig()));
 	}
 	function publish(ctx: ExtensionContext): void {
 		updateFooter(ctx);
 		emitProfile(ctx);
-		if (config) maybeNotifyDiscovery(ctx, effectiveConfig());
 	}
 	function notify(ctx: ExtensionContext, message: string, level: "info" | "warning" = "info"): void {
 		try { ctx.ui.notify(message, level); } catch { /* notification does not weaken enforcement */ }
-	}
-	/**
-	 * One warning per session about discovery settings that weaken the
-	 * fail-closed defaults (extra prune basenames, or a raised cap/timeout).
-	 * Best effort and never read by enforcement. Called only from publish(), so
-	 * a failed policy publication never consumes the signature; a stricter-than-
-	 * default setting yields a null signature and stays silent.
-	 */
-	function maybeNotifyDiscovery(ctx: ExtensionContext, cfg: ResolvedGuardConfig): void {
-		const signature = discoveryWeakeningSignature(cfg);
-		if (signature === discoveryNoticeSignature) return;
-		discoveryNoticeSignature = signature;
-		const text = discoveryNoticeText(cfg);
-		if (text) notify(ctx, text, "warning");
 	}
 	/**
 	 * Open one guard dialog selector. Presentation routing only: TUI hosts
@@ -335,7 +304,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const model = classifierModel(ctx);
 		if (!model || !config) return { verdict: "no_match" as const, reason: "no classifier model available" };
 		const tool = call.kind === "host-shell" ? call.shell === "pwsh" ? "pwsh" : "HostBash" : "tool" in call ? call.tool : call.kind === "web-fetch" ? "webfetch" : "unknown";
-		const input = call.kind === "host-shell" || call.kind === "sandboxed-exec" ? { command: call.command ?? "" } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
+		const input = call.kind === "host-shell" ? { command: call.command ?? "" } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
 		return { ...await classifyAction((m, cc) => ctx.modelRegistry.streamSimple(m, cc).result(), model, tool, input, resolvedClassifierConfig(config), classifierCache), modelId: String(model.id) };
 	}
 	function mappedCall(name: string, input: Record<string, unknown>) {
@@ -415,15 +384,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const baseState = state;
 		let committedConfig = cfg;
 		const policy = toPolicyState(next, overlaySessionPolicy(cfg, ctx.cwd), ctx.cwd, ctx.hasUI);
-		await rt.transition(policy, next.sandbox ?? detectForConfig(cfg), () => {
-			state = { ...next, workspaceLocked: rt.policy.workspaceLocked, workspaceLockReason: rt.policy.workspaceLocked ? state?.workspaceLockReason ?? next.workspaceLockReason : null };
+		await rt.transition(policy, () => {
+			state = next;
 			config = committedConfig;
 			annotationSnapshot = null;
 			classifierCache.clear();
 			publish(ctx);
 		}, () => {
 			if (rt !== runtime || state !== baseState) throw new Error("guard: stale policy transition; retry the request");
-		}, persistence ? { preempt: true, invalidateWorkers: true, expectedEpoch: persistence.epoch, beforeCommit: () => {
+		}, persistence ? { preempt: true, expectedEpoch: persistence.epoch, beforeCommit: () => {
 			// Command-only final commit guard: recheck the captured owner signal
 			// after all asynchronous teardown, immediately before persistence or
 			// policy assignment. Never a general cancellation framework.
@@ -452,7 +421,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	}
 	async function startSession(ctx: ExtensionContext, fresh: boolean): Promise<void> {
 		if (fresh) {
-			discoveryNoticeSignature = null;
 			pinNotifier.reset();
 			projectPinKeysNotified = false;
 			shellAstNotified = false;
@@ -467,7 +435,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			config = loadConfig(ctx.cwd);
 			sessionReadRoots = [];
 			sessionShellRules.reset();
-			state = createSessionState({ config, sandbox: detectForConfig(config), cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
+			state = createSessionState({ config, cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
 		} else if (config.cwd !== ctx.cwd) {
 			config = loadConfig(ctx.cwd);
 		}
@@ -484,12 +452,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		runtime = new GuardRuntime({
-			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI), detection: state.sandbox ?? detectForConfig(config),
-			// Audit locking advances the epoch without the central transition
-			// wrapper, so invalidation happens here, synchronously in the callback.
-			onLock: (reason) => { dialogs.invalidate("approval expired; the workspace locked"); if (state) { lockWorkspace(state, reason); updateFooter(ctx); } },
+			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI),
 			onWarning: (message) => { updateFooter(ctx); notify(ctx, message, "warning"); },
-			onLockSettled: () => publish(ctx),
 		});
 		for (const warning of (config as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
 		notifyPinIssues(ctx);
@@ -516,12 +480,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				inheritanceError: inherited !== null && "error" in inherited ? inherited.error : null,
 				teardownFailure: runtime?.teardownFailure ?? null,
 				profile: state?.profile ?? "default",
-				sandboxMode: state?.sandbox?.mode ?? null,
-				sandboxBackend: state?.sandbox?.backend,
-				workspaceLocked: state?.workspaceLocked ?? false,
 				inheritedProfile: inherited !== null && "profile" in inherited ? inherited.profile : null,
 				interactive: ctx.hasUI,
-				bashWorkspaceReadOnly: runtime !== null && childWriteDeniesWorkspace(runtime.policy),
 				shellAstDiagnostic: shellAstStatus().available ? null : shellAstStatus().diagnostic,
 			});
 		} catch {
@@ -952,13 +912,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// ever changes.
 			if (!ctx.hasUI) throw promptRefusal("headless-deny", `guard: headless prompts deny${originSuffix(nested)}`, refusalBase);
 		const policy = policyFor(ctx);
-		const mapped = mappedCall(name, input).call;
-		// bash is sandbox-only now (sandboxed profiles allow, host-execution
-		// routes deny), so a prompting bash call no longer exists and this
-		// projection is unreachable. Kept defensive: if a future cell ever makes
-		// sandboxed bash prompt, the dialog and its save plans still need the
-		// host-shell shape.
-		const call: GuardCall = mapped.kind === "sandboxed-exec" && name === "bash" ? { kind: "host-shell", shell: "host-bash", command: String(input.command ?? "") } : mapped;
+		const call = mappedCall(name, input).call;
 		const shellCall = call.kind === "host-shell" ? call : null;
 		const explanation = shellCall ? explainHostShellCommand(shellCall, policy, analysis) : null;
 		// Persistent saves require guard's editor stages. Capability-limited
@@ -980,7 +934,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const switchRungs = shellCall && session
 			? qualifyingSwitchRungs(shellCall, policy, analysis).filter((rung) => profileChangeAllowed(session, rung).ok)
 			: [];
-		const commandText = shellCall ? shellCall.command : typeof input.code === "string" ? input.code : "";
+		const commandText = shellCall ? shellCall.command : "";
 		// The gate holds the UI lease only across pre-display validation, the
 		// complete interaction, and post-answer validation. Persistence and
 		// execution happen after the lease is released, so the transition this
@@ -1162,8 +1116,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// accepts, so a refusal here means the offer and the commit disagree.
 			if (!applied.ok) throw promptRefusal("error", `guard: ${applied.notice}`, refusalBase);
 			// The lease has been released, so this transition cannot cancel its own
-			// dialog. No persistence or command options: like the write/edit switch,
-			// the rungs share worker mode and the launch policy key.
+			// dialog. No persistence or command options, like the write/edit switch.
 			try {
 				await transition(next, config, ctx);
 			} catch (err) {
@@ -1214,139 +1167,52 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	}
 	}
 
-	function appendWarnings(result: AgentToolResult<any>, warnings: string[]): AgentToolResult<any> {
-		if (!warnings.length) return result;
-		return { ...result, content: [...result.content, { type: "text", text: warnings.join("\n") }] };
-	}
-	async function executeShell(name: "bash" | "host_bash", id: string, input: { command: string; timeout?: number }, signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<AgentToolResult<any>> {
+	async function executeShell(id: string, input: { command: string; timeout?: number }, signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<AgentToolResult<any>> {
 		const rt = runtime;
 		if (!rt) throw new Error("guard session state not initialized");
-		const analysis = await analysisFor(mappedCall(name, input).call);
-		const epoch = await authorizeRecorded(rt, name, id, input, ctx, analysis, signal);
-		const outcome = await rt.run(async (policy) => {
+		const analysis = await analysisFor(mappedCall("bash", input).call);
+		const epoch = await authorizeRecorded(rt, "bash", id, input, ctx, analysis, signal);
+		const check = async (policy: PolicyState) => {
 			if (rt !== runtime || rt.epoch !== epoch) return false;
-			const decision = await decisionFor(name, input, ctx, policy, analysis);
+			const decision = await decisionFor("bash", input, ctx, policy, analysis);
 			return decision.action !== "deny";
-		}, async (execution) => {
-			// One predicate for both layers: the bash ban in decide() uses the
-			// same helper, so routing and authorization cannot drift.
-			const host = name === "host_bash" || bashRunsOnHost(execution.policy);
-			// One evaluation, shared by the failure hint and the throw below. The
-			// Gondolin mount is read-only for a locked session too, not only for a
-			// write-denied child, so ask the policy rather than the child predicate.
-			const childWriteDenied = childWriteDeniesWorkspace(execution.policy);
-			// A locked Gondolin workspace is read-only too, so the reason decides
-			// there; the bwrap hint names the child case only.
-			const readOnlyReason = bashWorkspaceReadOnlyReason(execution.policy);
-			const readOnlyMount = execution.policy.sandboxBackend === "gondolin" ? readOnlyReason !== null : childWriteDenied;
-			let mountedPaths: MountEntry[] | undefined;
-			const tool = createBashTool(ctx.cwd, { operations: createGuardShellOperations(execution, host, (paths) => { mountedPaths = paths; }), exposeSessionEnvironment: false });
-			const run = () => tool.execute(id, input, execution.signal, onUpdate);
-			try {
-				const result = host ? await run() : await rt.sandboxBoundary(run, execution.warnings);
-				if (!host && result.isError) {
-					// analysisFor returns null for a sandboxed call, so the hint needs
-					// its own analysis of the command: without this both specific
-					// hints (host-bound command, unmounted path) are unreachable.
-					const hintAnalysis = await analyzeHostCommand(input.command);
-					return appendWarnings(result, [sandboxFailureHint(hintAnalysis, mountedPaths, readOnlyMount, execution.policy.sandboxBackend)]);
-				}
-				return result;
-			} catch (err) {
-				if (!host) {
-					const hint = genericSandboxFailureHint(execution.policy.sandboxBackend, readOnlyMount);
-					throw new Error(`${err instanceof Error ? err.message : String(err)}\n${hint}`);
-				}
-				throw err;
-			}
-		}, signal);
-		return appendWarnings(outcome.result, outcome.warnings);
+		};
+		return rt.run(check, (execution) => createBashTool(ctx.cwd, { operations: createGuardShellOperations(execution), exposeSessionEnvironment: false }).execute(id, input, execution.signal, onUpdate), signal);
 	}
 	const bash = createBashTool(process.cwd(), { exposeSessionEnvironment: false });
-	/**
-	 * Live sandbox locations for the descriptions below. Read from the current
-	 * runtime at call time, never from the registration-time null, so a session
-	 * replacement or cwd change cannot leave a stale workspace or scratch path
-	 * in the prompt.
-	 */
-	const sandboxPaths = (): SandboxPaths | undefined => {
-		const rt = runtime;
-		return rt === null ? undefined : { workspace: rt.policy.cwd, scratch: rt.scratchDir, home: homedir(), bashReadOnlyReason: bashWorkspaceReadOnlyReason(rt.policy), sandboxBackend: rt.policy.sandboxBackend, hostShellPrompts: hostShellCell(rt.policy.profile) === "prompt" };
-	};
-	/**
-	 * The loadout hook shared by all four executors: pi re-runs it when the
-	 * active tool set changes (not on every request) and falls back to the
-	 * registration-time description when it throws, which is why the static
-	 * text below must stay usable before the runtime exists.
-	 */
-	const prepareSandboxDescriptions = (loadout?: ToolLoadout): ToolLoadoutChanges => {
-		const paths = sandboxPaths();
-		const clause = readToolRoutingClause(loadout);
-		return { descriptions: {
-			bash: bashToolDescription(bash.description, paths, clause),
-			host_bash: hostBashToolDescription(bash.description, paths, clause),
-			python: workerToolDescription("python", paths),
-			node: workerToolDescription("node", paths),
-		} };
-	};
-	for (const name of ["bash", "host_bash"] as const) pi.registerTool({
-		...bash, name, label: name,
-		description: name === "bash" ? bashToolDescription(bash.description) : hostBashToolDescription(bash.description),
-		promptSnippet: name === "bash" ? BASH_PROMPT_SNIPPET : HOST_BASH_PROMPT_SNIPPET,
-		promptGuidelines: [...SANDBOX_TOOL_GUIDELINES],
-		prepareLoadout: prepareSandboxDescriptions,
-		renderCall: createShellRenderCall(name),
-		// The wrapped tool definition carries no renderers; without this, host_bash has no
-		// built-in renderer fallback and its results never show the Elapsed/Took line.
+	// The loadout hook: pi re-runs it when the active tool set changes (not on
+	// every request) and falls back to the registration-time description when it
+	// throws, which is why the static text below must stay usable before the
+	// runtime exists and the hook must not throw.
+	const prepareBashDescription = (loadout?: ToolLoadout): ToolLoadoutChanges => ({ descriptions: {
+		bash: bashToolDescription(bash.description, runtime !== null && hostShellCell(runtime.policy.profile) === "prompt", readToolRoutingClause(loadout)),
+	} });
+	pi.registerTool({
+		...bash, name: "bash", label: "bash",
+		description: bashToolDescription(bash.description),
+		promptSnippet: BASH_PROMPT_SNIPPET,
+		promptGuidelines: [...SHELL_TOOL_GUIDELINES],
+		prepareLoadout: prepareBashDescription,
+		renderCall: createShellRenderCall("bash"),
 		renderResult: nativeBashRenderResult,
-		execute: (id, input, signal, onUpdate, ctx) => executeShell(name, id, input, signal, onUpdate, ctx),
-	});
-	for (const name of ["python", "node"] as const) pi.registerTool({
-		name, label: name, parameters: workerParameters, outputSchema: Type.Any(),
-		// Static capability metadata for the registered tool: the interpreters
-		// execute arbitrary code and can write, so they are declared write-capable
-		// and open-world (raw profiles expose the host; sandboxed profiles
-		// constrain it at execution time, which annotations do not describe).
-		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-		description: workerToolDescription(name),
-		prepareLoadout: prepareSandboxDescriptions,
-		execute: async (id, input, signal, _onUpdate, ctx) => {
-			const rt = runtime;
-			if (!rt) throw new Error("guard session state not initialized");
-			const epoch = await authorizeRecorded(rt, name, id, input, ctx, null, signal);
-			const outcome = await rt.run(async (policy) => rt === runtime && rt.epoch === epoch && (await decisionFor(name, input, ctx, policy)).action === "allow", (execution) => rt.worker(name, input, execution), signal);
-			let data = outcome.result as Record<string, any>;
-			if (data.status === "permission_needed" && typeof data.permissionPath === "string") {
-				const grant = await requestReadGrant(rt, name, String(data.permissionPath), ctx, signal, "worker", id);
-				// Project the typed outcome into the existing worker response fields
-				// (diagnostic/stateLost/stateLostReason), byte-identical to the former
-				// handleReadGrant payloads. An empty refusal diagnostic is the no-UI
-				// passthrough: no field changes.
-				if (grant.kind === "granted") data = { ...data, stateLost: true, stateLostReason: "read roots changed", diagnostic: `Read-only grant added: ${grant.root}. Worker state discarded. Code was not replayed; run it again explicitly.` };
-				else if (grant.kind === "denied") data = { ...data, diagnostic: "Read request denied." };
-				else if (grant.diagnostic !== "") data = { ...data, diagnostic: grant.diagnostic };
-			}
-			const failed = (name === "python" ? PYTHON_FAILURES : NODE_FAILURES).has(data.status);
-			const text = [data.stdout, data.stderr, data.repr ?? data.value, data.exception ? JSON.stringify(data.exception) : "", data.diagnostic, data.stateLost ? `Interpreter state lost: ${data.stateLostReason ?? "worker stopped"}. Scratch retained.` : "", !data.status ? JSON.stringify(data) : `status: ${data.status}`, failed && rt.policy.profile !== "yolo" && rt.policy.profile !== "unrestricted" ? SANDBOX_FAILURE_HINT : ""].filter(Boolean).join("\n");
-			return appendWarnings({ content: [{ type: "text", text }], details: data, structuredContent: data, isError: failed }, outcome.warnings);
-		},
+		execute: (id, input, signal, onUpdate, ctx) => executeShell(id, input, signal, onUpdate, ctx),
 	});
 
 	// Model-callable read-access request. NOT an owned executor and never
 	// routed through rt.run or the execution queue: execute runs one
 	// guard-internal decisionFor self-check, then opens the same read-grant
-	// dialog the workers use through the shared requestReadGrant helper. The
+	// dialog through the shared requestReadGrant helper. The
 	// dialog is the consent surface: an allow decision still opens it (never
 	// an automatic grant), and the dialog discloses the request path,
 	// suggested root, and scope being authorized. readOnlyHint is false
 	// because the tool mutates guard authorization state (persistent saves
-	// write the guard config and applying a grant stops interpreter workers).
+	// write the guard config).
 	pi.registerTool({
 		name: "request_read_access",
 		label: "request_read_access",
 		parameters: Type.Object({ path: Type.String({ description: "Absolute path to the file or directory to read" }) }),
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-		description: "Opens a guard dialog asking the user for read-only access to an absolute host path outside the sandbox mounts: a session grant or a persistent read root saved to the guard config. Mutates guard authorization state; applying a grant stops running interpreter workers. Requires an interactive session; non-interactive contexts refuse. Never re-runs anything: nothing is executed or replayed here, and no read happens; re-run the read yourself after a grant.",
+		description: "Opens a guard dialog asking the user for read-only access to an absolute host path outside the workspace and configured read roots: a session grant or a persistent read root saved to the guard config. Mutates guard authorization state. Requires an interactive session; non-interactive contexts refuse. Never re-runs anything: no read happens here; re-run the read yourself after a grant.",
 		execute: async (id, input, signal, _onUpdate, ctx) => {
 			const errorResult = (text: string): AgentToolResult<any> => ({ content: [{ type: "text", text }], details: undefined, isError: true });
 			const nested = callIsNested(id);
@@ -1393,20 +1259,20 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// with no UI refuses with an actionable diagnostic; prompt with UI and
 			// allow both open the dialog (the consent surface, never an automatic
 			// grant); classifier failures and indeterminate verdicts fail closed.
-			if (decision.action === "deny") return refuse(decision.nonInteractive ? "headless-deny" : "deny", `No read grant: guard denied the request (${withCodemodeOrigin(decision, nested).reason}). No interpreter workers were stopped and no previously run code was replayed.`, "deny");
+			if (decision.action === "deny") return refuse(decision.nonInteractive ? "headless-deny" : "deny", `No read grant: guard denied the request (${withCodemodeOrigin(decision, nested).reason}). No previously run code was replayed.`, "deny");
 			if (decision.action === "prompt" && /classifier (call failed|had no verdict)/.test(decision.reason)) return refuse("error", "No read grant: guard could not classify this request, so it fails closed. Retry later, or have the user add a covering read root to the guard config.", "prompt");
 			if (decision.action === "prompt" && !ctx.hasUI) return refuse("headless-deny", "No read grant: no interactive UI is available to approve read access. Ask the user in an interactive session, or have the user add a covering read root to the guard config.", "prompt");
-			const outcome = await requestReadGrant(rt, "request_read_access", requestPath, ctx, signal, "tool", id, promptActionFor(decision.action));
+			const outcome = await requestReadGrant(rt, "request_read_access", requestPath, ctx, signal, id, promptActionFor(decision.action));
 			if (outcome.kind === "granted") {
 				const savedTo = outcome.savedTo ? ` Saved to ${outcome.savedTo}.` : "";
-				return { content: [{ type: "text", text: `Read-only grant added for ${outcome.root} (${outcome.scope} scope).${savedTo} Running interpreter workers were stopped; their state was discarded; previously run code was not replayed.` }], details: undefined };
+				return { content: [{ type: "text", text: `Read-only grant added for ${outcome.root} (${outcome.scope} scope).${savedTo} Nothing was re-run; previously run code was not replayed.` }], details: undefined };
 			}
 			if (outcome.kind === "denied") {
 				// The helper appends the capability note to refused diagnostics;
 				// denied outcomes carry it here because the steering side effect
 				// already ran and the outcome type has no diagnostic field.
 				const note = customStagesFor(ctx) ? "" : CAPABILITY_LIMITED_NOTE;
-				return errorResult(`Read request denied.${note} No read grant was made: interpreter workers were not stopped and no previously run code was replayed.`);
+				return errorResult(`Read request denied.${note} No read grant was made and no previously run code was replayed.`);
 			}
 			return errorResult(outcome.diagnostic);
 		},
@@ -1422,11 +1288,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		| { kind: "refused"; diagnostic: string };
 
 	/**
-	 * Shared read-grant interaction for the python/node worker path
-	 * (permission_needed) and the request_read_access tool. Mirrors the former
-	 * handleReadGrant body: epoch capture, suggestion validation, the dialog
-	 * gate lease, the prompt flow, then the extension transition wrapper with
-	 * expectedEpoch, preempt, invalidateWorkers, and a beforeCommit that
+	 * Read-grant interaction for the request_read_access tool: epoch capture,
+	 * suggestion validation, the dialog gate lease, the prompt flow, then the
+	 * extension transition wrapper with expectedEpoch, preempt, and a beforeCommit that
 	 * rechecks the config signature against the post-dialog snapshot before
 	 * any write. Returns a typed outcome; success is never inferred from
 	 * absent diagnostics or message text. The caller projects the outcome
@@ -1436,10 +1300,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	 * (the request came from a nested tool call), the dialog title carries the
 	 * codemode origin suffix.
 	 */
-	async function requestReadGrant(rt: GuardRuntime, requesterName: string, requestPath: string, ctx: ExtensionContext, signal: AbortSignal | undefined, caller: "worker" | "tool", toolCallId: string, action?: PromptAction): Promise<GrantOutcome> {
+	async function requestReadGrant(rt: GuardRuntime, requesterName: string, requestPath: string, ctx: ExtensionContext, signal: AbortSignal | undefined, toolCallId: string, action?: PromptAction): Promise<GrantOutcome> {
 		const nested = callIsNested(toolCallId);
 		// Record fields for one read-grant decision: the subject is the requested
-		// path, `tool` is whoever asked (a worker or the request tool), and
+		// path, `tool` is whoever asked (the request tool), and
 		// `class`/`kind` describe that requester. The dialog's own answers are
 		// recorded as they resolve; the catch below records everything else.
 		const base = (reason: string): PromptRecordBase => {
@@ -1457,17 +1321,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		};
 		if (signal?.aborted) return refuse("cancelled", "No read grant: call aborted.");
 		if (!ctx.hasUI) {
-			// The tool gets an actionable diagnostic; the worker path keeps the
-			// silent passthrough (an empty diagnostic means no field changes).
-			if (caller === "tool") return refuse("headless-deny", `No read grant: no interactive UI is available to approve read access to ${requestPath}. Ask the user in an interactive session, or have the user add a covering read root to the guard config.`);
-			return refuse("headless-deny", "");
+			return refuse("headless-deny", `No read grant: no interactive UI is available to approve read access to ${requestPath}. Ask the user in an interactive session, or have the user add a covering read root to the guard config.`);
 		}
 		const epoch = rt.epoch;
 		const cwd = rt.policy.cwd;
 		// Capability-limited hosts (no guard editor stages) degrade to session
 		// grant and deny; computed once BEFORE the dialog so save actions are
 		// never offered and then failed.
-		const capabilityNote = caller === "tool" && !customStagesFor(ctx) ? CAPABILITY_LIMITED_NOTE : "";
+		const capabilityNote = !customStagesFor(ctx) ? CAPABILITY_LIMITED_NOTE : "";
 		try {
 			rt.assertAvailable();
 			const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
@@ -1545,7 +1406,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	// Step 5: subagent dispatch handshake. The subagent's query helper
 	// subscribes, emits, and unsubscribes without yielding, so this responder
 	// must acknowledge synchronously: no await may appear before the emit.
-	// Read-only and fail-closed: only an initialized, valid, unlocked runtime
+	// Read-only and fail-closed: only an initialized, valid runtime
 	// answers with a profile.
 	pi.events.on(SUBAGENT_SNAPSHOT_REQUEST, (data: unknown) => {
 		const valid = isSubagentRequest(data, ["id", "cwd"]);
@@ -1557,7 +1418,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		if (!runtime) { refuse("guard runtime not initialized"); return; }
 		try { runtime.assertAvailable(); } catch (err) { refuse(String(err instanceof Error ? err.message : err)); return; }
 		if (runtime.policy.cwd !== request.cwd) { refuse(`guard is bound to ${runtime.policy.cwd}, not ${request.cwd}; reload the session before dispatching`); return; }
-		if (runtime.policy.workspaceLocked) { refuse(`workspace locked (${state.workspaceLockReason ?? "no reason recorded"}); /guard ack is required before dispatching subagents`); return; }
 		pi.events.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id as string, ok: true, profile: state.profile });
 	});
 
@@ -1653,10 +1513,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	async function applyClassifierConfigChange(ctx: ExtensionContext): Promise<boolean> {
 		if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); the user config was written but not reloaded.", "warning"); return false; }
 		try {
-			// Load first: the switch is an input to detection, so a reload can change
-			// the active backend without restarting pi.
 			const nextConfig = loadConfig(ctx.cwd);
-			await transition({ ...state, sandbox: detectForConfig(nextConfig) }, nextConfig, ctx);
+			await transition({ ...state! }, nextConfig, ctx);
 		} catch (err) {
 			notify(ctx, `guard: classifier config reload failed: ${String(err)}`, "warning");
 			return false;
@@ -1726,7 +1584,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	/** Danger notices emitted at warning level whenever a host-powered profile
 	 *  is applied, regardless of entry path (picker, command, cycle shortcut). */
 	const PROFILE_DANGER_NOTICES: Partial<Record<Profile, string>> = {
-		yolo: "guard: yolo disables the sandbox; commands run on the host",
+		yolo: "guard: yolo allows every bash command except deny/ask rule matches",
 		unrestricted: "guard: unrestricted ignores all rules",
 	};
 	/** Picker label for one profile: the danger annotation, then "(current)". */
@@ -1783,7 +1641,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const scopes = (["user", "project"] as const).filter((scope) => report[scope].sourceFound && Object.keys(report[scope].patch).length);
 		if (!scopes.length) { notify(ctx, "guard: migrate: nothing to write."); return; }
 		if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) { notify(ctx, "guard: migration expired after a config change; nothing was written.", "warning"); return; }
-		if (scopes.every((scope) => report[scope].changes === 0)) { notify(ctx, "guard: migrate wrote 0 new entries: already merged; no files or worker state changed. Re-running adds nothing (union with dedupe)."); return; }
+		if (scopes.every((scope) => report[scope].changes === 0)) { notify(ctx, "guard: migrate wrote 0 new entries: already merged; no files changed. Re-running adds nothing (union with dedupe)."); return; }
 		let added = 0;
 		const written: string[] = [];
 		try {
@@ -1830,13 +1688,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		notify(ctx, [
 			`profile (this session): ${state.profile}`,
 			...(inheritedLine ? [inheritedLine] : []),
-			`sandbox: ${state.sandbox?.mode ?? "unknown"} (${state.sandbox?.diagnostics.join("; ") ?? ""})`,
-			`workspace: ${state.workspaceLocked ? `LOCKED (/guard ack): ${state.workspaceLockReason}` : "unlocked"}`,
 			`unresolved teardown: ${runtime?.teardownFailure ?? "none"}`,
 			`protected paths (top level): ${[...PROTECTED_TOP_LEVEL, ...cfg.protectedPaths].join(", ")}`,
 			`mask exceptions: ${cfg.maskExceptions.join(", ") || "(none)"}`,
-			`discovery scan: cap ${cfg.discoveryMatchCap} (default ${SCAN_MATCH_CAP_DEFAULT}), timeout ${cfg.discoveryTimeoutMs} ms (default ${SCAN_TIMEOUT_MS_DEFAULT}), pruned basenames: ${effectivePruneNames(cfg.discoveryPruneNames).join(", ")}`,
-			...(discoveryCollisionWarningsFor(cfg).length ? [`discovery prune collisions: ${discoveryCollisionWarningsFor(cfg).join("; ")}`] : []),
 			`web_fetch allowlist: ${cfg.webFetchAllow.length} glob(s)`,
 			`persistent host-shell rules: ${config.hostBash.deny.length} deny, ${config.hostBash.ask.length} ask, ${config.hostBash.allow.length} allow`,
 			`session host-shell grants (this session only, never written to config): ${sessionShellRules.list().map((grant) => `${grant.rules.length} allow @ ${grant.scope.workspace}${scopeContains(grant.scope, ctx.cwd) ? "" : " (dormant)"}`).join("; ") || "(none)"}`,
@@ -1846,26 +1700,25 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			`write roots: ${cfg.writeRoots.join(", ") || "(none)"}`,
 			`toolClasses overrides: ${Object.keys(cfg.toolClasses).length}`,
 			classifierListLine(ctx),
-			`shared scratch: ${runtime?.scratchDir ?? "not initialized"}`,
 			`debug: ${debugEnabled ? "on" : "off"}`,
 		].join("\n"));
 	}
 	pi.registerCommand("guard", {
-		description: "Guard sandbox permissions: profiles, policy, read-only lock acknowledgment and migration (/guard help)",
+		description: "Guard permissions: profiles, policy, and migration (/guard help)",
 		getArgumentCompletions: (prefix) => {
 			const inheritedProfile = state?.inherited && "profile" in state.inherited ? state.inherited.profile : null;
 			const selectable = inheritedProfile
 				? ALL_PROFILES.filter((p) => p === inheritedProfile || p === "research")
 				: ALL_PROFILES;
-			const filtered = ["help", "list", "reload", "profile", "model", "model clear", ...selectable.map((p) => `profile ${p}`), "migrate", "migrate dry", "ack", "debug on", "debug off"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
+			const filtered = ["help", "list", "reload", "profile", "model", "model clear", ...selectable.map((p) => `profile ${p}`), "migrate", "migrate dry", "debug on", "debug off"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
 			return filtered.length ? filtered : null;
 		},
 		handler: async (args, ctx) => {
 			const command = args.trim();
 			if (!command || command === "profile") { await pickProfile(ctx); return; }
 			if (command === "help") {
-				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy, discovery scan settings and shared scratch", "/guard reload            Reload guard.json", "/guard model             Pick the classifier model (saved to user config)", "/guard model clear       Remove the classifier pin (use the session model)", "/guard migrate [dry]     Preview before confirming migration", "/guard ack               Clear workspace lock after successful worker teardown", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}; unrestricted is command-only.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash, host_bash, python, node and write/edit; other non-owned tools remain observe-only (grep results are secret-filtered).",
-				"Approval prompts: Allow once, Allow for this session (memory-only rules for this workspace and its subdirectories, never written to config), and project/user saves. /guard list shows the session records.", "Headless prompts deny. Sandbox failures never run on the host. Raw descendants may escape tracking; tightening cannot undo previous host effects.", "Subagent children inherit this session's effective profile at each spawn and cannot leave it except for research (guard:subagent-snapshot-request)."].join("\n"));
+				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy", "/guard reload            Reload guard.json", "/guard model             Pick the classifier model (saved to user config)", "/guard model clear       Remove the classifier pin (use the session model)", "/guard migrate [dry]     Preview before confirming migration", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}; unrestricted is command-only.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash and write/edit; other non-owned tools remain observe-only (grep results are secret-filtered).",
+				"Approval prompts: Allow once, Allow for this session (memory-only rules for this workspace and its subdirectories, never written to config), and project/user saves. /guard list shows the session records.", "Headless prompts deny. Raw descendants may escape tracking; tightening cannot undo previous host effects.", "Subagent children inherit this session's effective profile at each spawn and cannot leave it except for research (guard:subagent-snapshot-request)."].join("\n"));
 				return;
 			}
 			if (command === "list") { showList(ctx); return; }
@@ -1889,22 +1742,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (command === "reload") {
 				if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
 				const nextConfig = loadConfig(ctx.cwd);
-				await transition({ ...state, sandbox: detectForConfig(nextConfig) }, nextConfig, ctx);
+				await transition({ ...state! }, nextConfig, ctx);
 				refreshClassifierLabel(ctx);
 				notify(ctx, "guard: config reloaded."); return;
-			}
-			if (command === "ack") {
-				if (!state || !config || !runtime) { notify(ctx, "guard: no active session state yet.", "warning"); return; }
-				if (runtime.teardownFailure) { notify(ctx, `guard: ack refused: unresolved teardown: ${runtime.teardownFailure}`, "warning"); return; }
-				const next = { ...state };
-				const result = ackWorkspaceLock(next);
-				try {
-				await transition(next, config, ctx);
-				if (result.cleared && state.workspaceLocked) notify(ctx, "guard: ack refused: a new audit finding kept the workspace locked.", "warning");
-				else notify(ctx, `guard: ${result.notice}`, result.cleared ? "info" : "warning");
-			}
-				catch (err) { notify(ctx, `guard: ack refused: ${String(err)}`, "warning"); }
-				return;
 			}
 			if (command.startsWith("profile ")) {
 				const profile = command.slice(8).trim();

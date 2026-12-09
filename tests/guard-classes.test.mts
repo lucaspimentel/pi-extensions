@@ -44,9 +44,8 @@ function makePolicy(cwd = "/home/user/proj", overrides: Partial<PolicyState> = {
 	return {
 		profile: "default",
 		config: mergeConfig({}, {}, cwd),
-		sandboxMode: "full",
 		cwd,
-		workspaceLocked: false,
+		inherited: false,
 		interactive: true,
 		...overrides,
 	};
@@ -58,10 +57,7 @@ function test(name: string, fn: () => void | Promise<void>) {
 }
 
 test("guard executors keep fixed identities under exact and glob overrides", () => {
-	for (const name of ["bash", "python", "node", "host_bash"]) {
-		const expected = name === "host_bash" ? "host-shell" : "sandboxed-exec";
-		assert.equal(classifyToolCall(name, {}, { toolClasses: { [name]: "meta", "*": "meta" } }), expected);
-	}
+	assert.equal(classifyToolCall("bash", {}, { toolClasses: { bash: "meta", "*": "meta" } }), "host-shell");
 });
 
 // ── Built-in map ──────────────────────────────────────────────────────────────
@@ -91,12 +87,9 @@ test("every built-in tool name maps to its class", () => {
 		["memory_forget", "local-write"],
 		["memory_restore", "local-write"],
 		["scratchpad", "local-write"],
-		["host_bash", "host-shell"],
 		["pwsh", "host-shell"],
 		["powershell", "host-shell"],
-		["bash", "sandboxed-exec"],
-		["python", "sandboxed-exec"],
-		["node", "sandboxed-exec"],
+		["bash", "host-shell"],
 		["web_search", "remote-read"],
 		["pup_logs_search", "remote-read"],
 		["pup_logs_aggregate", "remote-read"],
@@ -177,12 +170,12 @@ test("toolClasses exact entries and globs beat the built-in map", () => {
 	);
 	assert.equal(
 		classifyToolCall("bash", {}, { toolClasses: { "py*": "meta" } }),
-		"sandboxed-exec",
+		"host-shell",
 		"unrelated globs do not fire",
 	);
 	assert.equal(
-		classifyToolCall("python", {}, { toolClasses: { "py*": "meta" } }),
-		"sandboxed-exec",
+		classifyToolCall("bash", {}, { toolClasses: { "ba*": "meta" } }),
+		"host-shell",
 		"glob entries cannot reclassify guard-owned executors",
 	);
 	// Invalid values are skipped (config coercion warns; defense in depth).
@@ -210,8 +203,7 @@ test("annotation fallback: readOnlyHint to remote-read, destructiveHint to remot
 	);
 	// Higher-priority classifications are untouched by the fallback change:
 	// fixed executor identities, configured overrides, and built-in entries.
-	assert.equal(classifyToolCall("python", {}, { getAnnotations: () => both }), "sandboxed-exec");
-	assert.equal(classifyToolCall("host_bash", {}, { getAnnotations: () => both }), "host-shell");
+	assert.equal(classifyToolCall("bash", {}, { getAnnotations: () => both }), "host-shell");
 	assert.equal(classifyToolCall("memory_write", {}, { getAnnotations: () => both }), "local-write");
 	assert.equal(
 		classifyToolCall("widget_flip", {}, { toolClasses: { widget_flip: "meta" }, getAnnotations: () => both }),
@@ -438,18 +430,6 @@ test("addToConfigScope unions with dedupe, never removes, and is idempotent", ()
 	const rp = addToConfigScope("project", { readRoots: ["/tmp/p"] }, { home, cwd });
 	assert.ok(rp.path.endsWith(path.join(".pi", "guard.local.json")));
 	assert.deepEqual(loadProjectConfigRaw(cwd).readRoots, ["/tmp/p"]);
-});
-
-test("addToConfigScope and countPatchChanges handle discoveryPruneNames idempotently", () => {
-	const home = makeTempDir("guard-scope-discovery-home-");
-	const cwd = makeTempDir("guard-scope-discovery-cwd-");
-	const patch: Partial<GuardConfig> = { discoveryPruneNames: ["huge", ".cargo"] };
-	assert.equal(countPatchChanges("project", patch, { cwd, home }), 2);
-	const r1 = addToConfigScope("project", patch, { cwd, home });
-	assert.equal(r1.added, 2);
-	assert.deepEqual(loadProjectConfigRaw(cwd).discoveryPruneNames, ["huge", ".cargo"]);
-	assert.equal(countPatchChanges("project", patch, { cwd, home }), 0, "a re-run adds nothing");
-	assert.equal(addToConfigScope("project", patch, { cwd, home }).added, 0);
 });
 
 function saveSeed(home: string, cfg: GuardConfig): void {

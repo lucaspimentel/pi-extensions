@@ -38,10 +38,9 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
 		profile: "default",
 		config: makeConfig({}, cwd),
-		sandboxMode: "full",
 		cwd,
-		workspaceLocked: false,
 		interactive: true,
+		inherited: false,
 		...overrides,
 	};
 }
@@ -516,9 +515,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after } from "node:test";
-import { validateReadRootSave } from "../extensions/guard/runtime.ts";
+import { validateReadRootSave } from "../extensions/guard/policy/read-grants.ts";
 
-// Roots must live outside the workspace and outside guard's reserved sandbox
+// Roots must live outside the workspace and outside guard's reserved
 // mountpoints (/tmp included), so fixtures live under the real home directory
 // and are removed after the suite.
 const fixtureBase = fs.mkdtempSync(path.join(os.homedir(), ".pi-guard-root-fixtures-"));

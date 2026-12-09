@@ -1,11 +1,11 @@
-// Regression tests for the call headers and result rendering of guard's shell tools (bash, host_bash).
+// Regression tests for the call headers and result rendering of guard's shell tool (bash).
 //
 // Loads the REAL guard extension with a fake pi API that captures registered tools, then asserts
 // each shell tool renders a distinct tool-name title line followed by native bash's command
 // presentation, delegated through the SDK's public createBashToolDefinition().renderCall. Results
 // are rendered through the SDK's public createBashToolDefinition().renderResult, which supplies
-// the output preview and the Elapsed/Took duration line (host_bash has no built-in renderer
-// fallback, so without it its results would never show a duration). Execution callbacks and
+// the output preview and the Elapsed/Took duration line (guard's bash registration has no built-in
+// renderer fallback, so without it its results would never show a duration). Execution callbacks and
 // non-rendering fields stay untouched, so nothing is executed here:
 // results are injected directly into a public ToolExecutionComponent instead.
 //
@@ -45,7 +45,6 @@ const pi: any = {
 (guardExtension as (api: unknown) => void)(pi);
 
 const bash = tools.get("bash");
-const hostBash = tools.get("host_bash");
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 // The SDK always passes its global theme to renderers; the stub only needs the members the
@@ -105,8 +104,8 @@ function nativeLines(args: unknown, width: number): string[] {
 const EXAMPLE_COMMAND = "cd /home/lucas/source/lucaspimentel/pi-extensions && npx tsc --noEmit && echo TSC-OK";
 
 // ── Registration shape ───────────────────────────────────────────────────────
-test("both guard shell tools are registered with native call and result renderers and unchanged non-rendering fields", () => {
-	for (const [name, tool] of [["bash", bash], ["host_bash", hostBash]] as const) {
+test("the guard shell tool is registered with native call and result renderers and unchanged non-rendering fields", () => {
+	for (const [name, tool] of [["bash", bash]] as const) {
 		assert.ok(tool, `${name} not registered`);
 		assert.equal(tool.name, name);
 		assert.equal(tool.label, name);
@@ -124,7 +123,7 @@ test("both guard shell tools are registered with native call and result renderer
 		state: { startedAt: 1_000 }, cwd: "/tmp", executionStarted: true, argsComplete: true,
 		isPartial: false, expanded: false, showImages: false, isError: false,
 	});
-	for (const tool of [bash, hostBash]) {
+	for (const tool of [bash]) {
 		const lines = (tool.renderResult(result, { expanded: false, isPartial: false }, themeStub, context()).render(120) as string[]).map((line) => stripAnsi(line).trimEnd());
 		const expected = (nativeRenderResult(result, { expanded: false, isPartial: false }, themeStub, context()).render(120) as string[]).map((line) => stripAnsi(line).trimEnd());
 		assert.deepEqual(lines, expected, `${tool.name}: result rendering must be native`);
@@ -132,30 +131,12 @@ test("both guard shell tools are registered with native call and result renderer
 	// The registered text is the static fallback (no runtime exists at
 	// registration time); the per-request loadout hook substitutes the live
 	// workspace and scratch paths, which the harness suite covers.
-	assert.match(bash.description, /^Sandboxed shell: no network, no host credentials\./);
-	assert.match(bash.description, /no network, no host credentials/);
-	assert.match(bash.description, /read roots you were granted/);
-	// Filesystem-boundary statements.
-	assert.match(bash.description, /Everything else on the host is absent/);
-	assert.match(bash.description, /the sandbox \/tmp is a private tmpfs, not the host \/tmp/);
-	assert.match(bash.description, /full_output_path is a host temp file/);
-	assert.match(bash.description, /bash runs in the sandbox only/);
-	assert.match(hostBash.description, /^Host shell: runs on the host with full network access and host credentials\./);
-	assert.match(hostBash.description, /full network access and host credentials/);
-	assert.match(hostBash.description, /Subject to HostBash rules and guard profile/);
-	assert.match(bash.description, /~\/\.pi/);
-	assert.match(hostBash.description, /host paths outside the sandbox mounts/);
-	assert.match(hostBash.description, /as the only shell in yolo, unrestricted, and degraded mode/);
+	assert.match(bash.description, /^Host shell: runs on the host/);
+	assert.match(bash.description, /network access and host credentials/);
+	assert.match(bash.description, /Subject to HostBash rules and guard profile/);
 });
 
 // ── Header layout ────────────────────────────────────────────────────────────
-test("host_bash renders its title line, then the example command with the native $ prompt", () => {
-	const lines = renderLines(hostBash, { command: EXAMPLE_COMMAND }, 200);
-	assert.equal(lines.length, 2);
-	assert.equal(lines[0], "host_bash");
-	assert.equal(lines[1], `$ ${EXAMPLE_COMMAND}`);
-});
-
 test("bash renders its own title with the same native command presentation", () => {
 	const lines = renderLines(bash, { command: EXAMPLE_COMMAND }, 200);
 	assert.equal(lines.length, 2);
@@ -163,16 +144,8 @@ test("bash renders its own title with the same native command presentation", () 
 	assert.equal(lines[1], `$ ${EXAMPLE_COMMAND}`);
 });
 
-test("the two shell tools stay visibly distinguishable", () => {
-	const bashTitle = renderLines(bash, { command: EXAMPLE_COMMAND }, 200)[0];
-	const hostTitle = renderLines(hostBash, { command: EXAMPLE_COMMAND }, 200)[0];
-	assert.notEqual(bashTitle, hostTitle);
-	assert.equal(bashTitle, "bash");
-	assert.equal(hostTitle, "host_bash");
-});
-
 test("the header avoids the generic inline argument formatting", () => {
-	const rendered = renderLines(hostBash, { command: EXAMPLE_COMMAND, timeout: 90 }, 400).join("\n");
+	const rendered = renderLines(bash, { command: EXAMPLE_COMMAND, timeout: 90 }, 400).join("\n");
 	assert.ok(!rendered.includes('command="'), "must not use the generic command= fallback");
 });
 
@@ -195,7 +168,7 @@ const PARITY_CASES: Array<{ label: string; args: Record<string, unknown> }> = [
 
 test("command body matches the public native renderer across the parity cases", () => {
 	for (const { label, args } of PARITY_CASES) {
-		for (const tool of [bash, hostBash]) {
+		for (const tool of [bash]) {
 			const lines = renderLines(tool, args, 500);
 			const expected = nativeLines(args, 500);
 			assert.deepEqual(lines.slice(1), expected, `${tool.name}: ${label}`);
@@ -204,25 +177,25 @@ test("command body matches the public native renderer across the parity cases", 
 });
 
 test("missing, empty, and invalid commands follow native behavior without throwing", () => {
-	assert.deepEqual(renderLines(hostBash, {}, 200), ["host_bash", "$ ..."]);
-	assert.deepEqual(renderLines(hostBash, { command: "" }, 200), ["host_bash", "$ ..."]);
-	assert.deepEqual(renderLines(hostBash, { command: 42 } as any, 200), ["host_bash", "$ [invalid arg]"]);
+	assert.deepEqual(renderLines(bash, {}, 200), ["bash", "$ ..."]);
+	assert.deepEqual(renderLines(bash, { command: "" }, 200), ["bash", "$ ..."]);
+	assert.deepEqual(renderLines(bash, { command: 42 } as any, 200), ["bash", "$ [invalid arg]"]);
 });
 
 test("timeout suffix follows native formatting", () => {
-	assert.match(renderLines(hostBash, { command: "sleep 5", timeout: 90 }, 400).join("\n"), /\(timeout 90s\)$/);
-	assert.doesNotMatch(renderLines(hostBash, { command: "sleep 5" }, 400).join("\n"), /timeout/);
+	assert.match(renderLines(bash, { command: "sleep 5", timeout: 90 }, 400).join("\n"), /\(timeout 90s\)$/);
+	assert.doesNotMatch(renderLines(bash, { command: "sleep 5" }, 400).join("\n"), /timeout/);
 });
 
 // ── Width behavior ───────────────────────────────────────────────────────────
 test("a wide terminal renders the long command untruncated on one line", () => {
-	const lines = renderLines(hostBash, { command: EXAMPLE_COMMAND }, 2000);
+	const lines = renderLines(bash, { command: EXAMPLE_COMMAND }, 2000);
 	assert.equal(lines[1], `$ ${EXAMPLE_COMMAND}`);
 });
 
 test("narrow widths wrap within the visible-column budget and match native wrapping", () => {
 	for (const width of [20, 40, 80]) {
-		for (const tool of [bash, hostBash]) {
+		for (const tool of [bash]) {
 			const lines = renderLines(tool, { command: EXAMPLE_COMMAND, timeout: 90 }, width);
 			assert.equal(lines[0], tool.name);
 			for (const line of lines.slice(1)) {
@@ -247,8 +220,8 @@ test("repeated renders with the previous component passed back are stable and re
 
 test("argument updates re-render with the new command", () => {
 	const state: Record<string, unknown> = {};
-	const before = renderLines(hostBash, { command: "echo one" }, 200, { state });
-	const after = renderLines(hostBash, { command: "echo two" }, 200, { state });
+	const before = renderLines(bash, { command: "echo one" }, 200, { state });
+	const after = renderLines(bash, { command: "echo two" }, 200, { state });
 	assert.equal(before[1], "$ echo one");
 	assert.equal(after[1], "$ echo two");
 });
@@ -257,48 +230,48 @@ test("simultaneous tool rows keep components and state isolated", () => {
 	const stateA: Record<string, unknown> = {};
 	const stateB: Record<string, unknown> = {};
 	const linesA = renderLines(bash, { command: "echo alpha" }, 200, { state: stateA, toolCallId: "a" });
-	const linesB = renderLines(hostBash, { command: "echo beta" }, 200, { state: stateB, toolCallId: "b" });
+	const linesB = renderLines(bash, { command: "echo beta" }, 200, { state: stateB, toolCallId: "b" });
 	assert.deepEqual(linesA, ["bash", "$ echo alpha"]);
-	assert.deepEqual(linesB, ["host_bash", "$ echo beta"]);
+	assert.deepEqual(linesB, ["bash", "$ echo beta"]);
 	// Re-render row A; row B's state must not have been touched.
 	const linesA2 = renderLines(bash, { command: "echo gamma" }, 200, { state: stateA, toolCallId: "a" });
 	assert.equal(linesA2[1], "$ echo gamma");
-	assert.deepEqual(renderLines(hostBash, { command: "echo beta" }, 200, { state: stateB, toolCallId: "b" }), linesB);
+	assert.deepEqual(renderLines(bash, { command: "echo beta" }, 200, { state: stateB, toolCallId: "b" }), linesB);
 });
 
 test("collapsed and expanded contexts keep the title separate with native call formatting", () => {
 	for (const expanded of [false, true]) {
-		const lines = renderLines(hostBash, { command: EXAMPLE_COMMAND }, 200, { expanded });
-		assert.equal(lines[0], "host_bash");
+		const lines = renderLines(bash, { command: EXAMPLE_COMMAND }, 200, { expanded });
+		assert.equal(lines[0], "bash");
 		assert.equal(lines[1], `$ ${EXAMPLE_COMMAND}`);
 	}
 });
 
 test("execution started transitions do not throw and keep the header", () => {
 	const state: Record<string, unknown> = {};
-	const lines = renderLines(hostBash, { command: EXAMPLE_COMMAND }, 200, { state, executionStarted: true });
-	assert.equal(lines[0], "host_bash");
+	const lines = renderLines(bash, { command: EXAMPLE_COMMAND }, 200, { state, executionStarted: true });
+	assert.equal(lines[0], "bash");
 	assert.equal(lines[1], `$ ${EXAMPLE_COMMAND}`);
 	assert.equal(typeof state.startedAt, "number", "native renderer records the start time in shared state");
 });
 
 test("partial (streaming) argument rendering stays native", () => {
 	const state: Record<string, unknown> = {};
-	const partial = renderLines(hostBash, {}, 200, { state, isPartial: true, argsComplete: false } as CallContextOverrides);
-	assert.deepEqual(partial, ["host_bash", "$ ..."]);
-	const complete = renderLines(hostBash, { command: "echo done" }, 200, { state, argsComplete: true });
+	const partial = renderLines(bash, {}, 200, { state, isPartial: true, argsComplete: false } as CallContextOverrides);
+	assert.deepEqual(partial, ["bash", "$ ..."]);
+	const complete = renderLines(bash, { command: "echo done" }, 200, { state, argsComplete: true });
 	assert.equal(complete[1], "$ echo done");
 });
 
 // ── ToolExecutionComponent integration ───────────────────────────────────────
 test("ToolExecutionComponent uses the new header instead of the generic fallback", () => {
 	const ui = { requestRender() {} };
-	const component = new ToolExecutionComponent("host_bash", "tc1", { command: EXAMPLE_COMMAND }, {}, hostBash, ui, "/tmp/guard-render-call");
+	const component = new ToolExecutionComponent("bash", "tc1", { command: EXAMPLE_COMMAND }, {}, bash, ui, "/tmp/guard-render-call");
 	component.markExecutionStarted();
 	component.updateResult({ content: [{ type: "text", text: "hello\nworld" }], details: undefined }, false);
 	const lines = (component.render(120) as string[]).map((line) => stripAnsi(line).trimEnd());
 	const text = lines.join("\n");
-	assert.ok(text.includes("host_bash"), "title line present");
+	assert.ok(text.includes("bash"), "title line present");
 	assert.ok(text.includes(`$ ${EXAMPLE_COMMAND}`), "native command line present");
 	assert.ok(!text.includes('command="'), "generic fallback must not be used");
 	assert.ok(text.includes("hello") && text.includes("world"), "output preview still rendered");
@@ -306,7 +279,7 @@ test("ToolExecutionComponent uses the new header instead of the generic fallback
 
 test("final results show the Took duration line", () => {
 	const ui = { requestRender() {} };
-	for (const tool of [bash, hostBash]) {
+	for (const tool of [bash]) {
 		const component = new ToolExecutionComponent(tool.name, `tc-${tool.name}`, { command: "sleep 5" }, {}, tool, ui, "/tmp/guard-render-call");
 		// Marks execution started so the shared renderer state records the start time; the 1.x
 		// runtime additionally passes the monotonic duration, which then wins over the clock.
@@ -329,7 +302,7 @@ test("error results keep the header and render the error content", () => {
 
 test("appended guard warnings remain visible under the existing result presentation", () => {
 	const ui = { requestRender() {} };
-	const component = new ToolExecutionComponent("host_bash", "tc3", { command: EXAMPLE_COMMAND }, {}, hostBash, ui, "/tmp/guard-render-call");
+	const component = new ToolExecutionComponent("bash", "tc3", { command: EXAMPLE_COMMAND }, {}, bash, ui, "/tmp/guard-render-call");
 	const warning = "guard: sandbox violation hint";
 	component.updateResult({ content: [{ type: "text", text: "out" }, { type: "text", text: warning }], details: undefined }, false);
 	const text = (component.render(120) as string[]).map((line) => stripAnsi(line).trimEnd()).join("\n");

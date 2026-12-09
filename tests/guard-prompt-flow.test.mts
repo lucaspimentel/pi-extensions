@@ -35,7 +35,7 @@ function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj
 }
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
-	return { profile: "default", config: makeConfig({}, cwd), sandboxMode: "full", cwd, workspaceLocked: false, interactive: true, ...overrides };
+	return { profile: "default", config: makeConfig({}, cwd), cwd, inherited: false, interactive: true, ...overrides };
 }
 
 /** Scripted IO: select answers and editor texts are consumed in order. */
@@ -129,7 +129,7 @@ function baseExecutionDeps(overrides: Partial<Parameters<typeof runExecutionProm
 	return {
 		io: makeIO().io,
 		signal: signal(),
-		toolName: "host_bash",
+		toolName: "bash",
 		command: real.call.command,
 		decision: real.explanation.decision,
 		explanation: real.explanation,
@@ -251,12 +251,12 @@ test("an unavailable breakdown renders the offending fragment for a hidden condi
 function titleFor(command: string, configOverrides: Partial<GuardConfig> = {}, shell: "host-bash" | "pwsh" = "host-bash"): string {
 	const policy = makePolicy({ config: makeConfig(configOverrides) });
 	const explanation = explainHostShellCommand(shellCall(command, shell), policy);
-	return executionPromptTitle({ toolName: shell === "pwsh" ? "pwsh" : "host_bash", command, decision: explanation.decision, explanation, shell });
+	return executionPromptTitle({ toolName: shell === "pwsh" ? "pwsh" : "bash", command, decision: explanation.decision, explanation, shell });
 }
 
 /** The approval title for a non-shell executor's code (no breakdown block). */
 function codeTitleFor(command: string): string {
-	return executionPromptTitle({ toolName: "python", command, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" });
+	return executionPromptTitle({ toolName: "bash", command, decision: { action: "prompt", reason: "unreliable parsing" }, explanation: null, shell: "host-bash" });
 }
 
 /** A compound command long enough to exceed the display budget. */
@@ -390,7 +390,7 @@ test("the Why line is dropped exactly when the breakdown line already printed it
 	const policy = makePolicy();
 	const command = "for x in a b; do curl https://example.com; done";
 	const explanation = explainHostShellCommand(shellCall(command), policy);
-	const nested = executionPromptTitle({ toolName: "host_bash", command, decision: { action: "prompt", reason: `${explanation.decision.reason} (from codemode script)` }, explanation, shell: "host-bash" });
+	const nested = executionPromptTitle({ toolName: "bash", command, decision: { action: "prompt", reason: `${explanation.decision.reason} (from codemode script)` }, explanation, shell: "host-bash" });
 	assert.ok(nested.includes("(from codemode script)"), nested);
 });
 
@@ -404,7 +404,7 @@ test("a failing step over the budget shows both notes on one line", () => {
 		failingSub: failing,
 		breakdown: { available: false, reason: GROUPING_REASON },
 	} as unknown as HostShellExplanation;
-	const title = executionPromptTitle({ toolName: "host_bash", command: failing, decision: explanation.decision, explanation, shell: "host-bash" });
+	const title = executionPromptTitle({ toolName: "bash", command: failing, decision: explanation.decision, explanation, shell: "host-bash" });
 	const failingLine = title.split("Failing step:\n  ")[1]?.split("\n")[0] ?? "";
 	assert.ok(failingLine.startsWith("echo a"), failingLine);
 	assert.match(failingLine, /\(\+\d+ more chars\)/, failingLine);
@@ -998,7 +998,7 @@ function readDeps(overrides: Partial<Parameters<typeof runReadGrantPrompt>[0]> =
 	return {
 		io: makeIO().io,
 		signal: signal(),
-		workerName: "python",
+		workerName: "request_read_access",
 		requestPath: "/home/user/shared/data.csv",
 		suggestedRoot: "/home/user/shared",
 		scopes: ["project", "user"],
@@ -1042,7 +1042,7 @@ test("read grant: root save confirm, unrelated-root loop, empty submission, and 
 		const preview = stageTitle(calls.select[1]);
 		assert.ok(preview.includes("Root: /home/user/shared"));
 		assert.ok(preview.includes("Destination: /home/user/proj/.pi/guard.local.json"));
-		assert.ok(preview.includes("discards worker state"));
+		assert.ok(preview.includes("nothing is re-run after the save"));
 		assert.match(calls.editor[0], /@@noteFor:absent/, "read-root saves never carry the shell advisory");
 	}
 	{

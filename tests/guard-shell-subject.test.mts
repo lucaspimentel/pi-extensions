@@ -12,7 +12,7 @@ function marker(source: string): string {
 }
 
 function policy(rules: { allow?: string[]; deny?: string[]; ask?: string[] } = {}, profile: PolicyState["profile"] = "default"): PolicyState {
-	return { profile, config: mergeConfig({ hostBash: rules }, {}, "/work"), cwd: "/work", sandboxMode: "full", workspaceLocked: false, interactive: true };
+	return { profile, config: mergeConfig({ hostBash: rules }, {}, "/work"), cwd: "/work", inherited: false, interactive: true };
 }
 
 test("allow rules match canonical subjects only, not literal source quoting", async () => {

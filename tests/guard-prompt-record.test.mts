@@ -99,7 +99,7 @@ test("refusalOutcomeFor classifies guard refusals, foreign cancellations, and th
 test("buildPromptRecord caps every ledger string and omits absent fields", () => {
 	const long = "x".repeat(500);
 	const record = buildPromptRecord({
-		tool: "host_bash", class: "host-shell", kind: "host-shell", action: "prompt",
+		tool: "bash", class: "host-shell", kind: "host-shell", action: "prompt",
 		subjects: [long], display: long, reason: "widened by the default profile cell",
 		profile: "default", fromCodemode: false, toolCallId: "call_1",
 	}, "allow-once", { dialogMs: -5, rules: [long] });
@@ -117,7 +117,7 @@ test("buildPromptRecord caps every ledger string and omits absent fields", () =>
 
 	// No decision was reached, so there is no action to name.
 	const aborted = buildPromptRecord({
-		tool: "host_bash", class: "host-shell", kind: "host-shell",
+		tool: "bash", class: "host-shell", kind: "host-shell",
 		subjects: [], display: "", reason: "guard: call aborted; nothing saved or executed",
 		profile: "default", fromCodemode: true, toolCallId: "call_2",
 	}, "cancelled");
@@ -130,7 +130,7 @@ test("ledger subjects keep their own bound while dialog text takes the window", 
 	const exact = "y".repeat(PROMPT_RECORD_SUBJECT_LIMIT);
 	const over = "z".repeat(PROMPT_RECORD_SUBJECT_LIMIT + 1000);
 	const base = {
-		tool: "host_bash", class: "host-shell", kind: "host-shell", action: "prompt" as const,
+		tool: "bash", class: "host-shell", kind: "host-shell", action: "prompt" as const,
 		profile: "default", fromCodemode: false, toolCallId: "call_bound",
 	};
 	const record = buildPromptRecord({ ...base, subjects: [exact, over], display: "echo ok", reason: "widened by the default profile cell" }, "allow-once", { root: "/" + "d".repeat(400) });
@@ -257,13 +257,13 @@ test("a hook-level policy deny records one refusal with the decision fields", ()
 	await startSession(h, ctx);
 	// The research profile denies host shell execution outright.
 	await setProfile(h, ctx, "research");
-	const blocked = await toolCall(h, { toolName: "host_bash", toolCallId: "call_deny_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
+	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_deny_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
 	assert.equal(blocked?.block, true);
 	assert.equal(typeof blocked?.reason, "string");
 	assert.equal(h.entries.length, 1);
 	const { customType, data } = h.entries[0]!;
 	assert.equal(customType, GUARD_PROMPT_CUSTOM_TYPE);
-	assert.equal(data.tool, "host_bash");
+	assert.equal(data.tool, "bash");
 	assert.equal(data.class, "host-shell");
 	assert.equal(data.kind, "host-shell");
 	assert.equal(data.action, "deny");
@@ -286,7 +286,7 @@ test("a nested call records fromCodemode, still exactly once", () => withTempHom
 	await startSession(h, ctx);
 	await setProfile(h, ctx, "research");
 	const blocked = await toolCall(h, {
-		toolName: "host_bash", toolCallId: "call_nested_2/1", parentToolCallId: "call_nested_2",
+		toolName: "bash", toolCallId: "call_nested_2/1", parentToolCallId: "call_nested_2",
 		input: { command: "touch /var/tmp/guard-record-probe" },
 	}, ctx);
 	assert.equal(blocked?.block, true);
@@ -334,11 +334,11 @@ test("an executor prompt records its answer, then the denial throws", () => with
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"), { select: ["Deny once"] });
 	await startSession(h, ctx);
-	const tool = h.registeredTools.get("host_bash")!;
+	const tool = h.registeredTools.get("bash")!;
 	await assert.rejects(() => tool.execute("call_exec_1", { command: "touch /var/tmp/guard-record-probe" }, undefined, undefined, ctx), /execution denied/);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
-	assert.equal(data.tool, "host_bash");
+	assert.equal(data.tool, "bash");
 	assert.equal(data.action, "prompt");
 	assert.equal(data.outcome, "deny-once");
 	assert.equal(data.toolCallId, "call_exec_1");
@@ -352,7 +352,7 @@ test("an aborted call records a cancellation, with no decision to name", () => w
 	await startSession(h, ctx);
 	const controller = new AbortController();
 	controller.abort();
-	const tool = h.registeredTools.get("host_bash")!;
+	const tool = h.registeredTools.get("bash")!;
 	await assert.rejects(() => tool.execute("call_abort_1", { command: "touch /var/tmp/guard-record-probe" }, controller.signal, undefined, ctx), /aborted/);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
@@ -366,13 +366,13 @@ test("a fail-closed block records an error and keeps its reason", () => withTemp
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
 	// No session_start: policyFor throws and the hook fails closed.
-	const blocked = await toolCall(h, { toolName: "host_bash", toolCallId: "call_closed_1", input: { command: "ls" } }, ctx);
+	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_closed_1", input: { command: "ls" } }, ctx);
 	assert.equal(blocked?.block, true);
 	assert.match(String(blocked?.reason), /failed closed/);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
 	assert.equal(data.outcome, "error");
-	assert.equal(data.tool, "host_bash");
+	assert.equal(data.tool, "bash");
 	// The call cannot be mapped before the session exists, so the classification
 	// fields stay unknown; the tool name is still the truth that matters.
 	assert.equal(data.class, "unknown");
@@ -433,8 +433,8 @@ test("a failed write warns once per session and never changes enforcement", () =
 	await startSession(h, ctx);
 	await setProfile(h, ctx, "research");
 	h.appendEntryThrows = true;
-	const first = await toolCall(h, { toolName: "host_bash", toolCallId: "call_warn_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
-	const second = await toolCall(h, { toolName: "host_bash", toolCallId: "call_warn_2", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
+	const first = await toolCall(h, { toolName: "bash", toolCallId: "call_warn_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
+	const second = await toolCall(h, { toolName: "bash", toolCallId: "call_warn_2", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
 	assert.equal(first?.block, true, "the block still happens");
 	assert.equal(second?.block, true);
 	assert.equal(typeof second?.reason, "string", "the block reason is unchanged");

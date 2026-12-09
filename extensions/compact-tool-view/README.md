@@ -87,7 +87,7 @@ gist is collapsed-only; expanded and streaming views render the call unmodified
 and delegate the result to the base renderer, or to a synthesized fallback body
 when the base has none.
 
-`host_bash`, `ffgrep`, and `fffind` are deliberate overrides of renderers those
+Guard's `bash`, `ffgrep`, and `fffind` are deliberate overrides of renderers those
 extensions register, and `codemode` is a deliberate collapsed-only override of
 pi's own codemode renderer.
 

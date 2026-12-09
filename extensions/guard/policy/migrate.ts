@@ -35,9 +35,8 @@ import { loadProjectConfigRaw, loadUserConfigRaw } from "./config.ts";
 
 /**
  * Command prefixes whose allow rules look like project-code runners: running
- * them executes project code on the host, which is exactly what guard's
- * sandbox removes the need for. Copied to HostBash anyway, but LISTED for a
- * manual purge.
+ * them executes project code on the host. Copied to HostBash anyway, but
+ * LISTED for a manual purge.
  */
 const SUSPECTED_RUNNER_PREFIXES = [
 	"cargo", "dotnet", "pytest", "python -m pytest", "make", "npm run", "npm install", "npm ci",
@@ -316,7 +315,7 @@ function migrateScope(
 function countChanges(existing: GuardConfig, patch: GuardConfig): number {
 	let changes = 0;
 	const listKeys: readonly (keyof GuardConfig)[] = [
-		"protectedPaths", "maskPatterns", "maskExceptions", "discoveryPruneNames", "webFetchAllow",
+		"protectedPaths", "maskPatterns", "maskExceptions", "webFetchAllow",
 		"readRoots", "writeRoots",
 		"classifierEnvironment", "classifierAllow", "classifierSoftDeny", "classifierHardDeny",
 	];
@@ -365,9 +364,6 @@ export function computeMigration(home: string = homedir(), cwd: string = process
 	const project = migrateScope(projectSrc, loadProjectConfigRaw(cwd), "project");
 
 	const lines: string[] = [];
-	if (![...stringList(userSrc.cfg.allow), ...stringList(projectSrc.cfg.allow)].some((rule) => rule.trim().toLowerCase() === "host_bash")) {
-		lines.push('Coexistence reminder: manually add the bare "host_bash" allow entry to pi-tool-permissions.json so guard owns its prompts. Guard never writes the legacy config.');
-	}
 	for (const [label, scope, target] of [
 		["user", user, "~/.pi/agent/guard.json"],
 		["project", project, ".pi/guard.local.json"],
@@ -380,7 +376,7 @@ export function computeMigration(home: string = homedir(), cwd: string = process
 		lines.push(`${label}: ${scope.sourcePath} -> ${target}`);
 		lines.push(`  ${converted} rule(s)/setting(s) converted; ${scope.changes} would be added to the existing guard.json`);
 		if (scope.suspectedRunners.length > 0) {
-			lines.push("  suspected project-code runners (copied, but purge manually; sandboxed bash removes the need for them):");
+			lines.push("  suspected project-code runners (copied, but purge manually):");
 			for (const r of scope.suspectedRunners) lines.push(`    - ${r}`);
 		}
 		if (scope.dropped.length > 0) {

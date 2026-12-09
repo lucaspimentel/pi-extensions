@@ -80,7 +80,7 @@ test("audit exposes per-rule losses hidden by tier authorization", async () => {
 	assert.deepEqual(coverageDelta(before, after), { lost: ["allow:0"], gained: ["allow:1"] });
 	assert.deepEqual(before, [{ key: "allow:0", subjects: ['echo "arg"'] }]);
 	assert.deepEqual(after, [{ key: "allow:1", subjects: ["echo arg"] }]);
-	const policy = { profile: "default", config, cwd: "/work", sandboxMode: "full", workspaceLocked: false, interactive: true } as const;
+	const policy = { profile: "default", config, cwd: "/work", inherited: false, interactive: true } as const;
 	assert.equal(explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis).decision.action, "allow");
 	assert.equal(explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis).decision.matchedRule, undefined);
 });
@@ -169,7 +169,7 @@ test("per-rule coverage agrees with isolated evaluator across redirects and safe
 		for (const slot of ["deny", "ask", "allow"] as const) for (const rule of [...patterns, ...dynamicPatterns]) {
 			const config = mergeConfig({ hostBash: { [slot]: [rule] }, writeRoots: ["/work"] }, {}, "/work");
 			const coverage = ruleCoverage(command, analysis, config, compileRules(config, api), api, true);
-			const policy = { profile: "default", config, cwd: "/work", sandboxMode: "full", workspaceLocked: false, interactive: true } as const;
+			const policy = { profile: "default", config, cwd: "/work", inherited: false, interactive: true } as const;
 			const explanation = explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis);
 			// A multi-step allow can be shadowed by an earlier prompting step in
 			// the aggregate. Inspect each evaluated step as well as the aggregate.

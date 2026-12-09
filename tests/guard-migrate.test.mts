@@ -29,18 +29,6 @@ function test(name: string, fn: () => void | Promise<void>) {
 	tests.push({ name, fn });
 }
 
-test("migration reminds about the manual bare host_bash allow without writing legacy config", () => {
-	const home = makeTempDir("guard-mig-reminder-home-");
-	const cwd = makeTempDir("guard-mig-reminder-cwd-");
-	writeLegacy(home, cwd, { allow: ["Bash(ls *)"] }, {});
-	const legacy = path.join(home, ".pi/agent/pi-tool-permissions.json");
-	const before = fs.readFileSync(legacy, "utf8");
-	assert.match(computeMigration(home, cwd).summary, /manually add the bare "host_bash" allow entry/);
-	assert.equal(fs.readFileSync(legacy, "utf8"), before);
-	writeLegacy(home, cwd, { allow: ["host_bash"] }, {});
-	assert.doesNotMatch(computeMigration(home, cwd).summary, /Coexistence reminder/);
-});
-
 test("migration previews respect existing map entries that save helpers never overwrite", () => {
 	const home = makeTempDir("guard-mig-existing-map-home-");
 	const cwd = makeTempDir("guard-mig-existing-map-cwd-");
@@ -266,19 +254,6 @@ test("migrate with no legacy configs finds nothing and patches nothing", () => {
 	assert.equal(report.user.changes, 0);
 	assert.equal(report.project.changes, 0);
 	assert.match(report.summary, /no legacy pi-tool-permissions config found/);
-});
-
-test("migration leaves discoveryPruneNames in place and re-adding them is idempotent", () => {
-	const home = makeTempDir("guard-mig-discovery-home-");
-	const cwd = makeTempDir("guard-mig-discovery-cwd-");
-	writeLegacy(home, cwd, { allow: ["host_bash"] }, {});
-	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ discoveryPruneNames: ["huge", ".cargo"] }), "utf8");
-	// A legacy source never yields a discovery key; the preview still loads and
-	// the discovery list survives untouched.
-	computeMigration(home, cwd);
-	assert.equal(addToConfigScope("project", { discoveryPruneNames: ["huge", ".cargo"] }, { cwd, home }).added, 0);
-	assert.equal(addToConfigScope("project", { discoveryPruneNames: ["extra"] }, { cwd, home }).added, 1);
-	assert.deepEqual(loadProjectConfigRaw(cwd).discoveryPruneNames, ["huge", ".cargo", "extra"]);
 });
 
 // ── Runner ────────────────────────────────────────────────────────────────────

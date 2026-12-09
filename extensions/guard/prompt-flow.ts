@@ -86,7 +86,7 @@ function notExactNoteFor(text: string, references: readonly string[]): string | 
 }
 
 /** Display names for the tools guard prompts for (OwnedExecutors plus pwsh routing). */
-const TOOL_LABELS: Record<string, string> = { bash: "Bash", host_bash: "Bash", pwsh: "Pwsh", python: "Python", node: "Node" };
+const TOOL_LABELS: Record<string, string> = { bash: "Bash", pwsh: "Pwsh" };
 
 /**
  * The display budget for command text, in characters INCLUDING the marker that
@@ -675,7 +675,7 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 		"Suggested root:",
 		`  ${deps.suggestedRoot}`,
 		"",
-		"Granting discards worker state; code is never replayed",
+		"Nothing is re-run after a grant; re-run the read yourself",
 	].join("\n");
 	const options = [
 		"Grant for session",
@@ -714,7 +714,7 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 				`Confirm read-root save (${scope})?`,
 				`Root: ${parsed.root}`,
 				`Destination: ${deps.destination(scope)}`,
-				"Effect: read-only access to everything under this root; applying it discards worker state; code is never replayed",
+				"Effect: read-only access to everything under this root; nothing is re-run after the save",
 				"Cancelling here grants nothing",
 			].join("\n");
 			const answer2 = await io.select(previewText, ["Confirm", "Edit", "Cancel save"], signal);

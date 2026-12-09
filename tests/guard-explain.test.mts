@@ -27,9 +27,8 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
 		profile: "default",
 		config: makeConfig({}, cwd),
-		sandboxMode: "full",
 		cwd,
-		workspaceLocked: false,
+		inherited: false,
 		interactive: true,
 		...overrides,
 	};
@@ -72,7 +71,7 @@ test("aggregate parity: explain().decision equals decideHostShellCommand and dec
 	for (const profile of ["research", "default", "allow-edits", "auto", "trusted", "yolo", "unrestricted"] as const) {
 		for (const command of PARITY_COMMANDS) {
 			for (const shell of ["host-bash", "pwsh"] as const) {
-				const policy = makePolicy({ profile, workspaceLocked: false });
+				const policy = makePolicy({ profile });
 				const call = shellCall(command, shell);
 				const analysis = analyzeSync(command);
 				const explained = explainHostShellCommand(call, policy, analysis);
@@ -83,7 +82,7 @@ test("aggregate parity: explain().decision equals decideHostShellCommand and dec
 	}
 });
 
-test("aggregate parity under workspace lock and with rules configured", () => {
+test("aggregate parity with rules configured", () => {
 	const config = makeConfig({
 		hostBash: {
 			deny: ["HostBash(rm *)"],
@@ -91,24 +90,14 @@ test("aggregate parity under workspace lock and with rules configured", () => {
 			allow: ["HostBash(echo a)"],
 		},
 	});
-	for (const workspaceLocked of [false, true]) {
-		for (const profile of ["default", "yolo", "unrestricted", "research"] as const) {
-			for (const command of PARITY_COMMANDS) {
-				const policy = makePolicy({ profile, config, workspaceLocked });
-				const call = shellCall(command);
-				const analysis = analyzeSync(command);
-				const explained = explainHostShellCommand(call, policy, analysis);
-				assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `${profile}/locked=${workspaceLocked}: ${command}`);
-				const viaDecide = decide(policy, call, analysis);
-				if (workspaceLocked) {
-					// decide() wraps host-shell calls in its own lock pre-check with a
-					// coarser reason; both must deny.
-					assert.equal(viaDecide.action, "deny", `${profile}/locked: ${command}`);
-					assert.equal(explained.decision.action, "deny", `${profile}/locked: ${command}`);
-				} else {
-					assert.deepEqual(explained.decision, viaDecide, `decide parity: ${profile}: ${command}`);
-				}
-			}
+	for (const profile of ["default", "yolo", "unrestricted", "research"] as const) {
+		for (const command of PARITY_COMMANDS) {
+			const policy = makePolicy({ profile, config });
+			const call = shellCall(command);
+			const analysis = analyzeSync(command);
+			const explained = explainHostShellCommand(call, policy, analysis);
+			assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `${profile}: ${command}`);
+			assert.deepEqual(explained.decision, decide(policy, call, analysis), `decide parity: ${profile}: ${command}`);
 		}
 	}
 });
@@ -275,18 +264,15 @@ test("the analysis carries per-call causes and completeness", () => {
 	assert.equal(complete.calls.length, 2);
 });
 
-test("early-return profiles and workspace lock record an unavailable breakdown with a reason", () => {
-	const locked = explain(shellCall("echo hi"), makePolicy({ workspaceLocked: true }));
-	assert.equal(locked.breakdown.available, false);
-	assert.equal(locked.steps.length, 0);
+test("early-return profiles record an unavailable breakdown with a reason", () => {
 	const research = explain(shellCall("echo hi"), makePolicy({ profile: "research" }));
 	assert.equal(research.breakdown.available, false);
 	const unrestricted = explain(shellCall("echo hi"), makePolicy({ profile: "unrestricted" }));
 	assert.equal(unrestricted.breakdown.available, false);
 });
 
-test("degraded research host_bash takes the read-only tier, with parity and no pwsh tier", () => {
-	const policy = makePolicy({ profile: "research", sandboxMode: "degraded" });
+test("research bash takes the read-only tier, with parity and no pwsh tier", () => {
+	const policy = makePolicy({ profile: "research" });
 	for (const [command, action] of [["ls -la", "allow"], ["ls -la && pwd", "deny"], ["curl example.com", "deny"], ["", "deny"], ["   ", "deny"]] as const) {
 		const call = shellCall(command, "host-bash");
 		const analysis = analyzeSync(command);
@@ -299,15 +285,9 @@ test("degraded research host_bash takes the read-only tier, with parity and no p
 		assert.equal(explained.breakdown.available, false, `${command}: breakdown unavailable`);
 		assert.match(explained.breakdown.reason ?? "", /whole-command read-only-tier check/, `${command}: breakdown explains the tier`);
 	}
-	assert.match(explain(shellCall("ls -la", "host-bash"), policy).decision.reason, / \(degraded research\)$/, "the tier reason is preserved verbatim");
-	// pwsh never acquires the tier, in degraded mode or out of it.
+	assert.match(explain(shellCall("ls -la", "host-bash"), policy).decision.reason, / \(research\)$/, "the tier reason is preserved verbatim");
+	// pwsh never acquires the tier.
 	assert.equal(explain(shellCall("ls -la", "pwsh"), policy).decision.action, "deny");
-	// A real sandbox keeps research absolute.
-	for (const sandboxMode of ["full", "reduced"] as const) {
-		const strict = makePolicy({ profile: "research", sandboxMode });
-		assert.equal(decide(strict, shellCall("ls -la", "host-bash"), analyzeSync("ls -la")).action, "deny", sandboxMode);
-		assert.equal(explain(shellCall("ls -la", "host-bash"), strict).steps.length, 0, sandboxMode);
-	}
 });
 
 test("single commands with comment collapsing project the effective command", () => {

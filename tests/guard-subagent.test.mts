@@ -35,7 +35,7 @@ import {
 	setProfile,
 	toPolicyState,
 } from "../extensions/guard/policy/state.ts";
-import { bashWorkspaceMode, childWriteDeniesWorkspace } from "../extensions/guard/policy/decision.ts";
+import { childWriteDeniesWorkspace } from "../extensions/guard/policy/decision.ts";
 import guardExtension from "../extensions/guard/index.ts";
 import {
 	CHILD_CONTRACT_ACK,
@@ -466,10 +466,10 @@ function makeConfig() {
 
 test("every inherited profile initializes the child and restricts changes to itself plus research", () => {
 	for (const inherited of ALL_PROFILES) {
-		const state = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true, inherited: { profile: inherited } });
+		const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: inherited } });
 		assert.equal(state.profile, inherited, `child starts in ${inherited}`);
 		for (const requested of ALL_PROFILES) {
-			const fresh = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true, inherited: { profile: inherited } });
+			const fresh = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: inherited } });
 			const result = setProfile(fresh, requested);
 			const expectOk = requested === inherited || requested === "research";
 			assert.equal(result.ok, expectOk, `${inherited} -> ${requested}: ${result.ok ? "allowed" : result.notice}`);
@@ -483,7 +483,7 @@ test("every inherited profile initializes the child and restricts changes to its
 
 test("cycling inside a child only proceeds when the next profile is allowed", () => {
 	for (const inherited of ALL_PROFILES) {
-		const state = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true, inherited: { profile: inherited } });
+		const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: inherited } });
 		const next = nextProfile(inherited);
 		const result = cycleProfile(state);
 		const expectOk = next === inherited || next === "research";
@@ -499,7 +499,7 @@ test("cycling inside a child only proceeds when the next profile is allowed", ()
 });
 
 test("an invalid inheritance blocks the session instead of initializing a default runtime", () => {
-	const state = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true, inherited: { error: "invalid JSON" } });
+	const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { error: "invalid JSON" } });
 	assert.equal(state.profile, "default", "blocked state keeps an inert profile value");
 	for (const requested of ALL_PROFILES) {
 		const result = setProfile(state, requested);
@@ -511,42 +511,37 @@ test("an invalid inheritance blocks the session instead of initializing a defaul
 });
 
 test("footer and list surface inheritance without changing ordinary sessions", () => {
-	const ordinary = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true });
-	assert.equal(footerLabel(ordinary), "", "ordinary default session with no sandbox detection is blank");
-	const child = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true, inherited: { profile: "trusted" } });
+	const ordinary = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
+	assert.equal(footerLabel(ordinary), "", "ordinary default session is blank");
+	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: "trusted" } });
 	assert.match(footerLabel(child), /inherited trusted/);
 });
 
-test("the child flag rides toPolicyState so a default child's bash workspace is read-only", () => {
+test("the child flag rides toPolicyState so a default child's denied write is a real barrier", () => {
 	// The subagent child runs with -p, so hasUI is false; this is the path that
-	// makes a denied child write a real barrier (bashWorkspaceMode keyed on
-	// childWriteDeniesWorkspace).
-	const ordinary = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true });
+	// makes the child write-denial reason apply (childWriteDeniesWorkspace).
+	const ordinary = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
 	const ordinaryPolicy = toPolicyState(ordinary, makeConfig(), "/w", true);
 	assert.equal(ordinaryPolicy.inherited, false);
 	assert.equal(childWriteDeniesWorkspace(ordinaryPolicy), false);
-	assert.equal(bashWorkspaceMode(ordinaryPolicy), "rw", "an interactive parent keeps its writable workspace");
 
-	const child = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: false, inherited: { profile: "default" } });
+	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "default" } });
 	const childPolicy = toPolicyState(child, makeConfig(), "/w", false);
 	assert.equal(childPolicy.inherited, true);
 	assert.equal(childPolicy.interactive, false);
 	assert.equal(childWriteDeniesWorkspace(childPolicy), true);
-	assert.equal(bashWorkspaceMode(childPolicy), "ro", "a default child's bash workspace is read-only");
 
 	// Only the denied rung is converted: an allow-edits child still writes in-root.
-	const editable = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: false, inherited: { profile: "allow-edits" } });
-	assert.equal(bashWorkspaceMode(toPolicyState(editable, makeConfig(), "/w", false)), "rw");
+	const editable = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "allow-edits" } });
+	assert.equal(childWriteDeniesWorkspace(toPolicyState(editable, makeConfig(), "/w", false)), false);
 
-	// The rule is a pure function of the inherited flag, so it survives the two
-	// moves a child may make: research (already an overlay) and back to default.
-	const childBashMode = () => bashWorkspaceMode(toPolicyState(child, makeConfig(), "/w", false));
+	// The rule is a pure function of the inherited flag and the profile cell, so
+	// it survives the two moves a child may make: research and back to default.
+	const childDenied = () => childWriteDeniesWorkspace(toPolicyState(child, makeConfig(), "/w", false));
 	assert.equal(setProfile(child, "research").ok, true);
-	// This fixture has no sandbox detection, so research's overlay degrades to ro
-	// (the point is that no profile move can widen a child's workspace).
-	assert.equal(childBashMode(), "ro");
+	assert.equal(childDenied(), false, "research denies writes on its own cell");
 	assert.equal(setProfile(child, "default").ok, true);
-	assert.equal(childBashMode(), "ro", "the denial is restored after the child moves back to default");
+	assert.equal(childDenied(), true, "the denial is restored after the child moves back to default");
 });
 
 // ── C. Guard extension: commands, responders, lifecycle ──────────────────────
@@ -735,7 +730,7 @@ test("invalid inheritance blocks the guard instead of initializing a runtime", a
 			await h.commandHandlers.get("guard")!("list", ctx);
 			assert.match(h.notifications.join("\n"), /INVALID/);
 			// Owned executors fail closed without a runtime.
-			await assert.rejects(h.registeredTools.get("host_bash")!.execute("id", { command: "echo hi" }, undefined, undefined, ctx), /failed closed|not initialized/);
+			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo hi" }, undefined, undefined, ctx), /failed closed|not initialized/);
 			// Reload refuses instead of throwing through the handler.
 			h.notifications.length = 0;
 			await h.commandHandlers.get("guard")!("reload", ctx);
@@ -747,7 +742,7 @@ test("invalid inheritance blocks the guard instead of initializing a runtime", a
 	});
 });
 
-test("a child in research keeps sandboxed work usable and denies host shells headlessly", async () => {
+test("a child in research runs read-only-tier bash and denies everything else headlessly", async () => {
 	await withTempHome(async () => {
 		await withInheritanceEnv(serializeInheritance("research", "n-7"), async () => {
 			const h = makeGuardHarness();
@@ -758,24 +753,12 @@ test("a child in research keeps sandboxed work usable and denies host shells hea
 				dialogs++;
 				return options[0];
 			};
-			// Host shells deny in research without any dialog. Degraded mode is the
-			// one exception: research host_bash there is judged by the read-only
-			// tier, so only a command the tier cannot prove is denied.
-			const detection = await import("../extensions/guard/sandbox/detect.ts");
-			const degraded = detection.detectSandboxMode().mode === "degraded";
-			if (degraded) {
-				await assert.rejects(h.registeredTools.get("host_bash")!.execute("id", { command: "echo a && echo b" }, undefined, undefined, ctx), /degraded research/);
-			} else {
-				await assert.rejects(h.registeredTools.get("host_bash")!.execute("id", { command: "echo blocked" }, undefined, undefined, ctx), /denied|research/);
-			}
+			// Research judges bash by the read-only tier: a compound is not provable
+			// and is denied without any dialog.
+			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo a && echo b" }, undefined, undefined, ctx), /research/);
 			assert.equal(dialogs, 0, "no dialog is opened in a headless child");
-			// Sandboxed bash stays allowed in research (full mode only).
-			if (!degraded) {
-				const result = await h.registeredTools.get("bash")!.execute("id", { command: "echo usable" }, undefined, undefined, ctx);
-				assert.match(String(result.content?.[0]?.text ?? ""), /usable/);
-			} else {
-				console.log("  SKIP sandboxed-bash-in-research: degraded sandbox");
-			}
+			const result = await h.registeredTools.get("bash")!.execute("id", { command: "echo usable" }, undefined, undefined, ctx);
+			assert.match(String(result.content?.[0]?.text ?? ""), /usable/);
 		});
 	});
 });
@@ -1091,28 +1074,6 @@ test("a failing chain step stops the chain and spawns no later step", async () =
 		assert.equal(sub.spawns.length, 1, "the chain stopped after the failed step");
 		assert.equal(result.isError, true);
 		assert.match(result.content.map((c) => c.text ?? "").join("\n"), /Chain stopped at step 1/);
-	});
-});
-
-test("a workspace-locked guard refuses dispatch", async () => {
-	await withTempHome(async () => {
-		await withInheritanceEnv(undefined, async () => {
-			const sandboxDetection = await import("../extensions/guard/sandbox/detect.ts");
-			if (sandboxDetection.detectSandboxMode().mode === "degraded") {
-				console.log("  SKIP workspace-lock dispatch refusal: degraded sandbox");
-				return;
-			}
-			const h = makeGuardHarness();
-			const cwd = makeTempDir("guard-sub-lock-");
-			fs.mkdirSync(path.join(cwd, ".pi"));
-			fs.writeFileSync(path.join(cwd, ".pi", "guard.local.json"), JSON.stringify({ protectedPaths: ["../invalid-protection"] }));
-			await startGuardSession(h, cwd);
-			// The failing protected-path snapshot locks the workspace.
-			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo safe" }, undefined, undefined, guardCtx(h, cwd)), /protectedPaths/);
-			const locked = snapshotQuery(h, cwd);
-			assert.equal(locked.ok, false);
-			assert.match(locked.ok ? "" : locked.reason, /locked/);
-		});
 	});
 });
 
@@ -1434,7 +1395,7 @@ const RESEARCHER_TOOLS = [
 	"memory_status",
 ];
 // Tools that execute or mutate; a read-only agent must not declare any of them.
-const MUTATION_TOOLS = ["bash", "write", "edit", "fs_manage", "subagent", "python", "node"];
+const MUTATION_TOOLS = ["bash", "write", "edit", "fs_manage", "subagent"];
 
 /**
  * Isolate agent discovery from the machine's real user/project agents: point

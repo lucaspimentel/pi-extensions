@@ -28,7 +28,6 @@ export type ActiveMode = Exclude<Mode, "stock">;
 export const DEFAULT_MODES: Record<string, Mode> = {
 	read: "gist",
 	bash: "gist",
-	host_bash: "gist",
 	powershell: "gist",
 	edit: "gist",
 	grep: "gist",

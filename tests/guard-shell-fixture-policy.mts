@@ -43,7 +43,7 @@ export async function observeFixture(row: Pick<Fixture, "command" | "profile" | 
 	const { expand, config, replacements } = fixtureContext(root);
 	const command = expand(row.command);
 	const analysis = row.shell === "host-bash" ? await analyzeHostCommand(command) : null;
-	const policy: PolicyState = { profile: row.profile, config, cwd: config.cwd, sandboxMode: "full", interactive: true, workspaceLocked: false };
+	const policy: PolicyState = { profile: row.profile, config, cwd: config.cwd, interactive: true, inherited: false };
 	const explanation = explainHostShellCommand({ kind: "host-shell", shell: row.shell, command }, policy, analysis);
 	const shrink = (s: string | undefined) => s === undefined ? null : Object.entries(replacements).reduce((text, [key, value]) => text.replaceAll(value, key), s);
 	return {

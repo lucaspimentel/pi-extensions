@@ -1,5 +1,7 @@
 # Guard Gondolin backend: a macOS VM sandbox for `bash`
 
+Status: **retired and archived (2026-12-08).** The Gondolin backend and all Guard sandbox code were removed; Guard now relies on an external OS sandbox (pi-yolo) and gates the host bash tool by policy. Kept for history only.
+
 Status: **phase 1 (opt-in `bash`) implemented and merged** (`4c7c91d`, PR #14,
 2026-12-01), and **workstream 1 (the writable per-call workspace copy)
 implemented 2026-12-02**, so the "Phase 1" sections below describe the backend

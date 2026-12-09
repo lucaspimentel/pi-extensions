@@ -13,7 +13,7 @@ export { isNoopCd };
 /**
  * Bash subcommand names that are read-only and never touch the filesystem
  * meaningfully; safe to auto-allow regardless of arguments. The host tier
- * (host_bash and pwsh) additionally vetoes `env`/`printenv` before consulting
+ * (bash and pwsh) additionally vetoes `env`/`printenv` before consulting
  * these lists; see hostTierVetoReason in decision.ts.
  *
  * `command` is deliberately absent: it EXECUTES its arguments (`command

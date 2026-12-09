@@ -3,7 +3,7 @@
  * tests (previously duplicated between index.ts and the test helper, which
  * disagreed). A path is protected when either holds:
  *   - its first component relative to cwd is in PROTECTED_TOP_LEVEL (from
- *     sandbox/spec.ts) or in guard.json `protectedPaths`, or
+ *     policy/names.ts) or in guard.json `protectedPaths`, or
  *   - any deeper component is in PROTECTED_NESTED_NAMES (nested repos,
  *     submodules, instruction files, direnv scripts).
  * The whole .git tree is protected: ".git" is both a top-level name and a
@@ -15,7 +15,7 @@
 import {
 	PROTECTED_NESTED_NAMES,
 	PROTECTED_TOP_LEVEL,
-} from "../sandbox/spec.ts";
+} from "./names.ts";
 import { normalizeMatchPath } from "./paths.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
 

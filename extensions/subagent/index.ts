@@ -1135,8 +1135,7 @@ async function runSingleAgent(
 			}
 			args.push("--extension", bootstrapPath);
 			// Only the profile is inherited. The child loads its own guard
-			// configuration for its cwd; parent rules, masks, roots, grants, locks,
-			// scratch, and workers are never copied. Overriding the key also
+			// configuration for its cwd; parent rules, masks, roots, grants are never copied. Overriding the key also
 			// replaces stale ambient inheritance so nested dispatch reflects the
 			// current effective profile.
 			childEnv = { ...process.env, [INHERIT_ENV]: serializeInheritance(snapshot.profile, randomUUID()) };

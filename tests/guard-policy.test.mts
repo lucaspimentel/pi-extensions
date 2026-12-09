@@ -4,8 +4,7 @@
 // classifier wrapper, guard.json loading and merging, and session state.
 // Classification lives in tests/guard-classes.test.mts, migration and the
 // save helpers in tests/guard-migrate.test.mts, and the extension harness in
-// tests/guard-harness.test.mts. Real sandbox behavior is covered by
-// tests/guard-sandbox-integration.test.mts.
+// tests/guard-harness.test.mts.
 //
 // Run: node --test tests/guard-policy.test.mts
 import assert from "node:assert/strict";
@@ -25,16 +24,12 @@ import {
 	saveProjectConfig,
 	projectConfigPath,
 	userConfigPath,
-	discoveryCollisionWarnings,
-	discoveryNoticeText,
-	discoveryWeakeningSignature,
 	type GuardConfig,
 } from "../extensions/guard/policy/config.ts";
-import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS } from "../extensions/guard/sandbox/spec.ts";
+import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, nameMatchesPattern } from "../extensions/guard/policy/names.ts";
 import {
 	decide as decidePolicy,
 	decideHostShellCommand as decideHostShellCommandPolicy,
-	effectiveWorkspaceMode,
 	isExfilCapableFetch,
 	maskArgumentVeto,
 	qualifyingSwitchRungs as qualifyingSwitchRungsPolicy,
@@ -56,20 +51,17 @@ import {
 	writeEditCell,
 	exfilRemoteReadCell,
 	remoteWriteCell,
-	workspaceModeForProfile,
 	PROFILE_LADDER,
 	type Profile,
 } from "../extensions/guard/policy/profiles.ts";
 import { makeIsProtectedPath } from "../extensions/guard/policy/protected.ts";
 import { hasTopLevelFileRedirect } from "../extensions/guard/policy/bashtier.ts";
 import {
-	ackWorkspaceLock,
 	cycleProfile,
 	createSessionState,
 	footerLabel,
 	mapToolCallToGuardCall,
 	setProfile,
-	lockWorkspace,
 } from "../extensions/guard/policy/state.ts";
 import { classifierCacheKey, classifyAction, parseClassifierResponse, verdictToGuardAction } from "../extensions/guard/policy/classifier.ts";
 
@@ -91,10 +83,9 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
 		profile: "default",
 		config: makeConfig({}, cwd),
-		sandboxMode: "full",
 		cwd,
-		workspaceLocked: false,
 		interactive: true,
+		inherited: false,
 		...overrides,
 	};
 }
@@ -124,36 +115,12 @@ function test(name: string, fn: () => void | Promise<void>) {
 	tests.push({ name, fn });
 }
 
-test("raw bash is sandbox-only; host_bash honors deny/ask while unrestricted ignores rules", () => {
+test("bash honors deny/ask rules in yolo while unrestricted ignores rules", () => {
 	const config = makeConfig({ hostBash: { deny: ["HostBash(rm *)"], ask: ["HostBash(git push *)"] } });
 	for (const [command, expected] of [["rm x", "deny"], ["git push", "prompt"]]) {
 		const hostShell: GuardCall = { kind: "host-shell", shell: "host-bash", command };
 		assert.equal(decide(makePolicy({ profile: "yolo", config }), hostShell).action, expected);
 		assert.equal(decide(makePolicy({ profile: "unrestricted", config }), hostShell).action, "allow");
-		// Neither raw profile can reach host execution by naming bash, so a rule
-		// cannot be dodged with the other tool either.
-		const sandboxed: GuardCall = { kind: "sandboxed-exec", tool: "bash", command };
-		assert.equal(decide(makePolicy({ profile: "yolo", config }), sandboxed).action, "deny");
-		assert.equal(decide(makePolicy({ profile: "unrestricted", config }), sandboxed).action, "deny");
-	}
-});
-
-test("bash is sandbox-only: the unlocked raw profiles and degraded mode deny it by name", () => {
-	for (const [profile, reason] of [
-		["yolo", "bash is sandbox-only; in yolo it would run on the host: use host_bash (same permissions here) instead"],
-		["unrestricted", "bash is sandbox-only; in unrestricted it would run on the host: use host_bash (same permissions here) instead"],
-	] as const) {
-		const d = decide(makePolicy({ profile }), { kind: "sandboxed-exec", tool: "bash", command: "ls" });
-		assert.equal(d.action, "deny", profile);
-		assert.equal(d.reason, reason, profile);
-	}
-	// Degraded mode has no sandbox at all, so every profile gets the degraded
-	// reason, research included: there bash is replaced by the tier-checked
-	// host_bash rather than running on the host itself.
-	for (const profile of ALL_PROFILES) {
-		const d = decide(makePolicy({ profile, sandboxMode: "degraded" }), { kind: "sandboxed-exec", tool: "bash", command: "ls" });
-		assert.equal(d.action, "deny", profile);
-		assert.equal(d.reason, "bash is sandbox-only and this host has no sandbox (degraded mode): use host_bash instead", profile);
 	}
 });
 
@@ -224,55 +191,6 @@ test("the pwsh cell governs an unruled whole-command step", () => {
 	}
 });
 
-test("reduced bash preserves rw outside research; workspace locks always force ro", () => {
-	for (const profile of ["default", "auto", "trusted"] as const) {
-		assert.equal(effectiveWorkspaceMode(makePolicy({ profile, sandboxMode: "reduced" })), "rw");
-	}
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "research", sandboxMode: "reduced" })), "ro");
-});
-
-test("workspace locks deny every host/raw route and force ro even in unrestricted", () => {
-	for (const profile of ALL_PROFILES) {
-		const policy = makePolicy({ profile, workspaceLocked: true });
-		assert.equal(effectiveWorkspaceMode(policy), "ro");
-		assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "ls" }).action, "deny");
-		assert.equal(decide({ ...policy, sandboxMode: "degraded" }, { kind: "sandboxed-exec", tool: "bash", command: "ls" }).action, "deny");
-		// Degraded research is the one host_bash exception; the lock outranks it.
-		const lockedDegraded = decide({ ...policy, sandboxMode: "degraded" }, { kind: "host-shell", shell: "host-bash", command: "ls" });
-		assert.equal(lockedDegraded.action, "deny");
-		assert.match(lockedDegraded.reason, /workspace locked/);
-	}
-});
-
-test("a locked raw profile keeps read-only sandboxed bash and denies the host shell", () => {
-	for (const profile of ["yolo", "unrestricted"] as const) {
-		for (const sandboxMode of ["full", "reduced"] as const) {
-			const policy = makePolicy({ profile, sandboxMode, workspaceLocked: true });
-			assert.equal(effectiveWorkspaceMode(policy), "ro");
-			assert.equal(
-				decide(policy, { kind: "sandboxed-exec", tool: "bash", command: "ls" }).action,
-				"allow",
-				`${profile}/${sandboxMode}: a locked session falls back into the read-only sandbox, never onto the host`,
-			);
-			assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "ls" }).action, "deny");
-		}
-	}
-});
-
-test("the workspace lock also blocks write/edit in every profile, path-carrying or not", () => {
-	for (const profile of ALL_PROFILES) {
-		const policy = makePolicy({ profile, workspaceLocked: true });
-		const d = decide(policy, { kind: "local-write", tool: "edit", path: "/home/user/proj/src/a.ts" });
-		assert.equal(d.action, "deny", profile);
-		assert.match(d.reason, /workspace locked|denied in research/);
-		if (profile !== "research") {
-			assert.equal(decide(policy, { kind: "local-write", tool: "memory_write" }).action, "deny", `${profile}: pathless`);
-		}
-	}
-	// Unlocked pathless writes keep their cell outside research.
-	assert.equal(decide(makePolicy({ profile: "allow-edits" }), { kind: "local-write", tool: "memory_write" }).action, "allow");
-});
-
 // ── Profile ladder ────────────────────────────────────────────────────────────
 
 test("profile ladder cycles and wraps; unrestricted is excluded", () => {
@@ -304,7 +222,6 @@ test("profile cells match the design table", () => {
 	assert.deepEqual(ALL_PROFILES.map(protectedPathCell), ["deny", "prompt", "prompt", "prompt", "prompt", "allow", "allow"]);
 	assert.deepEqual(ALL_PROFILES.map(exfilRemoteReadCell), ["prompt", "prompt", "prompt", "classify", "allow", "allow", "allow"]);
 	assert.deepEqual(ALL_PROFILES.map(remoteWriteCell), ["deny", "prompt", "prompt", "classify", "allow", "allow", "allow"]);
-	assert.deepEqual(ALL_PROFILES.map(workspaceModeForProfile), ["overlay", "rw", "rw", "rw", "rw", "none", "none"]);
 	assert.deepEqual(
 		ALL_PROFILES.map((p) => writeEditCell(p)),
 		["deny", "prompt", "roots", "classify", "allow", "allow", "allow"],
@@ -542,63 +459,29 @@ test("other remote reads are always allowed; remote writes follow their cell; me
 	}
 });
 
-test("sandboxed exec is allowed with a sandbox; the raw profiles deny bash instead of routing it", () => {
-	// Every profile that actually gets the kernel sandbox runs sandboxed bash
-	// ungated. yolo/unrestricted are excluded: they have no sandbox, and their
-	// bash calls are denied by the sandbox-only rule above.
-	for (const profile of ["research", "default", "allow-edits", "auto", "trusted"] as const) {
-		const d = decide(makePolicy({ profile }), { kind: "sandboxed-exec", tool: "bash", command: "cargo build --release" });
-		assert.equal(d.action, "allow", `${profile}: sandboxed bash must never be gated`);
-	}
-	const python = decide(makePolicy({ profile: "research" }), { kind: "sandboxed-exec", tool: "python", command: undefined });
-	assert.equal(python.action, "allow");
-});
-
-test("workers stay raw in the unlocked raw profiles and unavailable in degraded mode", () => {
-	for (const profile of ["yolo", "unrestricted"] as const) {
-		for (const tool of ["python", "node"] as const) {
-			const d = decide(makePolicy({ profile }), { kind: "sandboxed-exec", tool, command: undefined });
-			assert.equal(d.action, "allow", `${profile}/${tool}`);
-			assert.match(d.reason, /no sandbox or resource limits/, `${profile}/${tool}`);
-		}
-	}
-	for (const profile of ALL_PROFILES) {
-		for (const tool of ["python", "node"] as const) {
-			const d = decide(makePolicy({ profile, sandboxMode: "degraded" }), { kind: "sandboxed-exec", tool, command: undefined });
-			assert.equal(d.action, "deny", `${profile}/${tool}`);
-			assert.equal(d.reason, "persistent workers unavailable in degraded mode", `${profile}/${tool}`);
-		}
-	}
-});
-
-test("effective workspace mode: overlay degrades to ro without a full sandbox; yolo/unrestricted are none", () => {
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "research", sandboxMode: "full" })), "overlay");
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "research", sandboxMode: "reduced" })), "ro");
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "research", sandboxMode: "degraded" })), "ro");
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "default", sandboxMode: "degraded" })), "rw");
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "yolo", sandboxMode: "full" })), "none");
-	assert.equal(effectiveWorkspaceMode(makePolicy({ profile: "unrestricted", sandboxMode: "full" })), "none");
-});
-
 // ── Host shell: precedence ────────────────────────────────────────────────────
 
-test("research is absolute: matching allow and ask rules still deny", () => {
+test("research denies a redirect into a configured write root", () => {
+	const policy = makePolicy({ profile: "research", config: makeConfig({ writeRoots: ["/tmp/scratch"] }) });
+	assert.notEqual(decide(policy, { kind: "host-shell", shell: "host-bash", command: "ls > /tmp/scratch/out" }).action, "allow");
+});
+
+test("research ignores rules: matching allow and ask rules never widen it", () => {
 	const policy = makePolicy({
 		profile: "research",
-		config: makeConfig({ hostBash: { allow: ["HostBash(git status*)", "HostBash(gh pr view *)"], ask: ["HostBash(git push*)"] } }),
+		config: makeConfig({ hostBash: { allow: ["HostBash(git commit*)", "HostBash(gh pr view *)"], ask: ["HostBash(git push*)"] } }),
 	});
-	assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "git status" }).action, "deny");
+	assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "git commit -m x" }).action, "deny");
 	assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "gh pr view 12" }).action, "deny");
 	assert.equal(decide(policy, { kind: "host-shell", shell: "host-bash", command: "git push origin" }).action, "deny");
 	// pwsh likewise.
 	assert.equal(decide(policy, { kind: "host-shell", shell: "pwsh", command: "Get-Process" }).action, "deny");
 });
 
-test("degraded research allows only read-only-tier commands through host_bash, even with an allow rule", () => {
+test("research allows only read-only-tier bash commands, even with an allow rule", () => {
 	const policy = makePolicy({
 		profile: "research",
-		sandboxMode: "degraded",
-		config: makeConfig({ hostBash: { allow: ["HostBash(git push*)"] } }),
+		config: makeConfig({ hostBash: { allow: ["HostBash(git push*)", "HostBash(touch *)"] } }),
 	});
 	const hostShell = (command: string) => decide(policy, { kind: "host-shell", shell: "host-bash", command });
 	assert.equal(
@@ -609,29 +492,32 @@ test("degraded research allows only read-only-tier commands through host_bash, e
 	assert.equal(
 		hostShell("ls -la && pwd").action,
 		"deny",
-		"compounds are not tier-proven in degraded research (active-construct screen; previously the `&&` slipped through as a cwd-relative path token)",
+		"compounds are not tier-proven in research (active-construct screen; previously the `&&` slipped through as a cwd-relative path token)",
 	);
 	assert.equal(
 		hostShell("git push origin").action,
 		"deny",
-		"allow rules never widen the degraded research set",
+		"allow rules never widen the research set",
 	);
+	assert.equal(hostShell("ls").action, "allow");
+	const touch = hostShell("touch x");
+	assert.equal(touch.action, "deny");
+	assert.equal(touch.reason, "research: only read-only-tier commands run");
 	assert.equal(hostShell("curl example.com").action, "deny");
 	assert.equal(
 		hostShell("cat .env").action,
 		"deny",
 		"masked file argument is not proven read-only",
 	);
-	assert.match(hostShell("ls -la").reason, / \(degraded research\)$/, "the tier reason is preserved verbatim");
+	assert.match(hostShell("ls -la").reason, / \(research\)$/, "the tier reason is preserved verbatim");
 	// Nothing to prove read-only.
 	for (const command of ["", "   "]) {
 		assert.equal(hostShell(command).action, "deny");
-		assert.equal(hostShell(command).reason, "degraded research: no command to prove read-only");
+		assert.equal(hostShell(command).reason, "research: no command to prove read-only");
 	}
 	// research ignores rules entirely, deny and ask included.
 	const ruled = makePolicy({
 		profile: "research",
-		sandboxMode: "degraded",
 		config: makeConfig({ hostBash: { deny: ["HostBash(ls *)"], ask: ["HostBash(ls *)"] } }),
 	});
 	assert.equal(decide(ruled, { kind: "host-shell", shell: "host-bash", command: "ls -la" }).action, "allow");
@@ -688,8 +574,8 @@ test("tightened host tier vetoes: env/printenv, $ expansion, and mask arguments"
 test("host tier fail-closed screen: the five verified bypasses and their variants prompt", () => {
 	// Regression matrix for the 2026-10-20 spike: every command below used to
 	// auto-allow as "read-only host command (tightened tier)". Each must now
-	// prompt on the host tier and deny in degraded research (degraded
-	// execution IS host execution: only tier-proven read-only commands run).
+	// prompt on the host tier and deny in research (only tier-proven
+	// read-only commands run).
 	const bypasses = [
 		"echo `touch probe`", // backtick substitution after a safe-always command
 		"echo <(touch probe)", // process substitution after a safe-always command
@@ -708,11 +594,11 @@ test("host tier fail-closed screen: the five verified bypasses and their variant
 		const decision = decideHost("default", command);
 		assert.equal(decision.action, "prompt", `${command}: ${decision.reason}`);
 		assert.doesNotMatch(decision.reason, /tightened tier/, `${command}: must not tier-allow`);
-		const degraded = decide(
-			makePolicy({ profile: "research", sandboxMode: "degraded" }),
+		const research = decide(
+			makePolicy({ profile: "research" }),
 			{ kind: "host-shell", shell: "host-bash", command },
 		);
-		assert.equal(degraded.action, "deny", `${command}: degraded research must deny`);
+		assert.equal(research.action, "deny", `${command}: research must deny`);
 	}
 	// `command -v git` also prompts: the conservative removal of the wrapper
 	// builtin does not attempt to parse its flag forms. A later narrowly
@@ -842,8 +728,8 @@ test("pi's built-in powershell tool maps to the pwsh shell tier", () => {
 	// research denies.
 	assert.equal(decide(makePolicy({ profile: "trusted" }), mapped.call).action, "allow");
 	assert.equal(decide(makePolicy({ profile: "research" }), mapped.call).action, "deny");
-	// host_bash keeps its own discriminator.
-	const bashMapped = mapToolCallToGuardCall("host_bash", { command: "ls" }, makeConfig());
+	// bash keeps its own discriminator.
+	const bashMapped = mapToolCallToGuardCall("bash", { command: "ls" }, makeConfig());
 	assert.equal(bashMapped.call.kind === "host-shell" && bashMapped.call.shell, "host-bash");
 });
 
@@ -948,30 +834,6 @@ test("compound host commands aggregate to the worst subcommand", () => {
 	assert.equal(ambiguousDeny.action, "deny", "deny rules win even on an ambiguous split");
 });
 
-test("degraded mode: bash is denied everywhere, host_bash takes the host-shell row", () => {
-	// bash never runs on the host any more, so a degraded bash call is denied
-	// by name rather than following the host-shell row.
-	assert.equal(
-		decide(makePolicy({ profile: "default", sandboxMode: "degraded" }), { kind: "sandboxed-exec", tool: "bash", command: "ls" }).action,
-		"deny",
-	);
-	// host_bash carries the row instead: tier/allow-rule first, else the cell.
-	assert.equal(
-		decide(makePolicy({ profile: "default", sandboxMode: "degraded" }), { kind: "host-shell", shell: "host-bash", command: "ls" }).action,
-		"allow",
-		"read-only command: tier-approved even on the host",
-	);
-	assert.equal(
-		decide(makePolicy({ profile: "default", sandboxMode: "degraded" }), { kind: "host-shell", shell: "host-bash", command: "curl example.com" }).action,
-		"prompt",
-	);
-	assert.equal(
-		decide(makePolicy({ profile: "trusted", sandboxMode: "degraded" }), { kind: "host-shell", shell: "host-bash", command: "curl example.com" }).action,
-		"allow",
-		"trusted cell allows",
-	);
-});
-
 // ── Protected-path predicate ─────────────────────────────────────────────────
 
 test("protected-path predicate: top-level, nested, config extras, absolute and relative", () => {
@@ -995,7 +857,7 @@ test("protected-path predicate: top-level, nested, config extras, absolute and r
 
 // ── Classifier resolution ─────────────────────────────────────────────────────
 
-test("resolveDecision maps classifier verdicts; sandboxed exec never classifies", async () => {
+test("resolveDecision maps classifier verdicts and only classifies classify cells", async () => {
 	const calls: GuardCall[] = [];
 	const strategy = async (call: GuardCall) => {
 		calls.push(call);
@@ -1005,8 +867,8 @@ test("resolveDecision maps classifier verdicts; sandboxed exec never classifies"
 	const r1 = await resolveDecision(auto, { kind: "host-shell", shell: "host-bash", command: "git push" }, strategy);
 	assert.equal(r1.action, "allow");
 	assert.equal(calls.length, 1);
-	await resolveDecision(auto, { kind: "sandboxed-exec", tool: "bash", command: "ls" }, strategy);
-	assert.equal(calls.length, 1, "the classifier must never run for sandboxed exec");
+	await resolveDecision(auto, { kind: "host-shell", shell: "host-bash", command: "ls" }, strategy);
+	assert.equal(calls.length, 1, "the classifier must never run for a tier-allowed command");
 	await resolveDecision(auto, { kind: "local-read", tool: "read", path: "/home/user/proj/a.ts" }, strategy);
 	assert.equal(calls.length, 1, "the classifier must never run for allowed cells");
 
@@ -1084,7 +946,6 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 		hostBash: { allow: ["HostBash(x *)"], deny: ["HostBash(danger)"], ask: [] },
 		writeRoots: ["/tmp"],
 		cycleShortcut: "ctrl+alt+g",
-		gondolin: true,
 		toolClasses: { "mcp__slack__*": "remote-read", read: "local-read" },
 	};
 	const project: GuardConfig = {
@@ -1094,7 +955,6 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 		hostBash: { allow: ["HostBash(y *)"] },
 		writeRoots: ["/var/tmp"],
 		cycleShortcut: "ctrl+alt+z",
-		gondolin: false,
 		toolClasses: { read: "remote-read" },
 	};
 	const merged = mergeConfig(user, project, "/w");
@@ -1105,13 +965,13 @@ test("config merge: scalar project-wins, lists union with dedupe, toolClasses pr
 	assert.deepEqual(merged.hostBash.deny, ["HostBash(danger)"]);
 	assert.deepEqual(merged.writeRoots, ["/tmp", "/var/tmp"]);
 	assert.equal(merged.cycleShortcut, "ctrl+alt+z", "scalar keys are project-wins");
-	// The backend switch is user-config only, so a project value never overrides it.
-	assert.equal(merged.gondolin, true, "the backend switch comes from the user config");
-	assert.equal(mergeConfig({}, {}, "/w").gondolin, false, "the backend switch defaults to off");
-	assert.equal(mergeConfig({}, { gondolin: true }, "/w").gondolin, false, "a project switch is ignored");
-	const badSwitch = mergeConfig({ gondolin: "yes" as unknown as boolean }, {}, "/w");
-	assert.equal(badSwitch.gondolin, false, "an invalid switch reads as off");
-	assert.ok(badSwitch.warnings.some((w) => w.includes("gondolin must be a boolean")), "an invalid switch warns");
+	// The retired backend switch warns once from the user config only.
+	assert.ok(mergeConfig({ gondolin: true } as unknown as GuardConfig, {}, "/w").warnings.some((w) => w.includes('"gondolin" key is no longer read')), "a user gondolin key warns");
+	assert.deepEqual(mergeConfig({}, { gondolin: true } as unknown as GuardConfig, "/w").warnings, [], "a project gondolin key is ignored silently");
+	// Retired discovery keys are ignored silently and no longer resolve.
+	const discovery = mergeConfig({ discoveryMatchCap: 9 } as unknown as GuardConfig, {}, "/w");
+	assert.equal("discoveryMatchCap" in (discovery as unknown as Record<string, unknown>), false, "no discoveryMatchCap property");
+	assert.deepEqual(discovery.warnings, [], "retired discovery keys do not warn");
 	assert.equal(merged.toolClasses["mcp__slack__*"], "remote-read", "user entries survive");
 	assert.equal(merged.toolClasses.read, "remote-read", "project wins per key");
 	// Built-in validators are on by default and "none" disables.
@@ -1194,7 +1054,7 @@ test("mergeConfig: the model pin is read from the user config only; invalid and 
 	assert.equal("classifier" in (retired as unknown as Record<string, unknown>), false, "no classifier field in the resolved config");
 });
 
-test("leftoverUserOnlyProjectKeys: names the ignored project model/classifier/gondolin keys", () => {
+test("leftoverUserOnlyProjectKeys: names the ignored project model/classifier keys", () => {
 	const cwd = makeTempDir("guard-policy-proj-pin-");
 	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), [], "no project config means no leftover keys");
 	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
@@ -1204,7 +1064,7 @@ test("leftoverUserOnlyProjectKeys: names the ignored project model/classifier/go
 	fs.writeFileSync(projPath, JSON.stringify({ model: "prov-p/pinned", classifier: "garbage", readRoots: [] }), "utf8");
 	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), ["model", "classifier"]);
 	fs.writeFileSync(projPath, JSON.stringify({ gondolin: true }), "utf8");
-	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), ["gondolin"], "the backend switch is user-config only too");
+	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), [], "a project gondolin key is no longer reported");
 	fs.writeFileSync(projPath, JSON.stringify({ readRoots: [] }), "utf8");
 	assert.deepEqual(leftoverUserOnlyProjectKeys(cwd), []);
 });
@@ -1221,7 +1081,7 @@ test("classifier pin helpers refuse to overwrite a corrupt user config", () => {
 // ── Session state ─────────────────────────────────────────────────────────────
 
 test("cycle order skips unrestricted; cycling from unrestricted goes to research", () => {
-	const state = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true });
+	const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
 	assert.equal(state.profile, "default");
 	const seq: string[] = [state.profile];
 	for (let i = 0; i < 6; i++) {
@@ -1237,122 +1097,23 @@ test("cycle order skips unrestricted; cycling from unrestricted goes to research
 	assert.deepEqual(r, { ok: true, profile: "research" });
 });
 
-test("workspace lock and ack; footer composes profile, sandbox, and lock", () => {
-	const state = createSessionState({ config: makeConfig(), sandbox: null, cwd: "/w", interactive: true });
-	assert.equal(footerLabel(state), "", "default with a full sandbox is blank");
-	lockWorkspace(state, "audit: replaced .git/config");
-	assert.equal(state.workspaceLocked, true);
-	assert.match(footerLabel(state), /workspace locked/);
-	assert.equal(ackWorkspaceLock(state).cleared, true);
-	assert.equal(ackWorkspaceLock(state).cleared, false);
-	assert.equal(footerLabel(state), "");
-	// Sandbox warnings compose after the profile label.
+test("footer composes the inherited marker and the profile label", () => {
+	const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
+	assert.equal(footerLabel(state), "", "default is blank");
 	state.profile = "yolo";
-	state.sandbox = { mode: "degraded", diagnostics: [], bwrapPath: null, launcherPath: null, prlimitPath: null, fdPath: null, scanner: null };
-	assert.equal(footerLabel(state), "yolo | no sandbox");
-	state.sandbox = { mode: "reduced", diagnostics: [], bwrapPath: null, launcherPath: null, prlimitPath: null, fdPath: null, scanner: null };
-	assert.equal(footerLabel(state), "yolo | reduced sandbox");
+	assert.equal(footerLabel(state), "yolo");
 	state.profile = "unrestricted";
 	assert.match(footerLabel(state), /unrestricted/);
 });
 
-// ── Discovery scan knobs ──────────────────────────────────────────────────────
-
-test("discovery prune names: coercion drops unsafe entries and keeps plain basenames", () => {
-	const notList = mergeConfig({ discoveryPruneNames: "nope" as unknown as string[] }, {}, "/w");
-	assert.deepEqual(notList.discoveryPruneNames, []);
-	assert.ok(notList.warnings.some((w) => w.includes("must be a list of strings")));
-	const items = ["", ".", "..", "a/b", "a\\b", "a\0b", "bad*", "bad?", "bad[", "bad{", "!x", 42 as unknown as string, "good", "other"];
-	const mixed = mergeConfig({ discoveryPruneNames: items }, {}, "/w");
-	assert.deepEqual(mixed.discoveryPruneNames, ["good", "other"]);
-	assert.ok(mixed.warnings.some((w) => w.includes("must be strings")));
-	assert.equal(mixed.warnings.filter((w) => w.includes("plain basename")).length, 11);
-});
-
-test("discovery scalars: boundaries, invalid values, and project-then-user fallback", () => {
-	const d = mergeConfig({}, {}, "/w");
-	assert.equal(d.discoveryMatchCap, 500);
-	assert.equal(d.discoveryTimeoutMs, 5000);
-	for (const bad of [0, -1, 1.5, 200001, "500", null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
-		const m = mergeConfig({ discoveryMatchCap: bad as unknown as number }, {}, "/w");
-		assert.equal(m.discoveryMatchCap, 500, `cap ${String(bad)} must fall back`);
-		assert.equal(m.warnings.filter((w) => w.includes("discoveryMatchCap")).length, 1, `cap ${String(bad)} must warn once`);
-	}
-	for (const bad of [0, -1, 1.5, 600001, "500", null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
-		const m = mergeConfig({ discoveryTimeoutMs: bad as unknown as number }, {}, "/w");
-		assert.equal(m.discoveryTimeoutMs, 5000, `timeout ${String(bad)} must fall back`);
-		assert.equal(m.warnings.filter((w) => w.includes("discoveryTimeoutMs")).length, 1, `timeout ${String(bad)} must warn once`);
-	}
-	assert.equal(mergeConfig({ discoveryMatchCap: 1 }, {}, "/w").discoveryMatchCap, 1);
-	assert.equal(mergeConfig({ discoveryMatchCap: 200000 }, {}, "/w").discoveryMatchCap, 200000);
-	assert.equal(mergeConfig({ discoveryTimeoutMs: 1 }, {}, "/w").discoveryTimeoutMs, 1);
-	assert.equal(mergeConfig({ discoveryTimeoutMs: 600000 }, {}, "/w").discoveryTimeoutMs, 600000);
-	// A valid project value wins; an invalid project value falls back to the
-	// valid user value with exactly one warning.
-	assert.equal(mergeConfig({ discoveryMatchCap: 900 }, { discoveryMatchCap: 700 }, "/w").discoveryMatchCap, 700);
-	const fallback = mergeConfig({ discoveryMatchCap: 900 }, { discoveryMatchCap: 0 }, "/w");
-	assert.equal(fallback.discoveryMatchCap, 900);
-	assert.equal(fallback.warnings.filter((w) => w.includes("discoveryMatchCap")).length, 1);
-});
-
-test("discovery prune names union, dedupe, sort, drop built-ins, and do not mutate inputs", () => {
-	const user: GuardConfig = { discoveryPruneNames: ["zeta", "bin", "alpha"] };
-	const project: GuardConfig = { discoveryPruneNames: ["beta", "zeta", "target", "bin"], discoveryMatchCap: 600 };
-	const userCopy = JSON.parse(JSON.stringify(user));
-	const projectCopy = JSON.parse(JSON.stringify(project));
-	const m = mergeConfig(user, project, "/w");
-	assert.deepEqual(m.discoveryPruneNames, ["alpha", "beta", "zeta"]);
-	assert.equal(m.discoveryMatchCap, 600);
-	assert.deepEqual(user, userCopy, "user config must not be mutated");
-	assert.deepEqual(project, projectCopy, "project config must not be mutated");
-	assert.deepEqual(mergeConfig({ discoveryPruneNames: ["bin", "obj", "target", "node_modules"] }, {}, "/w").discoveryPruneNames, []);
-});
-
-test("discovery collision warnings cover protected names and mask-pattern names", () => {
-	const warnings = discoveryCollisionWarnings(
-		["AGENTS.md", "CLAUDE.md", ".envrc", ".git", ".env", ".npmrc", "server.pem", "bin", "ordinary"],
-		DEFAULT_MASK_PATTERNS,
-		DEFAULT_MASK_EXCEPTIONS,
-	);
-	assert.equal(warnings.length, 7);
-	for (const n of ["AGENTS.md", ".git", ".env", ".npmrc", "server.pem"]) {
-		assert.ok(warnings.some((w) => w.includes(`"${n}"`)), `missing collision for ${n}`);
-	}
-	assert.ok(warnings.every((w) => w.includes("basename")));
-	assert.deepEqual(discoveryCollisionWarnings(["bin"], DEFAULT_MASK_PATTERNS, DEFAULT_MASK_EXCEPTIONS), []);
-});
-
-test("discovery weakening signature and notice text track only weakening settings", () => {
-	const baseCfg = mergeConfig({}, {}, "/w");
-	assert.equal(discoveryWeakeningSignature(baseCfg), null);
-	assert.equal(discoveryNoticeText(baseCfg), null);
-	const cap = mergeConfig({ discoveryMatchCap: 600 }, {}, "/w");
-	assert.ok(discoveryWeakeningSignature(cap));
-	assert.ok(discoveryNoticeText(cap)!.includes("discoveryMatchCap: 600 (default 500)"));
-	const timeout = mergeConfig({ discoveryTimeoutMs: 6000 }, {}, "/w");
-	assert.ok(discoveryWeakeningSignature(timeout));
-	assert.ok(discoveryNoticeText(timeout)!.includes("discoveryTimeoutMs: 6000 ms (default 5000)"));
-	const extras = mergeConfig({ discoveryPruneNames: ["zeta", "alpha"] }, {}, "/w");
-	assert.ok(discoveryWeakeningSignature(extras));
-	const text = discoveryNoticeText(extras)!;
-	assert.ok(text.includes("alpha, zeta"));
-	assert.ok(text.includes("are not masked"));
-	// A built-in duplicate is not a deviation.
-	assert.equal(discoveryWeakeningSignature(mergeConfig({ discoveryPruneNames: ["bin"] }, {}, "/w")), null);
-	assert.equal(discoveryNoticeText(mergeConfig({ discoveryPruneNames: ["bin"] }, {}, "/w")), null);
-	// A stricter-than-default setting alone stays silent.
-	const stricter = mergeConfig({ discoveryMatchCap: 100, discoveryTimeoutMs: 2000 }, {}, "/w");
-	assert.equal(discoveryWeakeningSignature(stricter), null);
-	assert.equal(discoveryNoticeText(stricter), null);
-	// Reordering or duplicating names cannot change the signature.
-	assert.equal(
-		discoveryWeakeningSignature(mergeConfig({ discoveryPruneNames: ["z", "a", "z"] }, {}, "/w")),
-		discoveryWeakeningSignature(mergeConfig({ discoveryPruneNames: ["a", "z"] }, {}, "/w")),
-	);
-	// Collision text rides along in the notice.
-	const collide = discoveryNoticeText(mergeConfig({ discoveryPruneNames: [".env"] }, {}, "/w"))!;
-	assert.ok(collide.includes("warning:"));
-	assert.ok(collide.includes("not masked"));
+test("mask patterns match basenames with * wildcards", () => {
+	assert.equal(nameMatchesPattern(".env", ".env"), true);
+	assert.equal(nameMatchesPattern(".env.*", ".env.local"), true);
+	assert.equal(nameMatchesPattern(".env.*", ".env"), false);
+	assert.equal(nameMatchesPattern("*.pem", "server.pem"), true);
+	assert.equal(nameMatchesPattern("id_rsa*", "id_rsa"), true);
+	assert.equal(nameMatchesPattern("id_rsa*", "id_rsa.pub"), true);
+	assert.equal(nameMatchesPattern("*.pem", "dir/server.pem"), false, "patterns match basenames only");
 });
 
 // ── Runner ────────────────────────────────────────────────────────────────────

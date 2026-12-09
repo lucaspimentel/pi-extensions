@@ -22,7 +22,7 @@
  */
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { isWithin } from "./sandbox/host-paths.ts";
+import { isWithin } from "./policy/host-paths.ts";
 
 /** The workspace identity of one grant: display spelling plus canonical roots. */
 export interface SessionShellScope {

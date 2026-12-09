@@ -11,8 +11,7 @@
  * Cell semantics (docs/guard-design.md, Profiles):
  *
  |                          | research | default | allow-edits | auto      | trusted | yolo   | unrestricted |
- | sandbox workspace (step 3)| overlay  | rw      | rw          | rw        | rw      | none   | none         |
- | host_bash / pwsh          | deny     | rules->tier->prompt | as default | rules->tier->classify | rules->tier->allow | deny/ask rules, else allow | allow |
+ | bash / pwsh               | read-only tier (bash), deny (pwsh) | rules->tier->prompt | as default | rules->tier->classify | rules->tier->allow | deny/ask rules, else allow | allow |
  | write/edit (non-protected)| deny     | prompt*  | roots*      | roots+    | allow   | allow  | allow        |
  | protected-path write      | deny     | prompt  | prompt      | prompt    | prompt  | allow  | allow        |
  | local reads               | as default | roots** | as default | as default | as default | allow | allow      |
@@ -20,7 +19,6 @@
  | web_fetch outside allow   | prompt   | prompt  | prompt      | classify  | allow   | allow  | allow        |
  | other remote reads        | allow    | allow   | allow       | allow     | allow   | allow  | allow        |
  | remote writes             | deny     | prompt  | prompt      | classify  | allow   | allow  | allow        |
- | sandboxed exec            | allow    | allow   | allow       | allow     | allow   | allow  | allow        |
  | meta                      | allow    | allow   | allow       | allow     | allow   | allow  | allow        |
  *
  *   *  default prompts every non-protected write/edit (in-root or not); the
@@ -59,31 +57,17 @@ export function nextProfile(current: Profile): Profile {
 }
 
 /**
- * Sandbox workspace mode presented to the guard tools for the profile.
- * yolo and unrestricted are "none": the tools run fully raw (no sandbox),
- * wired in step 3.
- */
-export type WorkspaceModeForProfile = "overlay" | "rw" | "none";
-
-export function workspaceModeForProfile(profile: Profile): WorkspaceModeForProfile {
-	switch (profile) {
-		case "research": return "overlay";
-		case "allow-edits":
-		case "default": return "rw";
-		case "yolo":
-		case "unrestricted": return "none";
-		default: return "rw";
-	}
-}
-
-/**
  * Static (non-classifier) action for a tool-class cell. "classify" means the
  * auto profile's LLM classifier screens the call; it never appears outside
  * the auto column.
  */
 export type CellAction = "allow" | "prompt" | "deny" | "classify";
 
-/** The host_bash / pwsh cell per profile (pwsh is Windows-only, same tier). */
+/**
+ * The bash / pwsh cell per profile (pwsh is Windows-only, same tier).
+ * Research is handled before the cell in decision.ts (read-only tier for
+ * bash, deny for pwsh); the "deny" here is the pwsh result.
+ */
 export function hostShellCell(profile: Profile): CellAction {
 	switch (profile) {
 		case "research": return "deny";
@@ -189,23 +173,13 @@ export function remoteWriteCell(profile: Profile): CellAction {
 	}
 }
 
-/**
- * Sandboxed execution is always allowed: the kernel sandbox is the
- * guarantee, and it is never classified or routed to the host. Degraded mode
- * is the exception handled in decision.ts (host execution, host-shell row).
- */
-export function sandboxedExecCell(_profile: Profile): CellAction {
-	return "allow";
-}
-
 /** Meta tools are allowed in every profile; nested calls are gated individually. */
 export function metaCell(_profile: Profile): CellAction {
 	return "allow";
 }
 
 /**
- * Footer label for a profile (without the sandbox suffix; state.ts appends
- * the degraded warning). Default is blank: no footer noise.
+ * Footer label for a profile. Default is blank: no footer noise.
  */
 export function profileFooterLabel(profile: Profile, classifierModelId: string | undefined): string {
 	switch (profile) {
