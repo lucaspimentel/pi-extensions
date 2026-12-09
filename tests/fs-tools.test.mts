@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import fsExtension, { WC_MAX_BYTES } from "../extensions/fs/index.ts";
 import { fsListAdapter, fsManageAdapter } from "../extensions/fs/adapters.ts";
@@ -366,20 +366,20 @@ test("fs adapters name each action for the approval dialog", () => {
 	const cwd = resolve("/work/repo");
 	const dialog = (call: { summary: string; summaryCoversEffects?: boolean }) => [call.summary, call.summaryCoversEffects === true];
 	assert.deepEqual(dialog(fsListAdapter({ action: "ls" }, cwd)), ["list .", true]);
-	assert.deepEqual(dialog(fsListAdapter({ action: "ls", path: "src" }, cwd)), ["list ./src", true]);
-	assert.deepEqual(dialog(fsListAdapter({ action: "stat", path: "a" }, cwd)), ["stat ./a", true]);
-	assert.deepEqual(dialog(fsListAdapter({ action: "wc", path: "a" }, cwd)), ["count lines, words, and bytes in ./a", true]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out" }, cwd)), ["create directory ./out", true]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out", recursive: true }, cwd)), ["create directory ./out and missing parents", true]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a" }, cwd)), ["remove ./a", true]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a", recursive: true }, cwd)), ["remove ./a recursively", true]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd)), ["chmod 0755 ./a", true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "ls", path: "src" }, cwd)), [`list .${sep}src`, true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "stat", path: "a" }, cwd)), [`stat .${sep}a`, true]);
+	assert.deepEqual(dialog(fsListAdapter({ action: "wc", path: "a" }, cwd)), [`count lines, words, and bytes in .${sep}a`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out" }, cwd)), [`create directory .${sep}out`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "mkdir", path: "out", recursive: true }, cwd)), [`create directory .${sep}out and missing parents`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a" }, cwd)), [`remove .${sep}a`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "remove", path: "a", recursive: true }, cwd)), [`remove .${sep}a recursively`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd)), [`chmod 0755 .${sep}a`, true]);
 	assert.deepEqual(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd).effects[0].label, "chmod 0755");
 	// Two-effect actions never claim their summary covers the effects.
-	assert.deepEqual(dialog(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd)), ["move ./a to ./b", false]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd)), ["copy ./a to ./b recursively", false]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd)), ["link ./b to ./a", false]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd)), [`move .${sep}a to .${sep}b`, false]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd)), [`copy .${sep}a to .${sep}b recursively`, false]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd)), [`link .${sep}b to .${sep}a`, false]);
 	// A path outside the cwd and home is printed absolute.
 	const outside = resolve("/elsewhere/x");
-	assert.equal(fsManageAdapter({ action: "remove", path: outside }, cwd).summary, "remove /elsewhere/x");
+	assert.equal(fsManageAdapter({ action: "remove", path: outside }, cwd).summary, `remove ${outside}`);
 });

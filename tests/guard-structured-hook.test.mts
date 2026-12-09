@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import guard from "../extensions/guard/index.ts";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import { executeStructured, STRUCTURED_AUTHORIZATION } from "../extensions/guard/policy/structured.ts";
@@ -435,8 +435,9 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		// The safety reason is the header: it is the explanation, not a subject.
 		assert.match(title.split("\n")[0], /^guard: test_copy: .*requires approval/);
 		assert.equal(title.split("\n")[1], `copy ${join(cwd, "a")} to ${join(cwd, "b")}`);
-		assert.match(title, /^ {2}local-read +read \.\/a$/m);
-		assert.match(title, /^ {2}local-write +write \.\/b$/m);
+		const lines = title.split("\n");
+		assert.ok(lines.includes(`  local-read   read .${sep}a`), title);
+		assert.ok(lines.includes(`  local-write  write .${sep}b`), title);
 		assert.doesNotMatch(title, /Effects:/);
 		assert.doesNotMatch(title, /[{}]/);
 		const record = entries.at(-1);

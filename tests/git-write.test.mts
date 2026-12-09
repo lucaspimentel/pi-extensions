@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import gitReadExtension from "../extensions/git-read/index.ts";
 import {
@@ -357,6 +357,7 @@ test("git_write integration: stage, commit, headless deny, push, symlink escape,
 
 test("git adapters name each action for the approval dialog without leaking messages", () => {
 	const cwd = resolve("/work/repo");
+	const wt = resolve("/work/wt");
 	const dialog = (input: Record<string, unknown>) => {
 		const call = gitWriteAdapter(input, cwd);
 		return [call.summary, call.summaryCoversEffects === true];
@@ -388,15 +389,15 @@ test("git adapters name each action for the approval dialog without leaking mess
 	assert.deepEqual(dialog({ action: "branch", operation: "create", branch: "feat", startPoint: "main" }), ["create branch feat at main in .", true]);
 	assert.deepEqual(dialog({ action: "branch", operation: "delete", branch: "old", force: true }), ["delete branch old (force) in .", true]);
 	assert.deepEqual(dialog({ action: "branch", operation: "rename", branch: "a", newName: "b" }), ["rename branch a to b in .", true]);
-	assert.deepEqual(dialog({ action: "worktree_add", path: "../wt", branch: "feat", commitish: "main" }), ["add worktree /work/wt on new branch feat at main from .", false]);
-	assert.deepEqual(dialog({ action: "worktree_remove", path: "../wt", force: true }), ["remove worktree /work/wt (force) from .", false]);
+	assert.deepEqual(dialog({ action: "worktree_add", path: "../wt", branch: "feat", commitish: "main" }), [`add worktree ${wt} on new branch feat at main from .`, false]);
+	assert.deepEqual(dialog({ action: "worktree_remove", path: "../wt", force: true }), [`remove worktree ${wt} (force) from .`, false]);
 	// The message never reaches the dialog, in any action.
 	for (const input of [{ action: "commit", message: "leaked" }, { action: "stash", operation: "push", message: "leaked" }]) {
 		assert.doesNotMatch(gitWriteAdapter(input, cwd).summary, /leaked/);
 	}
 	// git_read names its subcommand and repository.
 	const read = gitReadAdapter({ subcommand: "log", cwd: "sub" }, cwd);
-	assert.equal(read.summary, "git log in ./sub");
+	assert.equal(read.summary, `git log in .${sep}sub`);
 	assert.equal(read.summaryCoversEffects, true);
 	const global = gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd);
 	assert.equal(global.summaryCoversEffects, undefined, "two effects are never collapsed");
