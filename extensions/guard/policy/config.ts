@@ -25,7 +25,7 @@ import { coerceModelPin, parseModelRef } from "../../shared/model-pin.ts";
 import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
-import { compilePattern, parseToolRule, type ToolRule } from "./rules.ts";
+import { compilePattern, parseTopLevelRule, type ToolRule } from "./rules.ts";
 
 export const USER_CONFIG_REL = "guard.json";
 export const PROJECT_CONFIG_REL = join(".pi", "guard.local.json");
@@ -37,7 +37,7 @@ export interface HostBashRules {
 	ask?: string[];
 }
 
-/** General tool rules are parsed but not enforced by this configuration layer. */
+/** Resolved structured tool rules (populated from top-level allow/ask/deny). */
 export interface ToolRules {
 	allow?: ToolRule[];
 	deny?: ToolRule[];
@@ -47,6 +47,12 @@ export interface ToolRules {
 export interface GuardConfig {
 	/** Cycle hotkey; default "ctrl+alt+g" (pi-tool-permissions owns ctrl+alt+p). */
 	cycleShortcut?: string;
+	/** Top-level allow rules: HostBash(...)/Pwsh(...) and structured tool rules like git_write(commit:*). */
+	allow?: string[];
+	/** Top-level ask rules: HostBash(...)/Pwsh(...) and structured tool rules. */
+	ask?: string[];
+	/** Top-level deny rules: HostBash(...)/Pwsh(...) and structured tool rules. */
+	deny?: string[];
 	/** Extra top-level protected path names (added to the built-in list). */
 	protectedPaths?: string[];
 	/** Extra secret-mask filename patterns (added to the built-in list). */
@@ -55,10 +61,8 @@ export interface GuardConfig {
 	maskExceptions?: string[];
 	/** web_fetch URL globs that are NOT exfil-capable (matched against the full URL). */
 	webFetchAllow?: string[];
-	/** HostBash(...) rules for the host shell tier. */
+	/** Legacy HostBash(...) / Pwsh(...) rules for the host shell tier (merged with top-level allow/ask/deny). */
 	hostBash?: HostBashRules;
-	/** General tool rules; enforcement requires a separate registered adapter. */
-	toolRules?: ToolRules;
 	/** Read roots for the read-only tier's path containment. */
 	readRoots?: string[];
 	/** Writable roots for write/edit (default profile) and redirect exemptions. */
@@ -265,22 +269,39 @@ export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
 	withGuardConfigTransaction(cwd, homedir(), (tx) => tx.write("project", cfg));
 }
 
-/** Append exact structured rules without discarding malformed or unrelated config. */
-export function saveExactToolRulesInTransaction(tx: GuardConfigTransaction, scope: "user" | "project", intent: "allow" | "deny", rules: readonly ToolRule[]): void {
+/** Append validated structured tool rule strings to top-level allow/deny without discarding unrelated config. */
+export function saveToolRulesInTransaction(
+	tx: GuardConfigTransaction,
+	scope: "user" | "project",
+	intent: "allow" | "deny",
+	rules: readonly string[],
+	expectedTool?: string,
+): void {
 	const warnings = [...tx.warnings];
 	const existing = tx[scope];
-	const parsed = coerceToolRules(existing.toolRules, warnings, scope);
+	coerceTopLevelRules(existing, warnings, scope);
 	if (warnings.length) throw new Error("cannot save rules to invalid guard configuration");
-	for (const rule of rules) {
-		const valid = parseToolRule(rule);
-		if (!valid || valid.subject === undefined || valid.match === "glob") throw new Error("only exact tool rules can be saved");
-		if (!parsed[intent].some((item) => item.tool === valid.tool && item.subject === valid.subject && item.match !== "glob")) parsed[intent].push(valid);
+	const current = Array.isArray(existing[intent]) ? [...existing[intent]] : [];
+	for (const raw of rules) {
+		const parsed = parseTopLevelRule(raw);
+		if (!parsed.ok || parsed.kind !== "structured") throw new Error(`invalid structured tool rule: ${String(raw)}`);
+		if (expectedTool !== undefined && parsed.rule.tool !== expectedTool) {
+			throw new Error(`rule tool '${parsed.rule.tool}' does not match '${expectedTool}'`);
+		}
+		if (!current.includes(parsed.raw)) current.push(parsed.raw);
 	}
-	tx.write(scope, { ...existing, toolRules: parsed });
+	tx.write(scope, { ...existing, [intent]: current });
 }
 
-export function saveExactToolRules(scope: "user" | "project", cwd: string, intent: "allow" | "deny", rules: readonly ToolRule[], home: string = homedir()): void {
-	withGuardConfigTransaction(cwd, home, (tx) => saveExactToolRulesInTransaction(tx, scope, intent, rules));
+export function saveToolRules(
+	scope: "user" | "project",
+	cwd: string,
+	intent: "allow" | "deny",
+	rules: readonly string[],
+	expectedTool?: string,
+	home: string = homedir(),
+): void {
+	withGuardConfigTransaction(cwd, home, (tx) => saveToolRulesInTransaction(tx, scope, intent, rules, expectedTool));
 }
 
 /**
@@ -332,29 +353,34 @@ function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRule
 	};
 }
 
-function coerceToolRules(raw: unknown, warnings: string[], scope: string): Required<ToolRules> {
-	const result: Required<ToolRules> = { allow: [], deny: [], ask: [] };
-	if (raw === undefined) return result;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-		warnings.push(`guard config: ${scope} toolRules must be an object; ignoring it`);
-		return result;
+function coerceTopLevelRules(
+	raw: GuardConfig,
+	warnings: string[],
+	scope: string,
+): { hostBash: Required<HostBashRules>; toolRules: Required<ToolRules> } {
+	const hostBash: Required<HostBashRules> = { allow: [], deny: [], ask: [] };
+	const toolRules: Required<ToolRules> = { allow: [], deny: [], ask: [] };
+	if (Object.prototype.hasOwnProperty.call(raw, "toolRules")) {
+		warnings.push(`guard config: ${scope} "toolRules" was removed; move rules to top-level "allow", "ask", and "deny" arrays (e.g. "git_write(commit:*)")`);
 	}
-	for (const [slot, value] of Object.entries(raw)) {
-		if (slot !== "allow" && slot !== "deny" && slot !== "ask") {
-			warnings.push(`guard config: ${scope} toolRules.${slot} is unknown; ignoring it`);
-			continue;
-		}
+	for (const slot of ["allow", "deny", "ask"] as const) {
+		const value = raw[slot];
+		if (value === undefined) continue;
 		if (!Array.isArray(value)) {
-			warnings.push(`guard config: ${scope} toolRules.${slot} must be a list; ignoring it`);
+			warnings.push(`guard config: ${scope} ${slot} must be a list; ignoring it`);
 			continue;
 		}
 		for (const [index, item] of value.entries()) {
-			const rule = parseToolRule(item);
-			if (!rule) warnings.push(`guard config: ${scope} toolRules.${slot}[${index}] is invalid; ignoring it`);
-			else result[slot].push(rule);
+			const parsed = parseTopLevelRule(item);
+			if (!parsed.ok) {
+				warnings.push(`guard config: ${scope} ${slot}[${index}] is invalid (${parsed.error}); ignoring it`);
+				continue;
+			}
+			if (parsed.kind === "host-shell") hostBash[slot].push(parsed.raw);
+			else toolRules[slot].push(parsed.rule);
 		}
 	}
-	return result;
+	return { hostBash, toolRules };
 }
 
 function coerceValidators(raw: unknown, warnings: string[]): Record<string, string> | undefined {
@@ -420,9 +446,11 @@ export function mergeConfig(
 				? user.cycleShortcut
 				: "ctrl+alt+g";
 	const toolRuleWarnings = warnings.length;
-	const userToolRules = coerceToolRules(user.toolRules, warnings, "user");
-	const projectToolRules = coerceToolRules(project.toolRules, warnings, "project");
+	const userTop = coerceTopLevelRules(user, warnings, "user");
+	const projectTop = coerceTopLevelRules(project, warnings, "project");
 	const toolRulesInvalid = warnings.length !== toolRuleWarnings;
+	const userHostBash = coerceHostBash(user.hostBash, warnings);
+	const projectHostBash = coerceHostBash(project.hostBash, warnings);
 	const validatorsRaw = { ...coerceValidators(user.bashValidators, warnings), ...coerceValidators(project.bashValidators, warnings) };
 	// toolClasses: project wins per key; invalid classes are warned and ignored.
 	const userClasses = coerceToolClasses(user.toolClasses, warnings) ?? {};
@@ -450,15 +478,15 @@ export function mergeConfig(
 		maskExceptions: dedupe([...stringList(user.maskExceptions, warnings, "maskExceptions"), ...stringList(project.maskExceptions, warnings, "maskExceptions")]),
 		webFetchAllow: dedupe([...stringList(user.webFetchAllow, warnings, "webFetchAllow"), ...stringList(project.webFetchAllow, warnings, "webFetchAllow")]),
 		hostBash: {
-			allow: dedupe([...coerceHostBash(user.hostBash, warnings).allow, ...coerceHostBash(project.hostBash, warnings).allow]),
-			deny: dedupe([...coerceHostBash(user.hostBash, warnings).deny, ...coerceHostBash(project.hostBash, warnings).deny]),
-			ask: dedupe([...coerceHostBash(user.hostBash, warnings).ask, ...coerceHostBash(project.hostBash, warnings).ask]),
+			allow: dedupe([...userHostBash.allow, ...projectHostBash.allow, ...userTop.hostBash.allow, ...projectTop.hostBash.allow]),
+			deny: dedupe([...userHostBash.deny, ...projectHostBash.deny, ...userTop.hostBash.deny, ...projectTop.hostBash.deny]),
+			ask: dedupe([...userHostBash.ask, ...projectHostBash.ask, ...userTop.hostBash.ask, ...projectTop.hostBash.ask]),
 		},
 		// Keep scope order and duplicates; this layer does not decide precedence.
 		toolRules: {
-			allow: [...userToolRules.allow, ...projectToolRules.allow],
-			deny: [...userToolRules.deny, ...projectToolRules.deny],
-			ask: [...userToolRules.ask, ...projectToolRules.ask],
+			allow: [...userTop.toolRules.allow, ...projectTop.toolRules.allow],
+			deny: [...userTop.toolRules.deny, ...projectTop.toolRules.deny],
+			ask: [...userTop.toolRules.ask, ...projectTop.toolRules.ask],
 		},
 		toolRulesInvalid,
 		readRoots: dedupe([...stringList(user.readRoots, warnings, "readRoots"), ...stringList(project.readRoots, warnings, "readRoots")]),

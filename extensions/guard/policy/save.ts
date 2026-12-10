@@ -18,7 +18,7 @@ import type { ShellCommandAnalysis } from "./shellast.ts";
 import type { SuggestedPatch } from "./suggest.ts";
 import { effectiveAllowSuggestion } from "./suggest.ts";
 import { normalizeMatchPath } from "./paths.ts";
-import { normalizeTool, parseRule } from "./rules.ts";
+import { isExactStructuredRule, normalizeTool, parseRule, parseTopLevelRule } from "./rules.ts";
 import { dedupe } from "./config.ts";
 import { homedir } from "node:os";
 import { escapeExactPattern, exactDenyRule, globAllowRule, ruleToolForNamespace } from "./shell-rule-prefill.ts";
@@ -248,6 +248,35 @@ export function planDenyRules(
 }
 
 export type ReadRootParseResult = { ok: true; root: string } | { ok: false; error: string };
+
+/** Parse structured-tool rule editor lines, enforcing the target tool name on every line. */
+export function parseStructuredRuleLines(text: string, expectedTool: string): ParseResult {
+	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+	if (lines.length === 0) return { ok: false, error: "no rules entered" };
+	const rules: string[] = [];
+	const errors: string[] = [];
+	for (const [index, line] of lines.entries()) {
+		const parsed = parseTopLevelRule(line);
+		if (!parsed.ok) {
+			errors.push(`line ${index + 1}: ${parsed.error}`);
+		} else if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
+			errors.push(`line ${index + 1}: rule tool must be ${expectedTool}`);
+		} else {
+			rules.push(parsed.raw);
+		}
+	}
+	if (errors.length > 0) return { ok: false, error: errors.join("\n") };
+	return { ok: true, rules: dedupe(rules) };
+}
+
+/** Display-only: structured rule lines that are not provably limited to one of the reference subjects. */
+export function notExactStructuredRules(text: string, references: readonly string[]): string[] {
+	const flagged: string[] = [];
+	for (const line of text.split(/\r?\n/).map((value) => value.trim()).filter((value) => value.length > 0)) {
+		if (!isExactStructuredRule(line, references)) flagged.push(line);
+	}
+	return flagged;
+}
 
 /**
  * Parse read-root editor text: one plain path, resolved against the captured

@@ -26,11 +26,12 @@ see the decision log), plus changes to `extensions/subagent/`. The standalone
 removed outright (see the decision log).
 Breaking changes are acceptable.
 
-## Structured-tool foundation settlement (2026-12-03; revised 2026-12-07)
+## Structured-tool foundation settlement (2026-12-03; revised 2026-12-07, 2026-12-10)
 
 This is Step 1 of the shell-reduction workstream, distinct from the historical
 steps above. `STRUCTURED_ADAPTERS` enrolls `fs_list` and `fs_manage`
-(`extensions/fs/`), plus `git_read` and `git_write` (`extensions/git-read/`).
+(`extensions/fs/`), `git_read` and `git_write` (`extensions/git-read/`), and
+`gh_write` (`extensions/gh-read/`).
 Existing `write`/`edit`, shell, and unrelated tools retain their established routes.
 
 The approved enforcement boundary is cooperative: an enrolled tool invokes Guard
@@ -53,14 +54,21 @@ when that summary already names its single effect's target. Display text is
 adapter-authored prose and never takes part in authorization: the staleness
 check and the decision's recorded identity use `executionIdentity` (identity
 plus each effect's kind, path, and subject), so a cosmetic adapter change can
-never move what an approval covers. Deny beats ask beats allow; each effect also
-passes the existing independent profile and path gates. Safe `local-read`
-effects (`decideLocalRead` returning `"allow"`) auto-allow unless a `deny` or
-`ask` rule matches; `local-write` and `remote-write` effects require a matching
-`allow` rule or approval. An allow never overrides an independent safety prompt
-or denial. Invalid `toolRules` or unavailable runtime fail closed for enrolled
-tools. Classifier cells prompt rather than classifying structured inputs without
-an operation-aware contract.
+never move what an approval covers. Structured rules live as strings in
+top-level `allow`, `ask`, and `deny` arrays alongside `HostBash(...)` /
+`Pwsh(...)` rules (legacy `hostBash` stays readable and merges with top-level
+shell entries; the removed `toolRules` key warns and fails closed for enrolled
+tools). Deny beats ask beats allow across both scopes; each effect also passes
+its independent safety and containment gates (`research` denies writes, secret
+masks deny reads, protected paths and out-of-root `readRoots`/`writeRoots`
+still gate). Safe `local-read` effects (`decideLocalRead` returning `"allow"`)
+auto-allow unless a `deny` or `ask` rule matches; `local-write` and
+`remote-write` effects require a matching `allow` rule or approval, and a
+matching `allow` rule authorizes them in `default`, `auto`, and `allow-edits`
+as well as `trusted`+ whenever those hard safety gates pass. An allow never
+overrides an independent safety prompt or denial. Invalid rule configuration or
+unavailable runtime fails closed for enrolled tools. Classifier cells prompt
+rather than classifying structured inputs without an operation-aware contract.
 
 Approval covers the entire call. The dialog shows a header, the adapter's
 summary, and one row per effect with its kind, label, and the path Guard itself
@@ -73,11 +81,15 @@ format (zero-width, BOM, bidi), or line-separator character in a path or branch
 name cannot forge a dialog line or spoof a filename, and windowed to the shared
 command budget. A single effect collapses into the
 summary only when the adapter says its summary names it and Guard confirms the
-target appears there. Exact per-effect saves apply to those subjects even in
-future combinations, and their preview says so, listing one exact rule per line
-under the same row cap. A remote-write
+target appears there. On capable TUI hosts, Save allow/deny opens a rule editor
+prefilled with the call's exact rule strings (for example
+`git_write(commit:/repo)`) so the user can confirm as-is or edit into globs
+(for example `git_write(commit:*)`); non-editor hosts confirm the exact strings
+directly. The preview lists one rule string per line under the same row cap,
+notes that rules match each effect independently even in future combinations,
+and displays a non-blocking advisory for non-exact rules. A remote-write
 dialog offers only once approvals, not persistent saves; an already configured
-allow rule can still authorize a remote write where the profile permits it.
+allow rule authorizes a remote write in every profile except `research`.
 Reauthorize after an allow save. Saves must coordinate cooperating Guard writers
 across both config scopes, compare the reviewed state under that coordination,
 and atomically replace the written file. Ordinary external editors do not take
@@ -1581,6 +1593,7 @@ pass `display` through `sanitizeDisplayText` before printing it.
 | Step 2 Increment B: `git_read` cwd/gap-fill and `git_write` structured enrollment (2026-12-08) | Enrolled `git_read` (`local-read` on `cwd`, subject `<subcommand>:<cwd>`, plus `readRefusal` on `cwd`) and `git_write` (bundled in `extensions/git-read/`, typed `action` schema, `local-write` on `cwd` and worktree targets, `remote-write` on `push`, `writeRefusal` + `pathExistsLstat` / `isCwdOrAncestorOrRoot` safeguards on `cwd` and worktree targets) in `STRUCTURED_ADAPTERS` and `BUILTIN_CLASSES`. `git_read` adds `cwd` plus Step 0 read subcommands (`rev-parse`, `ls-files`, `remote`, `config`, `rev-list`, `worktree list`, `branch`, `merge-base`, `tag`), `config` scope/display flags (`--local`, `--global`, `--system`, `--show-origin`, `--show-scope`) with `userConfig` omitting `/dev/null` only for `config`, group-aware `--null` filtering blocking `credential.*` and `*.extraheader`, and URL credential redaction. `git_write` inherits user/system git config and allows repo hooks (`GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `GIT_EDITOR=true`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`) under a 120s timeout, plus `force` on `branch` delete (`-D`, subject `branch-force:<cwd>`) and `worktree_remove` (`--force`, subject `worktree_remove-force:<cwd>` / `worktree_remove-force:target:<path>`); `tag`/`merge`/`cherry-pick`/`reset` are deferred in `TODO.md`. Also added Guard-absent passthrough (`STRUCTURED_AUTHORIZER_KEY` marker so pi's try/catch event bus stays fail-closed once Guard registers, while passing `grant = null` when Guard is not loaded). Residual TOCTOU between synchronous `realExistingPrefix` checks and async git spawn is documented in `docs/git-read-design.md`. Suites: `tests/structured-passthrough.test.mts`, `tests/guard-structured-hook.test.mts`, `tests/git-read-validate.test.mts`, `tests/git-read-spawn.test.mts`, `tests/git-write.test.mts`, `tests/guard-tool-rules.test.mts`, `tests/guard-classes.test.mts`. |
 | Sandbox retirement and single host bash (2026-12-08) | Guard's own sandbox was removed because guard is now paired with `pi-yolo`, which provides OS-level isolation; the redundant sandbox pushed macOS `bash` into the degraded `bash`/`host_bash` split. Behavior change: a `default` child process has no UI, so any `bash` call outside the read-only tier is denied (prompts collapse to deny). Deleted: the bubblewrap/seccomp launcher, the Gondolin macOS VM backend, the protected-path audit and workspace lock, the persistent `python`/`node` workers, the session scratch directory, and the `/guard ack` subcommand. `host_bash` was merged into a single guard-owned `bash` tool that runs on the host under the former `host_bash` policy (HostBash rules, the read-only tier, profiles, approval and save dialogs, session grants). Research semantics are the former degraded research: only a single complete call the tightened read-only tier proves read-only runs, everything else is denied, allow and deny rules are ignored (allow rules never widen the tier), and pwsh is still denied. Retired config keys: `gondolin` (a user-file `"gondolin"` key emits one warning from `mergeConfig().warnings`; a project key is ignored) and `discoveryPruneNames`/`discoveryMatchCap`/`discoveryTimeoutMs` (ignored silently). The `guard:profile` event payload is now `{ profile, readRoots }`. Read-grant validation (`validateReadGrant`, `validateReadRootSave`) moved to `policy/read-grants.ts` and was kept verbatim, including the reserved-location list. Unchanged: write/edit enforcement, the structured adapters, `request_read_access`, read roots, masks, protected paths, `PI_GUARD_INHERIT`, the `hostBash` key and rule syntax, and the `guard-prompt-v1` record format. |
 | Active-login routing in `SHELL_TOOL_GUIDELINES` and `readToolRoutingClause` (2026-12-08) | `pi` only injects `tool.promptGuidelines` for declared (non-hidden) tools, so sessions where `gh_read` is unregistered or `codemode`-only never received `gh_read`'s `auth status` bullet. Updated `SHELL_TOOL_GUIDELINES` (`extensions/guard/tools/shell.ts`, still a single tool-name-free bullet) to steer active GitHub login checks to the GitHub read tool's `auth status` with `['--hostname', 'github.com', '--active']` (or `gh auth status --hostname github.com --active` when no GitHub read tool is loaded) instead of `gh api user --jq .login`, and updated `readToolRoutingClause` for `gh === "codemode"` to mention `auth status` (`declared` strings unchanged). Coverage: `tests/guard-shell-description.test.mts`. |
+| Top-level `allow`/`ask`/`deny` string rules replacing `toolRules` (2026-12-10) | Replaced the `toolRules` object schema with unified top-level `allow`, `ask`, and `deny` string arrays in `guard.json` / `.pi/guard.local.json` (`extensions/guard/policy/{rules,config,structured,save,suggest}.ts`, `prompt-flow.ts`, `index.ts`). `HostBash(...)`/`Pwsh(...)` strings route into `resolved.hostBash` (merged with legacy `hostBash.{allow,ask,deny}`), `Bash(...)` and empty `Tool()` are rejected with diagnostics, legacy `toolRules` warns and sets `toolRulesInvalid = true` (fail-closed for enrolled tools), and structured strings parse as bare `Tool`, exact `Tool(subject)`, glob `Tool(pat)` when `*` or `?` is present (case-sensitive O(n*m) DP), or case-sensitive `/regex/` (`formatExactToolRule` uses `/^...$/` only when a subject contains `*`, `?`, newlines, or leading/trailing `/`, avoiding backslash escaping that breaks Windows paths). `structuredEffectSafety` separates hard safety/containment gates (`research` deny, secret masks, protected paths, `readRoots`/`writeRoots`) from the profile write/remote prompt cell so matching `allow` rules authorize in `default`, `auto`, and `allow-edits` while unruled writes still prompt and hard gates cannot be bypassed. `runStructuredPrompt` opens the rule editor on capable TUI hosts so users can edit exact prefills into globs before Confirm/Edit/Cancel preview, persisting strings to top-level `allow`/`deny`; non-editor hosts confirm the exact rule strings directly; remote-write dialogs remain once-only. `/guard list` also reports persistent structured tool rule counts. Coverage: `tests/guard-tool-rules.test.mts`, `tests/guard-structured-hook.test.mts`, `tests/guard-prompt-flow.test.mts`, `tests/fs-tools.test.mts`, `tests/git-write.test.mts`, `tests/gh-write.test.mts`. |
 
 The Gondolin Python probe and snapshot helper use isolated mode (`-I`) to ignore
 `PYTHON*` environment variables and user site packages. Snapshot staging excludes

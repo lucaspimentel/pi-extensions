@@ -137,6 +137,9 @@ function urlHost(url: string): string | null {
 
 /** The list keys of GuardConfig (unioned with dedupe by addToConfigScope). */
 const LIST_KEYS: readonly (keyof GuardConfig)[] = [
+	"allow",
+	"ask",
+	"deny",
 	"protectedPaths",
 	"maskPatterns",
 	"maskExceptions",

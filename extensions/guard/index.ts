@@ -14,17 +14,18 @@ import { BASH_PROMPT_SNIPPET, SHELL_TOOL_GUIDELINES, bashToolDescription, create
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
-import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveExactToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
 import { decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
-import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
+import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, structuredEffectSafety, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
+import { formatExactToolRule, parseToolRule, type ToolRule } from "./policy/rules.ts";
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScopeInTransaction, effectiveAllowSuggestion, readGrantSuggestion } from "./policy/suggest.ts";
-import { parseReadRootInput, parseShellRuleLines, planAllowSave, planDenyRules, validateShellAllowSave, validateShellSave } from "./policy/save.ts";
-import { runExecutionPrompt, runReadGrantPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, structuredSavePreview, type PromptFlowIO } from "./prompt-flow.ts";
+import { parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, planAllowSave, planDenyRules, validateShellAllowSave, validateShellSave } from "./policy/save.ts";
+import { runExecutionPrompt, runReadGrantPrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, promptActionFor, promptCallSubjects, promptCallText, PromptRefusalError, promptRefusal, recordedRefusal, refusalOutcomeFor, refusalReason, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
 import { createSessionState, footerLabel, mapToolCallToGuardCall, profileEventPayload, profileChangeAllowed, setProfile, toPolicyState, type GuardSessionState } from "./policy/state.ts";
@@ -592,7 +593,17 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const cwd = ctx.cwd;
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
 		const identity = executionIdentity(original);
-		const rules = original.effects.map(({ subject }) => ({ tool, subject, match: "exact" as const }));
+		const subjects = original.effects.map((effect) => effect.subject);
+		const defaultRuleStrings = dedupe(subjects.map((subject) => formatExactToolRule(tool, subject)));
+		const parseForTool = (rawRules: readonly string[]): ToolRule[] => {
+			const parsed: ToolRule[] = [];
+			for (const raw of rawRules) {
+				const rule = parseToolRule(raw);
+				if (!rule || rule.tool !== tool) throw new Error(`invalid structured tool rule: ${raw}`);
+				parsed.push(rule);
+			}
+			return parsed;
+		};
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
 			try { return readFileSync(path, "utf8"); }
@@ -601,13 +612,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const sameCall = () => {
 			if (executionIdentity(adaptStructuredCall(adapter, structuredClone(input), cwd)) !== identity) throw new Error("structured call changed during authorization");
 		};
-		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => {
-			const mapped: GuardCall = effect.kind === "remote-write"
-				? { kind: "remote-write", tool }
-				: { kind: effect.kind, tool, path: effect.path };
-			const result = decide({ ...policy, interactive: true }, mapped, null);
-			return result.action === "classify" ? { action: "prompt", reason: "structured effect requires classification or approval" } : { action: result.action, reason: result.reason };
-		});
+		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => structuredEffectSafety(tool, effect, policy));
 		for (;;) {
 			const epoch = rt.epoch;
 			assertCallActive(signal);
@@ -636,7 +641,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				class: "structured",
 				kind: "structured",
 				action: decision.action,
-				subjects: original.effects.map((effect) => effect.subject),
+				subjects,
 				display: structuredPromptDisplay(titleInput),
 				effects: executionEffects(original),
 				reason: decision.reason,
@@ -656,34 +661,47 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				throw recordedRefusal("guard: headless structured prompts deny");
 			}
 			const title = structuredPromptTitle(titleInput);
-			const hypothetical = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, allow: [...policy.config.toolRules.allow, ...rules] } } };
+			const hypothetical = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, allow: [...policy.config.toolRules.allow, ...parseForTool(defaultRuleStrings)] } } };
 			const canSaveAllow = !remote && evaluate(hypothetical).action === "allow";
 			const options = ["Allow once", "Deny", ...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []), ...(!remote ? ["Save deny (project)", "Save deny (user)"] : [])];
-			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", async (dialogSignal) => {
-				const choice = await promptIO(ctx).select(title, options, dialogSignal);
-				if (!choice?.startsWith("Save ")) return choice;
-				const scope = choice.endsWith("(project)") ? "project" : "user";
-				const preview = structuredSavePreview(`${choice} to ${configDestination(ctx, scope)}`, rules);
-				const confirm = await promptIO(ctx).select(preview, ["Confirm", "Cancel"], dialogSignal);
-				return confirm === "Confirm" ? choice : undefined;
-			});
+			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", (dialogSignal) =>
+				runStructuredPrompt({
+					io: promptIO(ctx),
+					signal: dialogSignal,
+					tool,
+					summary: original.summary,
+					title,
+					options,
+					defaultRules: defaultRuleStrings,
+					references: subjects,
+					destination: (scope) => configDestination(ctx, scope),
+					parseRules: (text) => parseStructuredRuleLines(text, tool),
+					validateRules: (intent, candidateRules) => {
+						const expected = intent === "allow" ? "allow" : "deny";
+						const merged = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, [intent]: [...policy.config.toolRules[intent], ...parseForTool(candidateRules)] } } };
+						const checked = evaluate(merged);
+						if (checked.action === expected) return { ok: true };
+						return { ok: false, error: `the edited rules would not ${intent} the complete call (still: ${checked.reason})` };
+					},
+				}),
+			);
 			assertCallActive(signal);
 			assertDialogCurrent(rt, epoch, ctx, cwd, "guard: structured approval expired");
 			sameCall();
 			if (JSON.stringify(diskContents()) !== rawDisk || configSignature(loadConfig(cwd)) !== configSignature(disk)) throw new Error("guard config changed during approval");
 			const freshDecision = evaluate(policyFor(ctx));
 			if (JSON.stringify(freshDecision) !== JSON.stringify(decision)) throw new Error("structured decision changed during approval");
-			if (outcome === "Allow once") {
+			if (outcome.kind === "allow-once") {
 				recordPrompt(ctx, () => buildPromptRecord(base(), "allow-once", { dialogMs }));
 				return handoff;
 			}
-			if (!outcome || !options.includes(outcome) || !outcome.startsWith("Save ")) {
+			if (outcome.kind !== "save") {
 				recordPrompt(ctx, () => buildPromptRecord(base(), "deny-once", { dialogMs }));
 				throw recordedRefusal("guard: structured call denied");
 			}
-			const intent = outcome.startsWith("Save allow") ? "allow" : "deny";
-			const scope = outcome.endsWith("(project)") ? "project" : "user";
-			const candidate = { ...disk, toolRules: { ...disk.toolRules, [intent]: [...disk.toolRules[intent], ...rules] } };
+			const { intent, scope, rules: savedRules } = outcome;
+			const parsedSaved = parseForTool(savedRules);
+			const candidate = { ...disk, toolRules: { ...disk.toolRules, [intent]: [...disk.toolRules[intent], ...parsedSaved] } };
 			const expected = intent === "allow" ? "allow" : "deny";
 			if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== expected) throw new Error("saved rules would not authorize the complete call");
 			await transition({ ...state! }, candidate, ctx, { epoch, beforeCommit: () => {
@@ -693,13 +711,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					if (JSON.stringify(diskContents()) !== rawDisk) throw new Error("guard config changed before save");
 					const locked = mergeConfig(tx.user, tx.project, cwd, homedir());
 					if (tx.warnings.length || configSignature(locked) !== configSignature(disk)) throw new Error("guard config changed before save");
-					const next = { ...locked, toolRules: { ...locked.toolRules, [intent]: [...locked.toolRules[intent], ...rules] } };
+					const next = { ...locked, toolRules: { ...locked.toolRules, [intent]: [...locked.toolRules[intent], ...parsedSaved] } };
 					if (evaluate(policyWithSessionOverlays(ctx, next)).action !== expected) throw new Error("structured save no longer valid");
-					saveExactToolRulesInTransaction(tx, scope, intent, rules);
+					saveToolRulesInTransaction(tx, scope, intent, savedRules, tool);
 					return mergeConfig(tx.user, tx.project, cwd, homedir());
 				});
 			} });
-			recordPrompt(ctx, () => buildPromptRecord(base(), intent === "deny" ? "save-deny" : "save-allow", { dialogMs, scope, rules: rules.map((rule) => JSON.stringify(rule)) }));
+			announceSave(ctx, scope, intent, savedRules.length);
+			recordPrompt(ctx, () => buildPromptRecord(base(), intent === "deny" ? "save-deny" : "save-allow", { dialogMs, scope, rules: savedRules }));
 			if (intent === "deny") throw recordedRefusal("guard: structured deny rule saved");
 			// A save never grants execution: loop and reauthorize under the committed policy.
 		}
@@ -1697,6 +1716,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			`mask exceptions: ${cfg.maskExceptions.join(", ") || "(none)"}`,
 			`web_fetch allowlist: ${cfg.webFetchAllow.length} glob(s)`,
 			`persistent host-shell rules: ${config.hostBash.deny.length} deny, ${config.hostBash.ask.length} ask, ${config.hostBash.allow.length} allow`,
+			`persistent tool rules: ${config.toolRules.deny.length} deny, ${config.toolRules.ask.length} ask, ${config.toolRules.allow.length} allow`,
 			`session host-shell grants (this session only, never written to config): ${sessionShellRules.list().map((grant) => `${grant.rules.length} allow @ ${grant.scope.workspace}${scopeContains(grant.scope, ctx.cwd) ? "" : " (dormant)"}`).join("; ") || "(none)"}`,
 			...(sessionShellRules.list().some((grant) => scopeContains(grant.scope, ctx.cwd)) ? [`session rules in force here: ${sessionShellRules.rulesFor(ctx.cwd).join(", ")}`] : []),
 			...(shellAstStatus().available ? [] : [`bash parser: UNAVAILABLE (${shellAstStatus().diagnostic ?? "unknown reason"}); host shell commands fail closed to a prompt`]),

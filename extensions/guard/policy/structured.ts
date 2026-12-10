@@ -2,7 +2,9 @@
  * code, but their outputs are checked before they can reach authorization. */
 import { toolRuleMatches, type ToolRule } from "./rules.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
-import type { PolicyState } from "./decision.ts";
+import { decideLocalRead, pathInsideWriteRoots, type PolicyState } from "./decision.ts";
+import { makeIsProtectedPath } from "./protected.ts";
+import { protectedPathCell, writeEditCell } from "./profiles.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
 import { gitReadAdapter, gitWriteAdapter } from "../../git-read/adapters.ts";
@@ -199,6 +201,36 @@ export interface StructuredDecision extends StructuredSafety {
 	headline: string;
 }
 
+/**
+ * Evaluate independent safety/containment gates for one structured effect.
+ * Returning "allow" means the safety gates passed (for writes, decideStructuredCall
+ * still requires a matching allow rule; only safe local-read auto-allows).
+ * Hard gates (research deny, secret masks, protected paths, read/write roots)
+ * cannot be bypassed by an allow rule.
+ */
+export function structuredEffectSafety(tool: string, effect: StructuredEffect, policy: PolicyState): StructuredSafety {
+	if (effect.kind === "local-read") {
+		const result = decideLocalRead({ kind: "local-read", tool, path: effect.path }, { ...policy, interactive: true });
+		return { action: result.action === "classify" ? "prompt" : result.action, reason: result.reason };
+	}
+	const { profile, config } = policy;
+	if (effect.kind === "remote-write") {
+		if (profile === "research") return { action: "deny", reason: "remote write: denied in research" };
+		return { action: "allow", reason: "remote write safety gates passed" };
+	}
+	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
+	if (makeIsProtectedPath(config)(effect.path)) {
+		const cell = protectedPathCell(profile);
+		if (cell === "allow") return { action: "allow", reason: `protected path ${effect.path}: allowed in ${profile}` };
+		return { action: cell === "deny" ? "deny" : "prompt", reason: `protected path ${effect.path}: prompts in this profile` };
+	}
+	const writeCell = writeEditCell(profile);
+	if ((writeCell === "prompt" || writeCell === "roots" || writeCell === "classify") && !pathInsideWriteRoots(effect.path, config)) {
+		return { action: "prompt", reason: "write outside cwd and every write root" };
+	}
+	return { action: "allow", reason: "local write safety gates passed" };
+}
+
 /** Evaluate rules and safety gates for every effect of a structured call. */
 export function decideStructuredCall(
 	tool: string,
@@ -206,7 +238,7 @@ export function decideStructuredCall(
 	config: ResolvedGuardConfig,
 	checkEffect: (effect: StructuredEffect) => StructuredSafety,
 ): StructuredDecision {
-	if (config.toolRulesInvalid) return { action: "deny", reason: "invalid toolRules configuration", headline: "invalid toolRules configuration" };
+	if (config.toolRulesInvalid) return { action: "deny", reason: "invalid rule configuration", headline: "invalid rule configuration" };
 	let prompt: StructuredDecision | undefined;
 	const matches = (rules: readonly ToolRule[], subject: string) => rules.some((rule) => toolRuleMatches(rule, tool, subject));
 	for (const effect of call.effects) {

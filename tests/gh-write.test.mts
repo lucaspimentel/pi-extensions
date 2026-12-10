@@ -656,7 +656,12 @@ test("GhWriteQueue serializes same-PR writes across accounts and drops cancelled
 });
 
 test("gh_write integrates with Guard remote-write policy across profiles and never offers saves", async () => {
+	const home = mkdtempSync(join(tmpdir(), "gh-write-guard-home-"));
 	const cwd = mkdtempSync(join(tmpdir(), "gh-write-guard-"));
+	const oldHome = process.env.HOME;
+	const oldUserProfile = process.env.USERPROFILE;
+	process.env.HOME = home;
+	if (process.platform === "win32") process.env.USERPROFILE = home;
 	try {
 		const handlers = new Map<string, any[]>();
 		const tools = new Map<string, any>();
@@ -711,11 +716,9 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 		writeFileSync(
 			join(cwd, ".pi", "guard.local.json"),
 			JSON.stringify({
-				toolRules: {
-					allow: [{ tool: "gh_write", subject: "pr_comment:o/r#5" }],
-					ask: [{ tool: "gh_write", subject: "pr_comment:o/r#7" }],
-					deny: [{ tool: "gh_write", subject: "pr_comment:o/r#8" }],
-				},
+				allow: ["gh_write(pr_comment:o/r#5)"],
+				ask: ["gh_write(pr_comment:o/r#7)"],
+				deny: ["gh_write(pr_comment:o/r#8)"],
 			}),
 		);
 		for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
@@ -732,15 +735,16 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 					};
 					const params = { action: "pr_comment", repo: "o/r", pr: 5, body: "hi" };
 					if (profile === "research") {
-						await assert.rejects(ghWrite.execute("call-1", params, undefined, undefined, ctx), /denied in this profile/i);
+						await assert.rejects(ghWrite.execute("call-1", params, undefined, undefined, ctx), /denied in research/i);
 					} else {
 						const res = await ghWrite.execute("call-1", params, undefined, undefined, ctx);
 						assert.equal(res.details.outcome, "applied", profile);
 					}
-					if (["default", "allow-edits", "auto"].includes(profile)) {
+					assert.deepEqual(seenOptions, [], profile);
+					if (profile !== "research") {
+						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
+						assert.equal(unruled.details.outcome, "applied", profile);
 						assert.deepEqual(seenOptions, ["Allow once", "Deny"], profile);
-					} else {
-						assert.deepEqual(seenOptions, [], profile);
 					}
 				}
 				// An un-allowlisted subject still prompts once in trusted; ask rule prompts in trusted; deny rule blocks without prompting even in trusted/yolo.
@@ -764,23 +768,28 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 				assert.deepEqual(askOptions, ["Allow once", "Deny"]);
 
 				ctx.ui.select = async () => {
-					assert.fail("toolRules.deny must block without opening a dialog");
+					assert.fail("deny rule must block without opening a dialog");
 				};
 				await assert.rejects(
 					ghWrite.execute("call-2c", { action: "pr_comment", repo: "O/R", pr: 8, body: "hi" }, undefined, undefined, ctx),
 					/tool rule denies/i,
 				);
 
-				// Headless contexts (such as subagents) deny remote-write prompts in default.
+				// Headless contexts (such as subagents) allow allowlisted calls and deny unruled prompts in default.
 				await commands.get("guard")("profile default", ctx);
 				ctx.hasUI = false;
+				const headlessAllowed = await ghWrite.execute("call-3a", { action: "pr_comment", repo: "o/r", pr: 5, body: "hi" }, undefined, undefined, ctx);
+				assert.equal(headlessAllowed.details.outcome, "applied");
 				await assert.rejects(
-					ghWrite.execute("call-3", { action: "pr_comment", repo: "o/r", pr: 5, body: "hi" }, undefined, undefined, ctx),
+					ghWrite.execute("call-3", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx),
 					/headless structured prompts deny/i,
 				);
 			},
 		);
 	} finally {
+		if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+		if (oldUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldUserProfile;
+		rmSync(home, { recursive: true, force: true });
 		rmSync(cwd, { recursive: true, force: true });
 	}
 });

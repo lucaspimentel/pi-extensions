@@ -39,23 +39,94 @@ export function compilePattern(pattern: string): RegExp {
 	return new RegExp(`^${escaped}$`, "i");
 }
 
-/** A general tool rule. Subjects are adapter-defined opaque strings, not paths. */
+/** A general structured tool rule. Subjects are adapter-defined opaque strings, not paths. */
 export interface ToolRule {
 	tool: string;
 	subject?: string;
-	/** Exact is the default. Glob supports only * and ?, and is case-sensitive. */
-	match?: "exact" | "glob";
+	/** Exact is the default. Glob supports * and ? (case-sensitive); regex is /pattern/ (case-sensitive). */
+	match?: "exact" | "glob" | "regex";
 }
 
-/** Validate an untrusted general rule without widening malformed rules. */
+const TOP_LEVEL_RULE_RE = /^([A-Za-z0-9_]+)(?:\(([\s\S]*)\))?$/;
+
+export type ParsedTopLevelRule =
+	| { ok: true; kind: "host-shell"; raw: string }
+	| { ok: true; kind: "structured"; raw: string; rule: ToolRule }
+	| { ok: false; error: string };
+
+function escapeExactRegex(subject: string): string {
+	return subject
+		.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")
+		.replace(/\r/g, "\\r")
+		.replace(/\n/g, "\\n");
+}
+
+/** Format an exact structured tool rule string, escaping metacharacters via anchored regex only when needed. */
+export function formatExactToolRule(tool: string, subject: string): string {
+	if (subject === "" || /[?*\r\n]/.test(subject) || (subject.length >= 2 && subject.startsWith("/") && subject.endsWith("/"))) {
+		return `${tool}(/^${escapeExactRegex(subject)}$/)`;
+	}
+	return `${tool}(${subject})`;
+}
+
+/** Parse one entry from top-level allow/ask/deny into either a host-shell rule or a structured ToolRule. */
+export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
+	if (typeof value !== "string") return { ok: false, error: "must be a string" };
+	const trimmed = value.trim();
+	if (!trimmed) return { ok: false, error: "empty rule" };
+	const m = trimmed.match(TOP_LEVEL_RULE_RE);
+	if (!m) return { ok: false, error: "expected Tool or Tool(pattern)" };
+	const tool = m[1];
+	const pattern = m[2];
+	const normalized = normalizeTool(tool);
+	if (normalized === "bash") {
+		return { ok: false, error: 'use "HostBash(...)" instead of "Bash(...)"' };
+	}
+	if (normalized === "hostbash" || normalized === "pwsh") {
+		try {
+			const parsed = parseRule(trimmed);
+			if (!parsed) return { ok: false, error: "invalid host-shell rule" };
+		} catch (err) {
+			return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+		}
+		return { ok: true, kind: "host-shell", raw: trimmed };
+	}
+	if (pattern === undefined) {
+		return { ok: true, kind: "structured", raw: trimmed, rule: { tool } };
+	}
+	if (pattern === "") {
+		return { ok: false, error: "empty pattern in Tool(); omit parentheses for a tool-wide rule" };
+	}
+	if (pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+		try {
+			new RegExp(pattern.slice(1, -1));
+		} catch (err) {
+			return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+		}
+		return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "regex" } };
+	}
+	if (pattern.includes("*") || pattern.includes("?")) {
+		return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "glob" } };
+	}
+	return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "exact" } };
+}
+
+/** Validate a structured tool rule string without widening malformed rules. */
 export function parseToolRule(value: unknown): ToolRule | null {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-	const rule = value as Record<string, unknown>;
-	if (Object.keys(rule).some((key) => !["tool", "subject", "match"].includes(key))) return null;
-	if (typeof rule.tool !== "string" || !rule.tool || rule.tool !== rule.tool.trim()) return null;
-	if ("subject" in rule && typeof rule.subject !== "string") return null;
-	if ("match" in rule && (rule.match !== "exact" && rule.match !== "glob" || !("subject" in rule))) return null;
-	return { tool: rule.tool, ...("subject" in rule ? { subject: rule.subject as string } : {}), ...("match" in rule ? { match: rule.match as "exact" | "glob" } : {}) };
+	const parsed = parseTopLevelRule(value);
+	return parsed.ok && parsed.kind === "structured" ? parsed.rule : null;
+}
+
+/** True when a structured tool rule string is provably limited to an exact match of one of the reference subjects. */
+export function isExactStructuredRule(line: string, references: readonly string[]): boolean {
+	const parsed = parseToolRule(line);
+	if (!parsed || parsed.subject === undefined) return false;
+	if (parsed.match === "exact") return true;
+	if (parsed.match === "regex") {
+		const body = parsed.subject.slice(1, -1);
+		return references.some((reference) => body === `^${escapeExactRegex(reference)}$`);
+	}
+	return false;
 }
 
 /** Match one adapter-provided subject; tool-wide rules also match an absent subject. */
@@ -63,6 +134,7 @@ export function toolRuleMatches(rule: ToolRule, tool: string, subject?: string):
 	if (rule.tool !== tool) return false;
 	if (rule.subject === undefined) return true;
 	if (subject === undefined) return false;
+	if (rule.match === "regex") return new RegExp(rule.subject.slice(1, -1)).test(subject);
 	if (rule.match !== "glob") return rule.subject === subject;
 	// Dynamic programming avoids exponential regex backtracking on repeated stars.
 	// Array.from gives ? one Unicode code point, including a newline.

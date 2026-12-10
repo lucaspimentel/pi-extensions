@@ -230,13 +230,12 @@ test("fs_manage enforces prompts, allow rules, and filesystem safeguards", async
 		assert.equal(created.isError, undefined);
 		assert.equal(existsSync(join(cwd, "created-dir")), true);
 
-		// allow-edits with a configured glob allow rule executes without prompting.
+		// A configured glob allow rule executes without prompting even in default.
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
 		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({
-			toolRules: { allow: [{ tool: "fs_manage", subject: `mkdir:${join(cwd, "*")}`, match: "glob" }] },
+			allow: [`fs_manage(mkdir:${join(cwd, "*")})`],
 		}));
 		await handlers.session_start[0]({}, ctx);
-		await commands.get("guard")("profile allow-edits", ctx);
 		ctx.ui.select = async () => { throw new Error("should not prompt"); };
 		const ruleAllowed = await run("fs_manage", { action: "mkdir", path: "auto-dir" });
 		assert.equal(ruleAllowed.isError, undefined);
@@ -272,7 +271,7 @@ test("fs_manage enforces prompts, allow rules, and filesystem safeguards", async
 			writeFileSync(join(roRoot, "ro.txt"), "read-only");
 			writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({
 				readRoots: [roRoot],
-				toolRules: { allow: [{ tool: "fs_manage", subject: `move:destination:${join(cwd, "*")}`, match: "glob" }] },
+				allow: [`fs_manage(move:destination:${join(cwd, "*")})`],
 			}));
 			await handlers.session_start[0]({}, ctx);
 			await commands.get("guard")("profile allow-edits", ctx);

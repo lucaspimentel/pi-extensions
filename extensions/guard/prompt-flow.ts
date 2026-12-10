@@ -18,7 +18,7 @@
  */
 
 import type { ConfigScope, SuggestedPatch } from "./policy/suggest.ts";
-import { notExactShellRules, type AllowSavePlan } from "./policy/save.ts";
+import { notExactShellRules, notExactStructuredRules, type AllowSavePlan } from "./policy/save.ts";
 import type { Decision, GuardCall, HostShellExplanation } from "./policy/decision.ts";
 import type { Profile } from "./policy/profiles.ts";
 import type { StructuredCall } from "./policy/structured.ts";
@@ -333,15 +333,16 @@ export function structuredPromptDisplay(input: StructuredTitleInput): string {
 }
 
 /**
- * The save confirmation for a structured call: the exact rules an answer would
+ * The save confirmation for a structured call: the rule strings an answer would
  * persist, one per line, capped like the effect rows so the dialog stays
  * inside its row budget. The hidden rules are still saved and recorded.
  */
-export function structuredSavePreview(heading: string, rules: readonly { tool: string; subject: string }[]): string {
+export function structuredSavePreview(heading: string, rules: readonly string[], note?: string): string {
 	const lines = [heading, "These rules match each effect independently, including in future calls with other effects."];
-	for (const rule of rules.slice(0, STRUCTURED_ROW_CAP)) lines.push(`  ${rule.tool}: ${rule.subject} (exact)`);
+	for (const rule of rules.slice(0, STRUCTURED_ROW_CAP)) lines.push(`  ${rule}`);
 	const hidden = rules.length - STRUCTURED_ROW_CAP;
 	if (hidden > 0) lines.push(`  ... ${hidden} more rules`);
+	if (note) lines.push(note);
 	return lines.map(displayLine).join("\n");
 }
 
@@ -908,4 +909,76 @@ export async function runWriteEditPrompt(deps: WriteEditPromptDeps): Promise<Wri
 		return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolName} ${deps.path}`) };
 	}
 	throw new Error(`guard: unexpected write/edit approval answer: ${answer}`);
+}
+
+export type StructuredFlowOutcome =
+	| { kind: "allow-once" }
+	| { kind: "deny" }
+	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[] };
+
+export interface StructuredPromptDeps {
+	io: PromptFlowIO;
+	signal: AbortSignal;
+	tool: string;
+	summary: string;
+	title: string;
+	options: readonly string[];
+	defaultRules: readonly string[];
+	references: readonly string[];
+	destination: DestinationFor;
+	parseRules(text: string): { ok: true; rules: string[] } | { ok: false; error: string };
+	validateRules(intent: "allow" | "deny", rules: readonly string[]): { ok: true } | { ok: false; error: string };
+}
+
+function notExactStructuredNoteFor(text: string, references: readonly string[]): string | undefined {
+	const count = notExactStructuredRules(text, references).length;
+	if (count === 0) return undefined;
+	return count === 1
+		? "Note: this rule is not limited to the exact effect shown; it may match other targets and actions."
+		: `Note: ${count} of these rules are not limited to the exact effects shown; they may match other targets and actions.`;
+}
+
+/**
+ * Run the structured-tool approval flow. Capable TUI hosts (with io.editor)
+ * open a rule editor prefilled with the call's exact rule strings so the user
+ * can save exact rules or edit them into globs (e.g. git_write(commit:*)),
+ * followed by a Confirm/Edit/Cancel preview. Hosts without an editor fall back
+ * to a direct Confirm/Cancel preview of the exact rule strings.
+ */
+export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<StructuredFlowOutcome> {
+	const { io, signal } = deps;
+	const choice = await io.select(deps.title, [...deps.options], signal);
+	if (choice === "Allow once") return { kind: "allow-once" };
+	if (!choice || !deps.options.includes(choice) || !choice.startsWith("Save ")) return { kind: "deny" };
+	const intent = choice.startsWith("Save allow") ? "allow" : "deny";
+	const scope = choice.endsWith("(project)") ? "project" : "user";
+	const heading = `${choice} to ${deps.destination(scope)}`;
+	if (!io.editor) {
+		const preview = structuredSavePreview(heading, deps.defaultRules);
+		const confirm = await io.select(preview, ["Confirm", "Cancel"], signal);
+		return confirm === "Confirm" ? { kind: "save", intent, scope, rules: [...deps.defaultRules] } : { kind: "deny" };
+	}
+	const noteFor = (text: string): string | undefined => notExactStructuredNoteFor(text, deps.references);
+	let currentText = deps.defaultRules.join("\n");
+	const editorTitle = `Edit the ${intent} rules to save (${scope})\n${displayLine(deps.summary)}\nOne rule per line for ${deps.tool} (exact unless * or ? is used, e.g. ${deps.tool}(action:*))`;
+	const runEditor = async (): Promise<EditorLoopResult> => {
+		const result = await editorSaveLoop(io, signal, {
+			title: editorTitle,
+			consequence: "cancelling or empty submission denies the current call without saving",
+			prefill: currentText,
+			noteFor,
+			parse: deps.parseRules,
+			validate: (rules) => deps.validateRules(intent, rules),
+		});
+		if (result.kind === "ok") currentText = result.text;
+		return result;
+	};
+	const preview = await previewLoop(io, signal, {
+		previewText: "",
+		runEditor,
+		buildPreview: (rules) => structuredSavePreview(heading, rules, noteFor(rules.join("\n"))),
+		cancelActionLabel: "Cancel",
+	});
+	if (preview.kind === "cancelled") return { kind: "deny" };
+	return { kind: "save", intent, scope, rules: preview.rules };
 }

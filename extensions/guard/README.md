@@ -37,31 +37,44 @@ with the kind, the adapter's label, and the path Guard itself checked (shortened
 to `./x` for the cwd and `~/x` for home); a remote-write effect adds its exact
 subject on a continuation row. At most five rendered rows are shown (a remote
 effect costs two) with `... N more effects`, and a save confirmation lists one
-`tool: subject (exact)` line per rule the same way. Every line is escaped
+rule string (for example `git_write(commit:*)`) per line the same way. Every line is escaped
 (control, format/zero-width/bidi, and line-separator characters become visible `\u{1b}` text) and windowed to
 300 characters. An adapter supplies its summary and labels as display text only:
 the staleness check uses `executionIdentity`, so a cosmetic change can never move
-what an approval covers. `toolRules` do not change permissions
+what an approval covers. Top-level structured rules do not change permissions
 for `write`, `edit`, or unrelated tools that keep their existing routes. When
 Guard is not loaded in the process, `executeStructured` passes `grant = null`
 so tools run without Guard-derived safeguards; once Guard is loaded, missing or
 invalid authorization fails closed.
 
-For an enrolled tool, `toolRules` has `deny`, `ask`, and `allow` arrays of
-objects such as `{ "tool": "fs_manage", "subject": "mkdir:/repo/*", "match": "glob" }`.
-Tool names and subjects are case-sensitive. An omitted subject matches the
-whole tool; exact subjects are the default, while `"match": "glob"` enables `*`
-and `?` (`*` also matches `/`). Deny takes precedence over ask, then allow;
-every effect also passes its independent safety checks. Safe `local-read`
-effects (`decideLocalRead` allowing in-root/`readRoots`, or non-masked paths in
-`yolo`/`unrestricted`) auto-allow unless a `deny` or `ask` rule matches;
-`local-write` effects require a matching `allow` rule or once approval (in
-`default` and `auto`, the independent write prompt means an allow rule cannot
-clear them). Invalid tool-rule configuration denies enrolled calls.
-Interactive exact saves apply to each displayed effect independently, including
-in future calls. Remote-write effects offer once-only approval, not persistence.
+Structured tool rules live in top-level `allow`, `ask`, and `deny` string arrays
+in `guard.json` / `.pi/guard.local.json` alongside `HostBash(...)` / `Pwsh(...)`
+rules (legacy `hostBash.{allow,ask,deny}` stays readable and merges with top-level
+shell entries; the removed `toolRules` key warns and fails closed for enrolled
+tools). Each structured rule is `Tool` (whole tool) or `Tool(pattern)` where
+both tool name and subject are case-sensitive: patterns without `*` or `?` match
+the exact subject (for example `git_write(commit:/repo)`), patterns with `*` or
+`?` use glob matching (`*` also matches `/`, for example `git_write(commit:*)`
+or `fs_manage(mkdir:/repo/*)`), and `/regex/` uses a case-sensitive JS regex
+(used automatically by exact saves when a subject contains `*`, `?`, newlines,
+or leading/trailing `/`). Empty `Tool()` and `Bash(...)` (use `HostBash(...)`)
+are rejected and fail closed for enrolled tools. Deny takes precedence over ask,
+then allow across both scopes; every effect also passes its independent safety
+and containment gates (`research` denies writes, secret masks deny reads,
+protected paths and out-of-root `readRoots`/`writeRoots` still gate). Safe
+`local-read` effects auto-allow unless a `deny` or `ask` rule matches;
+`local-write` and `remote-write` effects require a matching `allow` rule or once
+approval, and a matching `allow` rule authorizes them in `default`, `auto`, and
+`allow-edits` as well as `trusted`+ whenever those hard safety gates pass.
+On capable TUI hosts, interactive Save allow/deny opens a rule editor prefilled
+with the call's exact rule strings so you can save them as-is or edit them into
+globs before confirming; non-editor hosts (RPC) confirm the exact strings
+directly. Saved rules apply to each matching effect independently, including in
+future calls. Remote-write effects offer once-only approval in the dialog (no
+interactive save), while configured `allow` rules in `guard.json` authorize them
+outside `research`.
 
-Path checks and `toolRules` subjects at the hook are lexical (normalized
+Path checks and structured rule subjects at the hook are lexical (normalized
 absolute paths, not symlink or case aliases, so a `deny` rule on one spelling
 does not match an alias). They do not establish physical containment or prevent
 symlink replacement and check/use races. Each enrolled tool binds its validated
@@ -581,9 +594,12 @@ adds a `tool_result` filter that drops matches from masked files.
 ### guard.json
 
 User scope `~/.pi/agent/guard.json`, project scope `<cwd>/.pi/guard.local.json`
-(machine-local). Keys: `cycleShortcut`, `protectedPaths`, `maskPatterns`,
+(machine-local). Keys: `cycleShortcut`, `allow` / `ask` / `deny` (top-level
+rule string lists for `HostBash(...)`, `Pwsh(...)`, and enrolled structured
+tools like `git_write(commit:*)`), `protectedPaths`, `maskPatterns`,
 `maskExceptions`, `webFetchAllow` (URL globs or `/regex/`), `hostBash`
-(`allow`/`ask`/`deny` lists of `HostBash(...)` / `Pwsh(...)` rules),
+(legacy `allow`/`ask`/`deny` lists of `HostBash(...)` / `Pwsh(...)` rules,
+merged with top-level shell rules),
 `readRoots`, `writeRoots`, `toolClasses` (name/glob -> class),
 `bashValidators`, the `model` classifier pin, and
 the `classifierEnvironment` /

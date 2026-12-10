@@ -19,6 +19,7 @@ async function gitHarness(fn: (h: {
 	home: string;
 	ctx: any;
 	answers: string[];
+	handlers: Record<string, Function[]>;
 	run: (tool: "git_read" | "git_write", params: unknown) => Promise<any>;
 }) => Promise<void>) {
 	const home = mkdtempSync(join(tmpdir(), "git-write-home-"));
@@ -85,7 +86,7 @@ async function gitHarness(fn: (h: {
 				return { block: true, reason: String(err) };
 			}
 		};
-		await fn({ cwd, home, ctx, answers, run });
+		await fn({ cwd, home, ctx, answers, handlers, run });
 	} finally {
 		for (const shutdown of handlers.session_shutdown ?? []) await shutdown({}, ctx);
 		if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
@@ -405,4 +406,27 @@ test("git adapters name each action for the approval dialog without leaking mess
 	const global = gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd);
 	assert.equal(global.summaryCoversEffects, undefined, "two effects are never collapsed");
 	assert.deepEqual(global.effects.map((effect) => effect.label), ["git config", "read global config"]);
+});
+
+test("top-level allow rule git_write(commit:*) authorizes commit in default without allowing commit-amend", async () => {
+	await gitHarness(async ({ cwd, ctx, answers, handlers, run }) => {
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["git_write(commit:*)"] }));
+		await handlers.session_start[0]({}, ctx);
+
+		writeFileSync(join(cwd, "a.txt"), "hello\n");
+		answers.push("Allow once");
+		const staged = await run("git_write", { action: "stage", paths: ["a.txt"] });
+		assert.equal(staged.isError, undefined);
+
+		let prompted = 0;
+		ctx.ui.select = async () => { prompted++; return "Allow once"; };
+		const committed = await run("git_write", { action: "commit", message: "allowed by glob" });
+		assert.equal(committed.isError, undefined);
+		assert.equal(prompted, 0);
+
+		const amended = await run("git_write", { action: "commit", message: "amend still prompts", amend: true });
+		assert.equal(amended.isError, undefined);
+		assert.equal(prompted, 1);
+	});
 });

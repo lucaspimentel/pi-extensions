@@ -20,7 +20,7 @@ function lockHolder(home: string, cwd: string) {
 		withGuardConfigTransaction(cwd, home, (tx) => {
 			process.stdout.write("locked\\n");
 			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
-			tx.write("user", { ...tx.user, toolRules: { deny: [{ tool: "test_copy" }] } });
+			tx.write("user", { ...tx.user, deny: ["test_copy"] });
 		});
 	`;
 	const child = spawn(process.execPath, ["--input-type=module", "-e", source, home, cwd], { stdio: ["ignore", "pipe", "pipe"] });
@@ -143,7 +143,7 @@ test("config changes during approval refuse the call", async () => {
 	await harness(async ({ call, ctx, cwd }) => {
 		ctx.ui.select = async () => {
 			mkdirSync(join(cwd, ".pi"), { recursive: true });
-			writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ toolRules: { deny: [{ tool: "test_copy" }] } }));
+			writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ deny: ["test_copy"] }));
 			return "Allow once";
 		};
 		const blocked = await call({ source: join(cwd, "a"), destination: join(cwd, "b") });
@@ -185,7 +185,7 @@ test("an interprocess revocation after the final comparison refuses a structured
 		assert.equal(blocked.block, true);
 		assert.match(blocked.reason, /guard config changed before save/);
 		assert.deepEqual(executed, []);
-		assert.deepEqual(JSON.parse(readFileSync(userConfigPath(home), "utf8")).toolRules.deny, [{ tool: "test_copy" }]);
+		assert.deepEqual(JSON.parse(readFileSync(userConfigPath(home), "utf8")).deny, ["test_copy"]);
 		assert.equal(existsSync(join(cwd, ".pi", "guard.local.json")), false);
 		assert.equal(existsSync(`${userConfigPath(home)}.lock`), false);
 		assert.equal(existsSync(`${projectConfigPath(cwd)}.lock`), false);
@@ -193,15 +193,14 @@ test("an interprocess revocation after the final comparison refuses a structured
 });
 
 test("exact allow save survives reload and does not cover a different subject", async () => {
-	await harness(async ({ call, answers, cwd, handlers, ctx, commands }) => {
-		await commands.get("guard")("profile allow-edits", ctx);
+	await harness(async ({ call, answers, cwd, handlers, ctx }) => {
 		const path = join(cwd, "literal*?");
 		answers.push("Save allow (project)", "Confirm");
 		assert.equal(await call({ path }), undefined);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
-		assert.deepEqual(stored.toolRules.allow, [{ tool: "test_copy", subject: path, match: "exact" }]);
+		assert.equal(stored.allow.length, 1);
+		assert.match(stored.allow[0], /^test_copy\(\/\^.*\$\/\)$/);
 		await handlers.session_start[0]({}, ctx);
-		await commands.get("guard")("profile allow-edits", ctx);
 		answers.push("Deny");
 		assert.equal(await call({ path }), undefined);
 		assert.deepEqual(answers, ["Deny"]);
@@ -241,10 +240,9 @@ test("deny persistence writes exact rules and blocks subsequent call", async () 
 		answers.push("Save deny (project)", "Confirm");
 		assert.equal((await call(input)).block, true);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
-		assert.deepEqual(stored.toolRules.deny, [
-			{ tool: "test_copy", subject: `read:${input.source}`, match: "exact" },
-			{ tool: "test_copy", subject: `write:${input.destination}`, match: "exact" },
-		]);
+		assert.equal(stored.deny.length, 2);
+		assert.match(stored.deny[0], /^test_copy\(\/\^read:.*\$\/\)$/);
+		assert.match(stored.deny[1], /^test_copy\(\/\^write:.*\$\/\)$/);
 		answers.push("Allow once");
 		const blocked = await call(input);
 		assert.equal(blocked.block, true);
@@ -404,11 +402,11 @@ test("structured decisions and prompt records describe authorization", async () 
 	});
 });
 
-test("remote configured allows respect profile gates and remote dialogs never offer saves", async () => {
+test("remote configured allows authorize across non-research profiles and remote dialogs never offer saves", async () => {
 	const remoteAdapter = (input: any) => ({ identity: JSON.stringify(input), summary: `post to ${input.target}`, effects: [{ kind: "remote-write" as const, subject: `post:${input.target}`, label: "post" }] });
-	await harness(async ({ call, ctx, cwd, handlers, commands, answers, entries, emitted }) => {
+	await harness(async ({ call, ctx, cwd, handlers, commands, entries, emitted }) => {
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ toolRules: { allow: [{ tool: "test_copy", subject: "post:target" }] } }));
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["test_copy(post:target)"] }));
 		await handlers.session_start[0]({}, ctx);
 		for (const profile of ALL_PROFILES) {
 			await commands.get("guard")(`profile ${profile}`, ctx);
@@ -417,8 +415,12 @@ test("remote configured allows respect profile gates and remote dialogs never of
 			const result = await call({ target: "target" });
 			if (profile === "research") assert.equal(result.block, true, profile);
 			else assert.equal(result, undefined, profile);
-			if (["default", "allow-edits", "auto"].includes(profile)) assert.deepEqual(options, ["Allow once", "Deny"], profile);
-			else assert.deepEqual(options, [], profile);
+			assert.deepEqual(options, [], `allowlisted remote call must not prompt in ${profile}`);
+			if (profile !== "research") {
+				const unruled = await call({ target: "other" });
+				assert.equal(unruled, undefined, profile);
+				assert.deepEqual(options, ["Allow once", "Deny"], `unruled remote dialog must never offer saves in ${profile}`);
+			}
 		}
 		assert.ok(entries.some((entry: any) => entry.outcome === "deny"));
 		assert.ok(emitted.some(([name, data]: any) => name === "guard:decision" && data.action === "allow"));
@@ -432,8 +434,7 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		answers.push("Allow once");
 		assert.equal(await call({ source: join(cwd, "a"), destination: join(cwd, "b") }), undefined);
 		const title = titles[0];
-		// The safety reason is the header: it is the explanation, not a subject.
-		assert.match(title.split("\n")[0], /^guard: test_copy: .*requires approval/);
+		assert.match(title.split("\n")[0], /^guard: test_copy: requires approval/);
 		assert.equal(title.split("\n")[1], `copy ${join(cwd, "a")} to ${join(cwd, "b")}`);
 		const lines = title.split("\n");
 		assert.ok(lines.includes(`  local-read   read .${sep}a`), title);
@@ -448,12 +449,11 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 			{ kind: "local-read", path: join(cwd, "a"), subject: `read:${join(cwd, "a")}` },
 			{ kind: "local-write", path: join(cwd, "b"), subject: `write:${join(cwd, "b")}` },
 		]);
-		// The reason stays the safety reason; only the headline is shortened for the dialog.
-		assert.equal(record.reason, "write/edit requires approval in the default profile");
+		assert.equal(record.reason, `structured tool requires approval: write:${join(cwd, "b")}`);
 	});
 });
 
-test("the save preview lists exact rules instead of JSON", async () => {
+test("the save preview lists rule strings instead of JSON", async () => {
 	await harness(async ({ call, ctx, cwd, answers, entries }) => {
 		const titles: string[] = [];
 		ctx.ui.select = async (title: string, options: string[]) => { titles.push(title); return answers.shift() ?? options[0]; };
@@ -462,8 +462,8 @@ test("the save preview lists exact rules instead of JSON", async () => {
 		const preview = titles[1];
 		assert.match(preview, /^Save allow \(project\) to /);
 		assert.match(preview, /These rules match each effect independently/);
-		assert.ok(preview.split("\n").some((line) => line === `  test_copy: read:${join(cwd, "a")} (exact)`), preview);
-		assert.ok(preview.split("\n").some((line) => line === `  test_copy: write:${join(cwd, "b")} (exact)`), preview);
+		assert.ok(preview.split("\n").some((line) => line === `  test_copy(read:${join(cwd, "a")})`), preview);
+		assert.ok(preview.split("\n").some((line) => line === `  test_copy(write:${join(cwd, "b")})`), preview);
 		assert.doesNotMatch(preview, /Effects:/);
 		assert.doesNotMatch(preview, /Exact rules:/);
 		assert.equal(entries.at(-1).outcome, "deny-once");
@@ -473,7 +473,7 @@ test("the save preview lists exact rules instead of JSON", async () => {
 test("a record is written for a deny and a headless refusal with the title that would have shown", async () => {
 	await harness(async ({ call, ctx, cwd, entries, handlers }) => {
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ toolRules: { deny: [{ tool: "test_copy" }] } }));
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ deny: ["test_copy"] }));
 		// Re-read the config so the signature check sees the deny rule.
 		await handlers.session_start[0]({}, ctx);
 		ctx.ui.select = async () => { throw new Error("no dialog expected"); };

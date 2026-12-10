@@ -19,6 +19,7 @@ import {
 	formatCommandBlock,
 	runExecutionPrompt,
 	runReadGrantPrompt,
+	runStructuredPrompt,
 	runWriteEditPrompt,
 	sanitizeDisplayText,
 	structuredPromptDisplay,
@@ -35,7 +36,7 @@ import {
 import type { AllowSavePlan } from "../extensions/guard/policy/save.ts";
 import { mergeConfig, type GuardConfig } from "../extensions/guard/policy/config.ts";
 import { decide as decidePolicy, explainHostShellCommand as explainHostShellCommandPolicy, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "../extensions/guard/policy/decision.ts";
-import { parseReadRootInput, parseShellRuleLines, planAllowSave as planAllowSavePolicy, planDenyRules as planDenyRulesPolicy, validateShellAllowSave as validateShellAllowSavePolicy, validateShellSave as validateShellSavePolicy } from "../extensions/guard/policy/save.ts";
+import { parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, planAllowSave as planAllowSavePolicy, planDenyRules as planDenyRulesPolicy, validateShellAllowSave as validateShellAllowSavePolicy, validateShellSave as validateShellSavePolicy } from "../extensions/guard/policy/save.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 
 function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj"): ReturnType<typeof mergeConfig> {
@@ -1334,27 +1335,99 @@ test("the prompt record keeps the structured title unescaped but shortened", () 
 	assert.equal(structuredPromptDisplay(input).split("\n").length, 3);
 });
 
-test("the save preview lists the exact rules and keeps the independence sentence", () => {
+test("the save preview lists the rule strings and keeps the independence sentence", () => {
 	const preview = structuredSavePreview("Save allow (project) to /home/user/proj/.pi/guard.local.json", [
-		{ tool: "fs_manage", subject: `mkdir:${STRUCTURED_CWD}/x` },
-		{ tool: "fs_manage", subject: `remove:${STRUCTURED_CWD}/y` },
+		`fs_manage(mkdir:${STRUCTURED_CWD}/x)`,
+		`fs_manage(remove:${STRUCTURED_CWD}/y)`,
 	]);
 	assert.equal(
 		preview,
 		[
 			"Save allow (project) to /home/user/proj/.pi/guard.local.json",
 			"These rules match each effect independently, including in future calls with other effects.",
-			`  fs_manage: mkdir:${STRUCTURED_CWD}/x (exact)`,
-			`  fs_manage: remove:${STRUCTURED_CWD}/y (exact)`,
+			`  fs_manage(mkdir:${STRUCTURED_CWD}/x)`,
+			`  fs_manage(remove:${STRUCTURED_CWD}/y)`,
 		].join("\n"),
 	);
-	const many = structuredSavePreview("Save allow (user) to /home/user/.pi/guard.json", Array.from({ length: 7 }, (_, i) => ({ tool: "t", subject: `s:${i}` })));
+	const many = structuredSavePreview("Save allow (user) to /home/user/.pi/guard.json", Array.from({ length: 7 }, (_, i) => `t(s:${i})`));
 	assert.equal(many.split("\n").length, 2 + STRUCTURED_ROW_CAP + 1);
 	assert.equal(many.split("\n").at(-1), "  ... 2 more rules");
-	assert.equal(structuredSavePreview("h", Array.from({ length: 6 }, (_, i) => ({ tool: "t", subject: `s:${i}` }))).split("\n").at(-1), "  ... 1 more rules");
+	assert.equal(structuredSavePreview("h", Array.from({ length: 6 }, (_, i) => `t(s:${i})`)).split("\n").at(-1), "  ... 1 more rules");
 	for (const text of [preview, many]) {
 		assert.doesNotMatch(text, /Effects:/);
 		assert.doesNotMatch(text, /Exact rules:/);
+	}
+});
+
+test("runStructuredPrompt opens the editor on capable hosts so users can save glob shorthand", async () => {
+	const notices: string[] = [];
+	const previews: string[] = [];
+	const prefills: string[] = [];
+	const selects = ["Save allow (user)", "Edit", "Confirm"];
+	const edits = ["HostBash(*)", "git_write(stage:*)", "git_write(commit:*)", "git_write(commit:*)"];
+	const io = {
+		select: async (title: string) => {
+			previews.push(title);
+			return selects.shift();
+		},
+		editor: async (_title: string, prefill: string, _signal: AbortSignal, noteFor?: (text: string) => string | undefined) => {
+			prefills.push(prefill);
+			const next = edits.shift();
+			if (next !== undefined && noteFor) noteFor(next);
+			return next;
+		},
+		inputText: async () => undefined,
+		notify: (message: string) => { notices.push(message); },
+	};
+	const outcome = await runStructuredPrompt({
+		io,
+		signal: new AbortController().signal,
+		tool: "git_write",
+		summary: "commit staged changes in .",
+		title: "guard: git_write: requires approval",
+		options: ["Allow once", "Deny", "Save allow (project)", "Save allow (user)", "Save deny (project)", "Save deny (user)"],
+		defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
+		references: [`commit:${STRUCTURED_CWD}`],
+		destination: (scope) => scope === "user" ? "/home/user/.pi/agent/guard.json" : `${STRUCTURED_CWD}/.pi/guard.local.json`,
+		parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
+		validateRules: (_intent, rules) => rules.includes("git_write(commit:*)")
+			? { ok: true }
+			: { ok: false, error: "does not match commit" },
+	});
+	assert.deepEqual(outcome, { kind: "save", intent: "allow", scope: "user", rules: ["git_write(commit:*)"] });
+	assert.equal(prefills[0], `git_write(commit:${STRUCTURED_CWD})`);
+	// Wrong tool and ineffective edit looped with warnings, preserving the submitted text.
+	assert.equal(prefills[1], "HostBash(*)");
+	assert.equal(prefills[2], "git_write(stage:*)");
+	// Clicking Edit from the preview reopened with the previous valid text.
+	assert.equal(prefills[3], "git_write(commit:*)");
+	assert.ok(notices.some((n) => n.includes("rule tool must be git_write")));
+	assert.ok(notices.some((n) => n.includes("does not match commit")));
+	assert.match(previews[1], /git_write\(commit:\*\)/);
+	assert.match(previews[1], /not limited to the exact effect shown/);
+});
+
+test("runStructuredPrompt denies without saving when the editor is cancelled or submitted empty", async () => {
+	for (const submitted of [undefined, "   \n  "]) {
+		const outcome = await runStructuredPrompt({
+			io: {
+				select: async () => "Save allow (project)",
+				editor: async () => submitted,
+				inputText: async () => undefined,
+				notify: () => {},
+			},
+			signal: new AbortController().signal,
+			tool: "git_write",
+			summary: "commit",
+			title: "guard: git_write: requires approval",
+			options: ["Allow once", "Deny", "Save allow (project)"],
+			defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
+			references: [`commit:${STRUCTURED_CWD}`],
+			destination: () => `${STRUCTURED_CWD}/.pi/guard.local.json`,
+			parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
+			validateRules: () => ({ ok: true }),
+		});
+		assert.deepEqual(outcome, { kind: "deny" });
 	}
 });
 
