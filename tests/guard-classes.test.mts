@@ -313,11 +313,11 @@ test("isToolClass validates class names", () => {
 test("suggestRule: host shell suggests glob commands, never prefixes", () => {
 	const policy = makePolicy();
 	const two = suggestRule({ kind: "host-shell", shell: "host-bash", command: "cargo test --release foo" }, policy);
-	assert.deepEqual(two, { hostBash: { allow: ["HostBash(cargo test --release foo)"] } });
+	assert.deepEqual(two, { allow: ["HostBash(cargo test --release foo)"] });
 	const one = suggestRule({ kind: "host-shell", shell: "host-bash", command: "make" }, policy);
-	assert.deepEqual(one, { hostBash: { allow: ["HostBash(make)"] } });
+	assert.deepEqual(one, { allow: ["HostBash(make)"] });
 	const pwsh = suggestRule({ kind: "host-shell", shell: "pwsh", command: "Get-Content x.txt" }, policy);
-	assert.deepEqual(pwsh, { hostBash: { allow: ["Pwsh(Get-Content x.txt)"] } });
+	assert.deepEqual(pwsh, { allow: ["Pwsh(Get-Content x.txt)"] });
 	assert.equal(suggestRule({ kind: "host-shell", shell: "host-bash", command: "" }, policy), null);
 	assert.equal(suggestRule({ kind: "host-shell", shell: "host-bash", command: "echo a\necho b" }, policy), null);
 });
@@ -327,8 +327,8 @@ test("wildcard host suggestions match exactly and do not grow prefixes", () => {
 	const policy = makePolicy();
 	const patch = effectiveAllowSuggestion({ kind: "host-shell", shell: "host-bash", command }, policy);
 	assert.ok(patch);
-	assert.ok(patch.hostBash!.allow![0].startsWith("HostBash(/^"), "wildcards use an exact regex");
-	const parsed = parseRule(patch.hostBash!.allow![0])!;
+	assert.ok(patch.allow![0].startsWith("HostBash(/^"), "wildcards use an exact regex");
+	const parsed = parseRule(patch.allow![0])!;
 	assert.equal(ruleMatches(parsed, "HostBash", { command }, policy.cwd), true);
 	assert.equal(ruleMatches(parsed, "HostBash", { command: command + " extra" }, policy.cwd), false, "the glob stays anchored");
 	assert.equal(ruleMatches(parsed, "HostBash", { command: command.replace("*?", "AB") }, policy.cwd), false);

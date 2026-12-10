@@ -275,7 +275,7 @@ export function saveToolRulesInTransaction(
 	scope: "user" | "project",
 	intent: "allow" | "deny",
 	rules: readonly string[],
-	expectedTool?: string,
+	expectedTool: string,
 ): void {
 	const warnings = [...tx.warnings];
 	const existing = tx[scope];
@@ -285,23 +285,12 @@ export function saveToolRulesInTransaction(
 	for (const raw of rules) {
 		const parsed = parseTopLevelRule(raw);
 		if (!parsed.ok || parsed.kind !== "structured") throw new Error(`invalid structured tool rule: ${String(raw)}`);
-		if (expectedTool !== undefined && parsed.rule.tool !== expectedTool) {
+		if (parsed.rule.tool !== expectedTool) {
 			throw new Error(`rule tool '${parsed.rule.tool}' does not match '${expectedTool}'`);
 		}
 		if (!current.includes(parsed.raw)) current.push(parsed.raw);
 	}
 	tx.write(scope, { ...existing, [intent]: current });
-}
-
-export function saveToolRules(
-	scope: "user" | "project",
-	cwd: string,
-	intent: "allow" | "deny",
-	rules: readonly string[],
-	expectedTool?: string,
-	home: string = homedir(),
-): void {
-	withGuardConfigTransaction(cwd, home, (tx) => saveToolRulesInTransaction(tx, scope, intent, rules, expectedTool));
 }
 
 /**

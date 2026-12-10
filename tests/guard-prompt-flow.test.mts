@@ -533,7 +533,7 @@ test("save allow: confirm returns the reviewed patch for the chosen scope", asyn
 	assert.equal(outcome.kind, "save-allow");
 	assert.equal(outcome.scope, "user");
 	assert.deepEqual(outcome.rules, rules);
-	assert.deepEqual(outcome.patch, { hostBash: { allow: rules } });
+	assert.deepEqual(outcome.patch, { allow: rules });
 });
 
 test("save allow: an empty editor submission approves once without saving", async () => {
@@ -960,7 +960,7 @@ test("save deny: confirm returns the reviewed patch with steering collected befo
 	assert.equal(outcome.kind, "save-deny");
 	assert.equal(outcome.scope, "user");
 	assert.deepEqual(outcome.rules, ["HostBash(/^echo a$/)", "HostBash(/^curl https:\\/\\/example\\.com$/)"]);
-	assert.deepEqual(outcome.patch, { hostBash: { deny: outcome.rules } });
+	assert.deepEqual(outcome.patch, { deny: outcome.rules });
 	assert.equal(outcome.steering, "stop using curl");
 	assert.ok(calls.input.length >= 1);
 });
@@ -1385,7 +1385,8 @@ test("runStructuredPrompt opens the editor on capable hosts so users can save gl
 		tool: "git_write",
 		summary: "commit staged changes in .",
 		title: "guard: git_write: requires approval",
-		options: ["Allow once", "Deny", "Save allow (project)", "Save allow (user)", "Save deny (project)", "Save deny (user)"],
+		canSaveAllow: true,
+		remote: false,
 		defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
 		references: [`commit:${STRUCTURED_CWD}`],
 		destination: (scope) => scope === "user" ? "/home/user/.pi/agent/guard.json" : `${STRUCTURED_CWD}/.pi/guard.local.json`,
@@ -1420,7 +1421,8 @@ test("runStructuredPrompt denies without saving when the editor is cancelled or 
 			tool: "git_write",
 			summary: "commit",
 			title: "guard: git_write: requires approval",
-			options: ["Allow once", "Deny", "Save allow (project)"],
+			canSaveAllow: true,
+			remote: false,
 			defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
 			references: [`commit:${STRUCTURED_CWD}`],
 			destination: () => `${STRUCTURED_CWD}/.pi/guard.local.json`,

@@ -71,7 +71,7 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 			if (/[\r\n]/.test(call.command)) return null;
 			if (call.shell === "pwsh") {
 				if (!call.command.trim()) return null;
-				return { hostBash: { allow: [`Pwsh(${call.command})`] } };
+				return { allow: [`Pwsh(${call.command})`] };
 			}
 			if (analysis === null || analysis.cause !== null || analysis.calls.length === 0) return null;
 			// Active shell expansion can never be pre-authorized by a legacy
@@ -83,7 +83,7 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 					? step.subject : stripTrailingHarmlessRedirects(step.subject, true);
 			});
 			if (subjects.some((subject) => subject === null || !subject.trim() || /[\r\n]/.test(subject))) return null;
-			return { hostBash: { allow: dedupe(subjects.map((subject) => globAllowRule("host-bash", subject!))) } };
+			return { allow: dedupe(subjects.map((subject) => globAllowRule("host-bash", subject!))) };
 		}
 		case "web-fetch": {
 			const host = urlHost(call.url);
@@ -158,10 +158,10 @@ export type ConfigScope = "user" | "project";
 export function effectiveAllowSuggestion(call: GuardCall, policy: PolicyState, analysis: ShellCommandAnalysis | null): SuggestedPatch | null {
 	if (decide(policy, call, analysis).provenance === "explicit-ask") return null;
 	const patch = suggestRule(call, policy, analysis);
-	if (!patch?.hostBash?.allow) return null;
+	if (!patch?.allow) return null;
 	const config: ResolvedGuardConfig = {
 		...policy.config,
-		hostBash: { ...policy.config.hostBash, allow: dedupe([...policy.config.hostBash.allow, ...patch.hostBash.allow]) },
+		hostBash: { ...policy.config.hostBash, allow: dedupe([...policy.config.hostBash.allow, ...patch.allow]) },
 	};
 	return decide({ ...policy, config }, call, analysis).action === "allow" ? patch : null;
 }

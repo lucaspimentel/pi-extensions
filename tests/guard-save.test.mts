@@ -403,7 +403,7 @@ test("tilde commands save a readable rule that round-trips through compile and m
 		const plan = planAllowSavePolicy(call, policy, explanation, analysis);
 		const suggestion = suggestRule(call, policy, analysis);
 		assert.ok(plan !== null, `plan for ${command}`);
-		const rule = suggestion?.hostBash?.allow?.[0];
+		const rule = suggestion?.allow?.[0];
 		assert.ok(rule, `suggestion for ${command}`);
 		// The saved rule compiles and matches the subject that produced it...
 		const subject = explanation.steps[0].allowSubject!;
@@ -413,12 +413,12 @@ test("tilde commands save a readable rule that round-trips through compile and m
 	}
 	// A readable tilde rule never reaches the quoted/escaped literal spelling.
 	const tilde = shellCall("cd ~/x");
-	const tildeRule = suggestRule(tilde, policy, analysisForSync(tilde))!.hostBash!.allow![0];
+	const tildeRule = suggestRule(tilde, policy, analysisForSync(tilde))!.allow![0];
 	assert.equal(tildeRule, "HostBash(cd ~/x)");
 	for (const literal of ["cd '~/x'", String.raw`cd \~/x`]) {
 		const literalCall = shellCall(literal);
 		assert.equal(explainHostShellCommandPolicy(literalCall, allowed(tildeRule), analysisForSync(literalCall)).decision.action, "prompt", literal);
-		const literalRule = suggestRule(literalCall, policy, analysisForSync(literalCall))!.hostBash!.allow![0];
+		const literalRule = suggestRule(literalCall, policy, analysisForSync(literalCall))!.allow![0];
 		assert.equal(explainHostShellCommandPolicy(tilde, allowed(literalRule), analysisForSync(tilde)).decision.action, "prompt", literalRule);
 	}
 	// Mixed expansion (glob or dynamic anywhere in the word) keeps refusing saves.

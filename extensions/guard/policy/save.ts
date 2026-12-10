@@ -44,6 +44,10 @@ function shellRuleLineIsExact(line: string, references: readonly string[]): bool
 	return !pattern.includes("*") && !pattern.includes("?");
 }
 
+function nonEmptyLines(text: string): string[] {
+	return text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+}
+
 /**
  * The shell-rule lines that are not provably limited to one of the given
  * reference subjects: a `/regex/` body that is not the anchored escaped form
@@ -52,21 +56,28 @@ function shellRuleLineIsExact(line: string, references: readonly string[]): bool
  * an input, and never consulted by a validator, plan builder, or commit path.
  */
 export function notExactShellRules(text: string, references: readonly string[]): string[] {
-	const flagged: string[] = [];
-	for (const line of text.split(/\r?\n/).map((value) => value.trim()).filter((value) => value.length > 0)) {
-		if (!shellRuleLineIsExact(line, references)) flagged.push(line);
-	}
-	return flagged;
+	return nonEmptyLines(text).filter((line) => !shellRuleLineIsExact(line, references));
 }
 
 export type ParseResult = { ok: true; rules: string[] } | { ok: false; error: string };
 
-/**
- * Parse editor text into host-shell rule expressions: one complete rule per
- * nonempty line, parsed with the existing grammar. Wrong shell namespaces
- * and non-compiling patterns are rejected; glob/regex/tool-wide broadening
- * is accepted here and reviewed through the caller's preview.
- */
+function parseRuleLines(
+	text: string,
+	parseLine: (line: string) => { ok: true; rule: string } | { ok: false; error: string },
+): ParseResult {
+	const lines = nonEmptyLines(text);
+	if (lines.length === 0) return { ok: false, error: "no rules entered" };
+	const rules: string[] = [];
+	const errors: string[] = [];
+	for (const [index, line] of lines.entries()) {
+		const parsed = parseLine(line);
+		if (parsed.ok) rules.push(parsed.rule);
+		else errors.push(`line ${index + 1}: ${parsed.error}`);
+	}
+	if (errors.length > 0) return { ok: false, error: errors.join("\n") };
+	return { ok: true, rules: dedupe(rules) };
+}
+
 /**
  * Parse one editor line into a host-shell rule expression. Wrong shell
  * namespaces and non-compiling patterns are rejected; glob/regex/tool-wide
@@ -92,17 +103,7 @@ export function parseShellRuleLine(raw: string, shell: "host-bash" | "pwsh"): { 
  * nonempty line, parsed with the existing grammar.
  */
 export function parseShellRuleLines(text: string, shell: "host-bash" | "pwsh"): ParseResult {
-	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
-	if (lines.length === 0) return { ok: false, error: "no rules entered" };
-	const rules: string[] = [];
-	const errors: string[] = [];
-	for (const [index, line] of lines.entries()) {
-		const parsed = parseShellRuleLine(line, shell);
-		if (parsed.ok) rules.push(parsed.rule);
-		else errors.push(`line ${index + 1}: ${parsed.error}`);
-	}
-	if (errors.length > 0) return { ok: false, error: errors.join("\n") };
-	return { ok: true, rules: dedupe(rules) };
+	return parseRuleLines(text, (line) => parseShellRuleLine(line, shell));
 }
 
 /** Merge rules additively into one hostBash slot of the policy config. */
@@ -212,7 +213,7 @@ export function planAllowSave(
 	if (explanation.decision.provenance === "explicit-ask" || (call.shell === "host-bash" && /[\r\n]/.test(call.command))) return null;
 	if (!explanation.breakdown.available) {
 		const whole = effectiveAllowSuggestion(call, policy, analysis);
-		if (whole?.hostBash?.allow?.length) return { kind: "whole-call", rules: whole.hostBash.allow, patch: whole };
+		if (whole?.allow?.length) return { kind: "whole-call", rules: whole.allow, patch: whole };
 		return null;
 	}
 	const needed = explanation.steps.filter((step) => step.decision.action !== "allow");
@@ -251,31 +252,19 @@ export type ReadRootParseResult = { ok: true; root: string } | { ok: false; erro
 
 /** Parse structured-tool rule editor lines, enforcing the target tool name on every line. */
 export function parseStructuredRuleLines(text: string, expectedTool: string): ParseResult {
-	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
-	if (lines.length === 0) return { ok: false, error: "no rules entered" };
-	const rules: string[] = [];
-	const errors: string[] = [];
-	for (const [index, line] of lines.entries()) {
+	return parseRuleLines(text, (line) => {
 		const parsed = parseTopLevelRule(line);
-		if (!parsed.ok) {
-			errors.push(`line ${index + 1}: ${parsed.error}`);
-		} else if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
-			errors.push(`line ${index + 1}: rule tool must be ${expectedTool}`);
-		} else {
-			rules.push(parsed.raw);
+		if (!parsed.ok) return { ok: false, error: parsed.error };
+		if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
+			return { ok: false, error: `rule tool must be ${expectedTool}` };
 		}
-	}
-	if (errors.length > 0) return { ok: false, error: errors.join("\n") };
-	return { ok: true, rules: dedupe(rules) };
+		return { ok: true, rule: parsed.raw };
+	});
 }
 
 /** Display-only: structured rule lines that are not provably limited to one of the reference subjects. */
 export function notExactStructuredRules(text: string, references: readonly string[]): string[] {
-	const flagged: string[] = [];
-	for (const line of text.split(/\r?\n/).map((value) => value.trim()).filter((value) => value.length > 0)) {
-		if (!isExactStructuredRule(line, references)) flagged.push(line);
-	}
-	return flagged;
+	return nonEmptyLines(text).filter((line) => !isExactStructuredRule(line, references));
 }
 
 /**

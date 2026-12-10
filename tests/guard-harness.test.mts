@@ -660,14 +660,14 @@ test("explicit asks offer once/deny only; fallback saves exact effective rules",
 		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview"]);
 		assert.doesNotMatch(overlays[0].text, /Save allow for/, "explicit ask never offers allow saves");
 		assert.match(overlays[3].text, /Confirm deny save \(project\)/);
-		assert.deepEqual(JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")).hostBash.deny, ["HostBash(/^echo asked$/)"]);
+		assert.deepEqual(JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")).deny, ["HostBash(/^echo asked$/)"]);
 		const saveOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save allow for project"
 		const result = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx);
 		assert.equal(saveOverlays[0].kind, "selector");
 		assert.equal(result.structuredContent.exit_code, 0);
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8"));
 		assert.deepEqual(saved.hostBash.ask, ["HostBash(echo asked)"]);
-		assert.deepEqual(saved.hostBash.allow, ["HostBash(touch guard-harness-probe)"]);
+		assert.deepEqual(saved.allow, ["HostBash(touch guard-harness-probe)"]);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -906,8 +906,8 @@ test("enforced write/edit: research denies without a dialog; a default child can
 
 const COMPOUND = "touch guard-harness-probe && touch guard-harness-probe-2";
 const savedRules = (cwd: string): string[] => {
-	const cfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[]; deny?: string[] } };
-	return cfg.hostBash?.allow ?? [];
+	const cfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[]; deny?: string[] };
+	return cfg.allow ?? [];
 };
 
 test("per-step allow save: partial commit re-prompts with the saved step allowed, then Allow once completes", async () => {
@@ -1074,8 +1074,8 @@ test("initial selector esc denies without saving or executing; deny saves now an
 			assert.equal(denyNotices.length, 1, "the previously silent deny save now announces itself");
 			assert.match(denyNotices[0], /saved 1 deny rule\(s\) for project \(/);
 			assert.doesNotMatch(denyNotices[0], /still prompt/);
-			const cfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { deny?: string[] } };
-			assert.deepEqual(cfg.hostBash?.deny, ["HostBash(/^touch guard-harness-probe$/)"]);
+			const cfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { deny?: string[] };
+			assert.deepEqual(cfg.deny, ["HostBash(/^touch guard-harness-probe$/)"]);
 		}
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});

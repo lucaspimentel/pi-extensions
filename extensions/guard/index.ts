@@ -594,7 +594,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
 		const identity = executionIdentity(original);
 		const subjects = original.effects.map((effect) => effect.subject);
-		const defaultRuleStrings = dedupe(subjects.map((subject) => formatExactToolRule(tool, subject)));
 		const parseForTool = (rawRules: readonly string[]): ToolRule[] => {
 			const parsed: ToolRule[] = [];
 			for (const raw of rawRules) {
@@ -604,6 +603,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			return parsed;
 		};
+		const withToolRules = (cfg: ResolvedGuardConfig, intent: "allow" | "deny", added: readonly ToolRule[]): ResolvedGuardConfig => ({
+			...cfg,
+			toolRules: { ...cfg.toolRules, [intent]: [...cfg.toolRules[intent], ...added] },
+		});
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
 			try { return readFileSync(path, "utf8"); }
@@ -613,6 +616,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (executionIdentity(adaptStructuredCall(adapter, structuredClone(input), cwd)) !== identity) throw new Error("structured call changed during authorization");
 		};
 		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => structuredEffectSafety(tool, effect, policy));
+		let defaultRuleStrings: string[] | undefined;
+		let defaultRules: ToolRule[] | undefined;
 		for (;;) {
 			const epoch = rt.epoch;
 			assertCallActive(signal);
@@ -661,9 +666,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				throw recordedRefusal("guard: headless structured prompts deny");
 			}
 			const title = structuredPromptTitle(titleInput);
-			const hypothetical = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, allow: [...policy.config.toolRules.allow, ...parseForTool(defaultRuleStrings)] } } };
-			const canSaveAllow = !remote && evaluate(hypothetical).action === "allow";
-			const options = ["Allow once", "Deny", ...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []), ...(!remote ? ["Save deny (project)", "Save deny (user)"] : [])];
+			defaultRuleStrings ??= dedupe(subjects.map((subject) => formatExactToolRule(tool, subject)));
+			defaultRules ??= parseForTool(defaultRuleStrings);
+			const canSaveAllow = !remote && evaluate({ ...policy, config: withToolRules(policy.config, "allow", defaultRules) }).action === "allow";
 			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", (dialogSignal) =>
 				runStructuredPrompt({
 					io: promptIO(ctx),
@@ -671,16 +676,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					tool,
 					summary: original.summary,
 					title,
-					options,
-					defaultRules: defaultRuleStrings,
+					canSaveAllow,
+					remote,
+					defaultRules: defaultRuleStrings!,
 					references: subjects,
 					destination: (scope) => configDestination(ctx, scope),
 					parseRules: (text) => parseStructuredRuleLines(text, tool),
 					validateRules: (intent, candidateRules) => {
-						const expected = intent === "allow" ? "allow" : "deny";
-						const merged = { ...policy, config: { ...policy.config, toolRules: { ...policy.config.toolRules, [intent]: [...policy.config.toolRules[intent], ...parseForTool(candidateRules)] } } };
-						const checked = evaluate(merged);
-						if (checked.action === expected) return { ok: true };
+						const checked = evaluate({ ...policy, config: withToolRules(policy.config, intent, parseForTool(candidateRules)) });
+						if (checked.action === intent) return { ok: true };
 						return { ok: false, error: `the edited rules would not ${intent} the complete call (still: ${checked.reason})` };
 					},
 				}),
@@ -701,9 +705,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			const { intent, scope, rules: savedRules } = outcome;
 			const parsedSaved = parseForTool(savedRules);
-			const candidate = { ...disk, toolRules: { ...disk.toolRules, [intent]: [...disk.toolRules[intent], ...parsedSaved] } };
-			const expected = intent === "allow" ? "allow" : "deny";
-			if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== expected) throw new Error("saved rules would not authorize the complete call");
+			const candidate = withToolRules(disk, intent, parsedSaved);
+			if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== intent) throw new Error("saved rules would not authorize the complete call");
 			await transition({ ...state! }, candidate, ctx, { epoch, beforeCommit: () => {
 				assertCallActive(signal);
 				sameCall();
@@ -711,8 +714,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					if (JSON.stringify(diskContents()) !== rawDisk) throw new Error("guard config changed before save");
 					const locked = mergeConfig(tx.user, tx.project, cwd, homedir());
 					if (tx.warnings.length || configSignature(locked) !== configSignature(disk)) throw new Error("guard config changed before save");
-					const next = { ...locked, toolRules: { ...locked.toolRules, [intent]: [...locked.toolRules[intent], ...parsedSaved] } };
-					if (evaluate(policyWithSessionOverlays(ctx, next)).action !== expected) throw new Error("structured save no longer valid");
+					const next = withToolRules(locked, intent, parsedSaved);
+					if (evaluate(policyWithSessionOverlays(ctx, next)).action !== intent) throw new Error("structured save no longer valid");
 					saveToolRulesInTransaction(tx, scope, intent, savedRules, tool);
 					return mergeConfig(tx.user, tx.project, cwd, homedir());
 				});
@@ -1028,7 +1031,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				const freshCheck = validateReviewed(policyWithSessionOverlays(ctx, fresh));
 				if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer authorize the selected steps (${freshCheck.error}); nothing saved`, refusalBase);
 				owningEpoch = rt.epoch;
-				addToConfigScopeInTransaction(tx, outcome.scope, { hostBash: { allow: outcome.rules } }, { cwd: ctx.cwd });
+				addToConfigScopeInTransaction(tx, outcome.scope, { allow: outcome.rules }, { cwd: ctx.cwd });
 				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
 			}) });
 			// Committed: announce the save, then re-decide the ORIGINAL call (never
@@ -1178,7 +1181,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const freshCheck = validateShellSave(shellCall, policyWithSessionOverlays(ctx, fresh), "deny", outcome.rules, analysis);
 			if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer deny the complete call (${freshCheck.error}); nothing saved`, refusalBase);
 			owningEpoch = rt.epoch;
-			addToConfigScopeInTransaction(tx, outcome.scope, { hostBash: { deny: outcome.rules } }, { cwd: ctx.cwd });
+			addToConfigScopeInTransaction(tx, outcome.scope, { deny: outcome.rules }, { cwd: ctx.cwd });
 			return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
 		}) });
 		announceSave(ctx, outcome.scope, "deny", outcome.rules.length);

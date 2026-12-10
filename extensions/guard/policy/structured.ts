@@ -2,9 +2,7 @@
  * code, but their outputs are checked before they can reach authorization. */
 import { toolRuleMatches, type ToolRule } from "./rules.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
-import { decideLocalRead, pathInsideWriteRoots, type PolicyState } from "./decision.ts";
-import { makeIsProtectedPath } from "./protected.ts";
-import { protectedPathCell, writeEditCell } from "./profiles.ts";
+import { decideLocalRead, localWriteHardGate, type PolicyState } from "./decision.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
 import { gitReadAdapter, gitWriteAdapter } from "../../git-read/adapters.ts";
@@ -213,20 +211,13 @@ export function structuredEffectSafety(tool: string, effect: StructuredEffect, p
 		const result = decideLocalRead({ kind: "local-read", tool, path: effect.path }, { ...policy, interactive: true });
 		return { action: result.action === "classify" ? "prompt" : result.action, reason: result.reason };
 	}
-	const { profile, config } = policy;
 	if (effect.kind === "remote-write") {
-		if (profile === "research") return { action: "deny", reason: "remote write: denied in research" };
+		if (policy.profile === "research") return { action: "deny", reason: "remote write: denied in research" };
 		return { action: "allow", reason: "remote write safety gates passed" };
 	}
-	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
-	if (makeIsProtectedPath(config)(effect.path)) {
-		const cell = protectedPathCell(profile);
-		if (cell === "allow") return { action: "allow", reason: `protected path ${effect.path}: allowed in ${profile}` };
-		return { action: cell === "deny" ? "deny" : "prompt", reason: `protected path ${effect.path}: prompts in this profile` };
-	}
-	const writeCell = writeEditCell(profile);
-	if ((writeCell === "prompt" || writeCell === "roots" || writeCell === "classify") && !pathInsideWriteRoots(effect.path, config)) {
-		return { action: "prompt", reason: "write outside cwd and every write root" };
+	const gate = localWriteHardGate(effect.path, { ...policy, interactive: true });
+	if (gate !== null) {
+		return { action: gate.action === "classify" ? "prompt" : gate.action, reason: gate.reason };
 	}
 	return { action: "allow", reason: "local write safety gates passed" };
 }

@@ -1036,10 +1036,10 @@ test("a successful save completes and cancels other pending dialogs instead of i
 		owned.pressEnter(); // Confirm is the first preview action
 		const result = await saving;
 		assert.equal(result.structuredContent.exit_code, 0, "the saving call executes; its own transition did not cancel it");
-		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.equal(saved.hostBash?.allow?.length, 1, "the exact rule was saved");
+		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
+		assert.equal(saved.allow?.length, 1, "the exact rule was saved");
 		await assert.rejects(other, /expired|cancel/, "the resulting transition invalidated the other pending dialog");
-		assert.equal(saved.hostBash?.allow?.length, 1, "the cancelled dialog added no rule of its own");
+		assert.equal(saved.allow?.length, 1, "the cancelled dialog added no rule of its own");
 	});
 });
 
@@ -1896,11 +1896,11 @@ test("a compound allow bundle saves per-step rules and runs the original command
 		owned.pressEnter(); // Confirm
 		const result = await pending;
 		assert.equal(result.structuredContent.exit_code, 0, "the original compound command ran unchanged");
-		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.deepEqual(saved.hostBash?.allow, ["HostBash(touch compound-marker)"], "only the step lacking permission was saved");
+		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
+		assert.deepEqual(saved.allow, ["HostBash(touch compound-marker)"], "only the step lacking permission was saved");
 		// No session state reaches disk: the file contains exactly the reviewed patch
 		// under exactly the expected top-level keys.
-		assert.deepEqual(saved, { hostBash: { allow: ["HostBash(touch compound-marker)"] } });
+		assert.deepEqual(saved, { allow: ["HostBash(touch compound-marker)"] });
 	});
 });
 
@@ -1940,8 +1940,8 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		assert.equal(h.steering[0].deliverAs, "steer");
 		assert.equal(h.steering[0].text, "use a mirror instead");
 		assert.ok(inputCalls[0]?.signal, "steering collection is signal-aware");
-		const saved = JSON.parse(fs.readFileSync(userConfigPath(homedir()), "utf8")) as { hostBash?: { deny?: string[] } };
-		assert.deepEqual(saved.hostBash?.deny, ["HostBash(/^curl https:\\/\\/guard-deny\\.example$/)"], "the deny rule was saved to the user scope");
+		const saved = JSON.parse(fs.readFileSync(userConfigPath(homedir()), "utf8")) as { deny?: string[] };
+		assert.deepEqual(saved.deny, ["HostBash(/^curl https:\\/\\/guard-deny\\.example$/)"], "the deny rule was saved to the user scope");
 	});
 });
 

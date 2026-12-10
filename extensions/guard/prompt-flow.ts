@@ -492,7 +492,6 @@ async function previewLoop(
 	io: PromptFlowIO,
 	signal: AbortSignal,
 	options: {
-		previewText: string;
 		runEditor: () => Promise<EditorLoopResult>;
 		buildPreview: (rules: string[]) => string;
 		/** Display label for the cancelling action; defaults to "Cancel save". */
@@ -502,8 +501,9 @@ async function previewLoop(
 	const cancelLabel = options.cancelActionLabel ?? "Cancel save";
 	let loop = await options.runEditor();
 	while (loop.kind === "ok") {
-		const answer = await io.select(options.buildPreview(loop.rules), ["Confirm", "Edit", cancelLabel], signal);
-		if (answer === "Confirm") return { kind: "confirm", rules: loop.rules, previewText: options.buildPreview(loop.rules) };
+		const previewText = options.buildPreview(loop.rules);
+		const answer = await io.select(previewText, ["Confirm", "Edit", cancelLabel], signal);
+		if (answer === "Confirm") return { kind: "confirm", rules: loop.rules, previewText };
 		if (answer === "Edit") {
 			loop = await options.runEditor();
 			continue;
@@ -679,7 +679,6 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 				return lines.join("\n");
 			};
 			const preview = await previewLoop(io, signal, {
-				previewText: "",
 				runEditor,
 				buildPreview,
 				// A session grant writes no config, so its third action is named for
@@ -701,7 +700,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 				planKind: plan.kind,
 				rules: preview.rules,
 				selectedOccurrenceIds: plan.kind === "per-step" ? selected : [],
-				patch: { hostBash: { allow: preview.rules } },
+				patch: { allow: preview.rules },
 				previewText: preview.previewText,
 			};
 		}
@@ -756,7 +755,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 					"Cancelling here denies the current call once without saving",
 				].join("\n");
 			};
-			const preview = await previewLoop(io, signal, { previewText: "", runEditor, buildPreview });
+			const preview = await previewLoop(io, signal, { runEditor, buildPreview });
 			// Ordinary cancellation of a deny save: deny once, steering still offered.
 			if (preview.kind === "cancelled") {
 				return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`) };
@@ -765,7 +764,7 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 				kind: "save-deny",
 				scope,
 				rules: preview.rules,
-				patch: { hostBash: { deny: preview.rules } },
+				patch: { deny: preview.rules },
 				steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`),
 				previewText: preview.previewText,
 			};
@@ -922,7 +921,8 @@ export interface StructuredPromptDeps {
 	tool: string;
 	summary: string;
 	title: string;
-	options: readonly string[];
+	canSaveAllow: boolean;
+	remote: boolean;
 	defaultRules: readonly string[];
 	references: readonly string[];
 	destination: DestinationFor;
@@ -947,9 +947,15 @@ function notExactStructuredNoteFor(text: string, references: readonly string[]):
  */
 export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<StructuredFlowOutcome> {
 	const { io, signal } = deps;
-	const choice = await io.select(deps.title, [...deps.options], signal);
+	const options = [
+		"Allow once",
+		"Deny",
+		...(deps.canSaveAllow && !deps.remote ? ["Save allow (project)", "Save allow (user)"] : []),
+		...(!deps.remote ? ["Save deny (project)", "Save deny (user)"] : []),
+	];
+	const choice = await io.select(deps.title, options, signal);
 	if (choice === "Allow once") return { kind: "allow-once" };
-	if (!choice || !deps.options.includes(choice) || !choice.startsWith("Save ")) return { kind: "deny" };
+	if (!choice || !options.includes(choice) || !choice.startsWith("Save ")) return { kind: "deny" };
 	const intent = choice.startsWith("Save allow") ? "allow" : "deny";
 	const scope = choice.endsWith("(project)") ? "project" : "user";
 	const heading = `${choice} to ${deps.destination(scope)}`;
@@ -974,7 +980,6 @@ export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<S
 		return result;
 	};
 	const preview = await previewLoop(io, signal, {
-		previewText: "",
 		runEditor,
 		buildPreview: (rules) => structuredSavePreview(heading, rules, noteFor(rules.join("\n"))),
 		cancelActionLabel: "Cancel",

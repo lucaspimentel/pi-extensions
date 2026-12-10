@@ -7,6 +7,7 @@
  */
 
 import { normalizeMatchPath } from "./paths.ts";
+import { escapeExactPattern } from "./shell-rule-prefill.ts";
 
 /**
  * Normalize a tool name for comparison: lowercase and strip underscores.
@@ -55,8 +56,7 @@ export type ParsedTopLevelRule =
 	| { ok: false; error: string };
 
 function escapeExactRegex(subject: string): string {
-	return subject
-		.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")
+	return escapeExactPattern(subject)
 		.replace(/\r/g, "\\r")
 		.replace(/\n/g, "\\n");
 }
@@ -83,11 +83,15 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 		return { ok: false, error: 'use "HostBash(...)" instead of "Bash(...)"' };
 	}
 	if (normalized === "hostbash" || normalized === "pwsh") {
-		try {
-			const parsed = parseRule(trimmed);
-			if (!parsed) return { ok: false, error: "invalid host-shell rule" };
-		} catch (err) {
-			return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
+			return { ok: false, error: "invalid host-shell rule" };
+		}
+		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+			try {
+				new RegExp(pattern.slice(1, -1), "i");
+			} catch (err) {
+				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+			}
 		}
 		return { ok: true, kind: "host-shell", raw: trimmed };
 	}

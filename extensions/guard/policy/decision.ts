@@ -654,25 +654,43 @@ export function decideLocalRead(call: Extract<GuardCall, { kind: "local-read" }>
 	return { action: "prompt", reason: "read outside cwd and every read root" };
 }
 
+/**
+ * Independent hard safety and containment gates for a path-bearing local write:
+ * research deny, protected paths, and write-root containment in default/allow-edits/auto.
+ * Returns null when all hard gates pass (caller applies profile/rule logic).
+ */
+export function localWriteHardGate(path: string, policy: PolicyState): Decision | null {
+	const { profile, config } = policy;
+	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
+	if (makeIsProtectedPath(config)(path)) {
+		return cellAction(protectedPathCell(profile), `protected path ${path}`);
+	}
+	const cell = writeEditCell(profile);
+	if ((cell === "prompt" || cell === "roots" || cell === "classify") && !pathInsideWriteRoots(path, config)) {
+		if (cell === "prompt" && childWriteDeniesWorkspace(policy)) {
+			return { action: "prompt", reason: "write outside cwd and every write root; this subagent has no UI, so the write is denied: do not route the write through bash, and ask the parent session to switch to allow-edits or auto and re-dispatch" };
+		}
+		return { action: "prompt", reason: "write outside cwd and every write root" };
+	}
+	return null;
+}
+
 /** Decide a local write (write/edit with a path; memory/scratchpad without). */
 export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" }>, policy: PolicyState): Decision {
-	const { profile, config } = policy;
+	const { profile } = policy;
 	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
 	// Local writes without a path (memory_write, scratchpad, ...) are allowed
 	// in every profile except research; pi's tool-call rendering shows them.
 	if (call.path === undefined || call.path.trim() === "") {
 		return { action: "allow", reason: "local write without a path (allowed outside research)" };
 	}
-	if (makeIsProtectedPath(config)(call.path)) {
-		return cellAction(protectedPathCell(profile), `protected path ${call.path}`);
-	}
+	const gate = localWriteHardGate(call.path, policy);
+	if (gate !== null) return gate;
 	const cell = writeEditCell(profile);
 	if (cell === "prompt") {
 		// default: every non-protected write/edit prompts, in-root or not. The
 		// dialog offers the switch to allow-edits for in-root targets.
-		const base = pathInsideWriteRoots(call.path, config)
-			? "write/edit requires approval in the default profile"
-			: "write outside cwd and every write root";
+		const base = "write/edit requires approval in the default profile";
 		// A child's prompt has no UI to answer it, so the denial reason says so
 		// and the model does not route the write through bash.
 		if (childWriteDeniesWorkspace(policy)) {
@@ -681,16 +699,7 @@ export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" 
 		return { action: "prompt", reason: base };
 	}
 	if (cell === "roots") {
-		return pathInsideWriteRoots(call.path, config)
-			? { action: "allow", reason: "write inside cwd or a configured write root" }
-			: { action: "prompt", reason: "write outside cwd and every write root" };
-	}
-	if (cell === "classify") {
-		// auto: write-root containment gates the classifier. An out-of-root
-		// write always prompts; the classifier only rules on in-root calls.
-		if (!pathInsideWriteRoots(call.path, config)) {
-			return { action: "prompt", reason: "write outside cwd and every write root" };
-		}
+		return { action: "allow", reason: "write inside cwd or a configured write root" };
 	}
 	return cellAction(cell, "write/edit");
 }
