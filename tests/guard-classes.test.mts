@@ -17,7 +17,7 @@ import {
 	pupRunClass,
 	type ToolClass,
 } from "../extensions/guard/policy/classes.ts";
-import { suggestRule as suggestRulePolicy, suggestRemoteReadRule, readGrantSuggestion, addToConfigScope, effectiveAllowSuggestion as effectiveAllowSuggestionPolicy, countPatchChanges } from "../extensions/guard/policy/suggest.ts";
+import { suggestRule as suggestRulePolicy, suggestRemoteReadRule, readGrantSuggestion, addToConfigScope, effectiveAllowSuggestion as effectiveAllowSuggestionPolicy } from "../extensions/guard/policy/suggest.ts";
 import { decide as decidePolicy, type GuardCall, type PolicyState, type Decision } from "../extensions/guard/policy/decision.ts";
 import { analyzeSync, analysisForSync } from "./shellast-sync.mts";
 import { parseRule, ruleMatches } from "../extensions/guard/policy/rules.ts";

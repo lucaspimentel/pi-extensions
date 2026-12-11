@@ -3,7 +3,7 @@
  * " *" pair transform. Ported from extensions/pi-tool-permissions/rules.ts
  * (copied and adapted; that file is never modified or imported by guard).
  * Rule tool names are case-insensitive and underscore-agnostic; guard adds
- * HostBash (and Pwsh) as matchable rule tools.
+ * bash (and powershell) as matchable rule tools.
  */
 
 import { normalizeMatchPath } from "./paths.ts";
@@ -50,10 +50,22 @@ export interface ToolRule {
 
 const TOP_LEVEL_RULE_RE = /^([A-Za-z0-9_]+)(?:\(([\s\S]*)\))?$/;
 const compiledToolRegexCache = new Map<string, RegExp>();
+const compiledPatternCache = new Map<string, RegExp>();
 const MAX_COMPILED_TOOL_REGEX_CACHE = 256;
 
 export function isValidRuleToolName(tool: string): boolean {
 	return /^[A-Za-z0-9_]+$/.test(tool);
+}
+
+/** Cached `compilePattern` for stateless matchers (`compilePattern` sets only `"i"`). */
+export function compiledPatternCached(pattern: string): RegExp {
+	let re = compiledPatternCache.get(pattern);
+	if (!re) {
+		re = compilePattern(pattern);
+		if (compiledPatternCache.size >= MAX_COMPILED_TOOL_REGEX_CACHE) compiledPatternCache.clear();
+		compiledPatternCache.set(pattern, re);
+	}
+	return re;
 }
 
 function compiledToolRegex(body: string): RegExp {
@@ -124,6 +136,44 @@ export function formatExactToolRule(tool: string, subject: string): string {
 	return `${tool}(${subject})`;
 }
 
+const SPECIAL_RULE_TOOLS: Readonly<Record<string, {
+	kind: "host-shell" | "web-fetch" | "mcp";
+	canonical: string;
+	label: string;
+}>> = {
+	hostbash: { kind: "host-shell", canonical: "bash", label: "host-shell" },
+	bash: { kind: "host-shell", canonical: "bash", label: "host-shell" },
+	pwsh: { kind: "host-shell", canonical: "powershell", label: "host-shell" },
+	powershell: { kind: "host-shell", canonical: "powershell", label: "host-shell" },
+	webfetch: { kind: "web-fetch", canonical: "web_fetch", label: "web_fetch" },
+	mcp: { kind: "mcp", canonical: "mcp", label: "mcp" },
+};
+
+function validateDomainPattern(
+	tool: string,
+	pattern: string | undefined,
+	canonical: string,
+	label: string,
+): { ok: true; deprecated?: string } | { ok: false; error: string } {
+	if (pattern === "") {
+		return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
+	}
+	if (pattern !== undefined && /[\r\n]/.test(pattern)) {
+		return { ok: false, error: `invalid ${label} rule` };
+	}
+	if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+		try {
+			new RegExp(pattern.slice(1, -1), "i");
+		} catch (err) {
+			return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+		}
+	}
+	const deprecated = tool !== canonical
+		? `rule prefix "${tool}" is deprecated; use "${canonical}" (run /guard migrate)`
+		: undefined;
+	return { ok: true, ...(deprecated ? { deprecated } : {}) };
+}
+
 /** Rewrite legacy rule prefixes (HostBash, Bash, Pwsh, WebFetch, Mcp) to canonical lowercase names. */
 export function canonicalizeRuleString(raw: string): { canonical: string; changed: boolean } {
 	const trimmed = raw.trim();
@@ -131,12 +181,7 @@ export function canonicalizeRuleString(raw: string): { canonical: string; change
 	if (!m) return { canonical: trimmed, changed: false };
 	const tool = m[1];
 	const pattern = m[2];
-	const normalized = normalizeTool(tool);
-	let target: string | null = null;
-	if (normalized === "hostbash" || normalized === "bash") target = "bash";
-	else if (normalized === "pwsh" || normalized === "powershell") target = "powershell";
-	else if (normalized === "webfetch") target = "web_fetch";
-	else if (normalized === "mcp") target = "mcp";
+	const target = SPECIAL_RULE_TOOLS[normalizeTool(tool)]?.canonical;
 	if (!target || tool === target) return { canonical: trimmed, changed: false };
 	const canonical = pattern !== undefined ? `${target}(${pattern})` : target;
 	return { canonical, changed: true };
@@ -157,75 +202,29 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 	if (!m) return { ok: false, error: "expected Tool or Tool(pattern)" };
 	const tool = m[1];
 	const pattern = m[2];
-	const normalized = normalizeTool(tool);
-	if (normalized === "hostbash" || normalized === "bash" || normalized === "pwsh" || normalized === "powershell") {
-		const canonical = normalized === "pwsh" || normalized === "powershell" ? "powershell" : "bash";
-		if (pattern === "") {
-			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
+	const special = SPECIAL_RULE_TOOLS[normalizeTool(tool)];
+	if (special) {
+		const check = validateDomainPattern(tool, pattern, special.canonical, special.label);
+		if (!check.ok) return check;
+		const dep = check.deprecated ? { deprecated: check.deprecated } : {};
+		if (special.kind === "host-shell") {
+			return { ok: true, kind: "host-shell", raw: trimmed, ...dep };
 		}
-		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
-			return { ok: false, error: "invalid host-shell rule" };
+		if (special.kind === "web-fetch") {
+			return {
+				ok: true,
+				kind: "web-fetch",
+				raw: trimmed,
+				rule: { ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
+				...dep,
+			};
 		}
-		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
-			try {
-				new RegExp(pattern.slice(1, -1), "i");
-			} catch (err) {
-				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
-			}
-		}
-		const deprecated = tool !== canonical
-			? `rule prefix "${tool}" is deprecated; use "${canonical}" (run /guard migrate)`
-			: undefined;
-		return { ok: true, kind: "host-shell", raw: trimmed, ...(deprecated ? { deprecated } : {}) };
-	}
-	if (normalized === "webfetch") {
-		if (pattern === "") {
-			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
-		}
-		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
-			return { ok: false, error: "invalid web_fetch rule" };
-		}
-		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
-			try {
-				new RegExp(pattern.slice(1, -1), "i");
-			} catch (err) {
-				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
-			}
-		}
-		const deprecated = tool !== "web_fetch"
-			? `rule prefix "${tool}" is deprecated; use "web_fetch" (run /guard migrate)`
-			: undefined;
-		return {
-			ok: true,
-			kind: "web-fetch",
-			raw: trimmed,
-			rule: { ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
-			...(deprecated ? { deprecated } : {}),
-		};
-	}
-	if (normalized === "mcp") {
-		if (pattern === "") {
-			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
-		}
-		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
-			return { ok: false, error: "invalid mcp rule" };
-		}
-		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
-			try {
-				new RegExp(pattern.slice(1, -1), "i");
-			} catch (err) {
-				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
-			}
-		}
-		const deprecated = tool !== "mcp"
-			? `rule prefix "${tool}" is deprecated; use "mcp" (run /guard migrate)`
-			: undefined;
 		return {
 			ok: true,
 			kind: "mcp",
 			raw: trimmed,
 			rule: { kind: "proxy", ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
-			...(deprecated ? { deprecated } : {}),
+			...dep,
 		};
 	}
 	if (pattern === undefined) {
@@ -252,7 +251,7 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 export function webFetchRuleMatches(rule: WebFetchRule, url: string): boolean {
 	if (rule.pattern === undefined) return true;
 	try {
-		return compilePattern(rule.pattern).test(url);
+		return compiledPatternCached(rule.pattern).test(url);
 	} catch {
 		return false;
 	}
@@ -264,14 +263,14 @@ export function mcpRuleMatches(rule: McpRule, toolName: string, input: Record<st
 	const name = classificationName(toolName, input);
 	if (rule.kind === "bare") {
 		try {
-			return compilePattern(rule.pattern).test(name);
+			return compiledPatternCached(rule.pattern).test(name);
 		} catch {
 			return false;
 		}
 	}
 	if (rule.pattern === undefined) return true;
 	try {
-		const re = compilePattern(rule.pattern);
+		const re = compiledPatternCached(rule.pattern);
 		if (re.test(name)) return true;
 		if (toolName.toLowerCase() === "mcp" && typeof input.tool === "string" && input.tool) {
 			return re.test(input.tool);
@@ -387,11 +386,11 @@ export function ruleMatches(rule: ParsedRule, toolName: string, input: Record<st
  * Returns true when an allow rule is eligible to authorize a shell command
  * that contains a top-level *file* output redirection (e.g. `rg x > out.txt`).
  *
- * A broad allow rule whose pattern contains no `>` (e.g. `HostBash(rg *)`) is
+ * A broad allow rule whose pattern contains no `>` (e.g. `bash(rg *)`) is
  * intentionally NOT redirect-aware: it would otherwise silently authorize
  * writing to arbitrary files via redirection. To pre-allow a redirected form,
  * the user must add a rule whose pattern explicitly includes the redirect
- * operator (e.g. `HostBash(rg * > *)`). A bare rule (no pattern) is treated
+ * operator (e.g. `bash(rg * > *)`). A bare rule (no pattern) is treated
  * as non-redirect-aware for the same reason.
  *
  * `deny` and `ask` rules are redirect-agnostic; safety rules must always win

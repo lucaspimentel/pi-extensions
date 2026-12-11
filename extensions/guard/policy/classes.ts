@@ -18,7 +18,7 @@
  * `mcp__slack__*read*` match either style.
  */
 
-import { classificationName, compilePattern } from "./rules.ts";
+import { classificationName, compiledPatternCached, compilePattern } from "./rules.ts";
 export { classificationName };
 
 /** The classes of guard's profile table. */
@@ -93,7 +93,7 @@ const BUILTIN_CLASSES: Readonly<Record<string, ToolClass>> = Object.freeze({
 	bash: "host-shell",
 	pwsh: "host-shell",
 	// pi's built-in opt-in PowerShell tool. It shares the pwsh shell tier:
-	// Pwsh(...) rules and the pwsh host-shell cells govern it.
+	// powershell(...) rules and the pwsh host-shell cells govern it.
 	powershell: "host-shell",
 	// Remote reads (not attacker-readable sinks).
 	web_search: "remote-read",
@@ -133,7 +133,7 @@ function webFetchClass(input: Record<string, unknown>, webFetchAllow: readonly s
 	for (const pattern of webFetchAllow) {
 		if (pattern === "*") return "remote-read";
 		try {
-			if (compilePattern(pattern).test(url)) return "remote-read";
+			if (compiledPatternCached(pattern).test(url)) return "remote-read";
 		} catch {
 			// Invalid pattern: skip it (config coercion should prevent this).
 		}

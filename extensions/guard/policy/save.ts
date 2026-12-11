@@ -18,8 +18,8 @@ import type { ShellCommandAnalysis } from "./shellast.ts";
 import type { SuggestedPatch } from "./suggest.ts";
 import { effectiveAllowSuggestion } from "./suggest.ts";
 import { normalizeMatchPath } from "./paths.ts";
-import { isExactStructuredRule, parseRule, parseTopLevelRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
-import { dedupe } from "./config.ts";
+import { isExactStructuredRule, parseRule, parseTopLevelRule, type ToolRule } from "./rules.ts";
+import { dedupe, withAddedTopLevelRules } from "./config.ts";
 import { homedir } from "node:os";
 import { escapeExactPattern, exactDenyRule, globAllowRule, ruleToolForNamespace } from "./shell-rule-prefill.ts";
 
@@ -85,14 +85,14 @@ function parseRuleLines(
  * caller's preview.
  */
 export function parseShellRuleLine(raw: string, shell: "host-bash" | "pwsh"): { ok: true; rule: string } | { ok: false; error: string } {
-	const line = raw.trim();
-	if (!line) return { ok: false, error: "empty rule" };
 	const expected = ruleToolForNamespace(shell);
-	const parsed = parseTopLevelRule(line);
+	const parsed = parseTopLevelRule(raw);
 	if (!parsed.ok) return { ok: false, error: parsed.error };
-	if (parsed.kind !== "host-shell") return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
-	const m = parsed.raw.match(/^([A-Za-z0-9_]+)(?:\(([\s\S]*)\))?$/);
-	if (!m || m[1] !== expected) {
+	if (
+		parsed.kind !== "host-shell" ||
+		parsed.deprecated ||
+		(parsed.raw !== expected && !parsed.raw.startsWith(`${expected}(`))
+	) {
 		return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
 	}
 	return { ok: true, rule: parsed.raw };
@@ -108,14 +108,8 @@ export function parseShellRuleLines(text: string, shell: "host-bash" | "pwsh"): 
 
 /** Merge rules additively into one hostBash slot of the policy config. */
 function policyWithSlot(policy: PolicyState, intent: "allow" | "deny", rules: readonly string[]): PolicyState {
-	const slot = policy.config.hostBash[intent];
-	return {
-		...policy,
-		config: {
-			...policy.config,
-			hostBash: { ...policy.config.hostBash, [intent]: dedupe([...slot, ...rules]) },
-		},
-	};
+	const merged = withAddedTopLevelRules(policy.config, intent, rules);
+	return merged.ok ? { ...policy, config: merged.config } : policy;
 }
 
 export type ValidationResult = { ok: true } | { ok: false; error: string };
@@ -248,28 +242,43 @@ export function planDenyRules(
 	return dedupe(rules.map((subject) => exactDenyRule(call.shell, subject)));
 }
 
-/** Parse editor lines for canonical web_fetch rules (rejects legacy WebFetch prefix). */
-export function parseWebFetchRuleLines(text: string): ParseResult {
+function parseTypedRuleLines(text: string, kind: "web-fetch" | "mcp", expectedMessage: string): ParseResult {
 	return parseRuleLines(text, (line) => {
 		const parsed = parseTopLevelRule(line);
 		if (!parsed.ok) return { ok: false, error: parsed.error };
-		if (parsed.kind !== "web-fetch" || parsed.deprecated) {
-			return { ok: false, error: "rule must use canonical web_fetch(...) or web_fetch syntax" };
-		}
+		if (parsed.kind !== kind || parsed.deprecated) return { ok: false, error: expectedMessage };
 		return { ok: true, rule: parsed.raw };
 	});
 }
 
+/** Parse editor lines for canonical web_fetch rules (rejects legacy WebFetch prefix). */
+export function parseWebFetchRuleLines(text: string): ParseResult {
+	return parseTypedRuleLines(text, "web-fetch", "rule must use canonical web_fetch(...) or web_fetch syntax");
+}
+
 /** Parse editor lines for canonical MCP rules (bare mcp__* or canonical mcp(...); rejects legacy Mcp prefix). */
 export function parseMcpRuleLines(text: string): ParseResult {
-	return parseRuleLines(text, (line) => {
-		const parsed = parseTopLevelRule(line);
-		if (!parsed.ok) return { ok: false, error: parsed.error };
-		if (parsed.kind !== "mcp" || parsed.deprecated) {
-			return { ok: false, error: "rule must use canonical mcp__* or mcp(...) syntax" };
-		}
-		return { ok: true, rule: parsed.raw };
-	});
+	return parseTypedRuleLines(text, "mcp", "rule must use canonical mcp__* or mcp(...) syntax");
+}
+
+function validateRemoteSave(
+	call: Extract<GuardCall, { kind: "web-fetch" | "remote-read" | "remote-write" }>,
+	policy: PolicyState,
+	intent: "allow" | "deny",
+	rules: readonly string[],
+	kind: "web-fetch" | "mcp",
+	label: string,
+): ValidationResult {
+	const merged = withAddedTopLevelRules(policy.config, intent, rules, { requireKind: kind, label });
+	if (!merged.ok) return merged;
+	const decision = decide({ ...policy, config: merged.config }, call, null);
+	if (decision.action === intent) return { ok: true };
+	return {
+		ok: false,
+		error: intent === "allow"
+			? `the edited rules would not allow this ${label} call (still: ${decision.reason})`
+			: `the edited rules would not deny this ${label} call (${decision.reason})`,
+	};
 }
 
 /** Validate a hypothetical web_fetch rule merge against the original call. */
@@ -279,30 +288,7 @@ export function validateWebFetchSave(
 	intent: "allow" | "deny",
 	rules: readonly string[],
 ): ValidationResult {
-	const added: WebFetchRule[] = [];
-	for (const raw of rules) {
-		const parsed = parseTopLevelRule(raw);
-		if (!parsed.ok || parsed.kind !== "web-fetch") return { ok: false, error: `invalid web_fetch rule: ${raw}` };
-		added.push(parsed.rule);
-	}
-	const mergedPolicy: PolicyState = {
-		...policy,
-		config: {
-			...policy.config,
-			webFetchRules: {
-				...policy.config.webFetchRules,
-				[intent]: [...policy.config.webFetchRules[intent], ...added],
-			},
-		},
-	};
-	const decision = decide(mergedPolicy, call, null);
-	if (decision.action === intent) return { ok: true };
-	return {
-		ok: false,
-		error: intent === "allow"
-			? `the edited rules would not allow this web_fetch call (still: ${decision.reason})`
-			: `the edited rules would not deny this web_fetch call (${decision.reason})`,
-	};
+	return validateRemoteSave(call, policy, intent, rules, "web-fetch", "web_fetch");
 }
 
 /** Validate a hypothetical MCP rule merge against the original call. */
@@ -312,30 +298,7 @@ export function validateMcpSave(
 	intent: "allow" | "deny",
 	rules: readonly string[],
 ): ValidationResult {
-	const added: McpRule[] = [];
-	for (const raw of rules) {
-		const parsed = parseTopLevelRule(raw);
-		if (!parsed.ok || parsed.kind !== "mcp") return { ok: false, error: `invalid MCP rule: ${raw}` };
-		added.push(parsed.rule);
-	}
-	const mergedPolicy: PolicyState = {
-		...policy,
-		config: {
-			...policy.config,
-			mcpRules: {
-				...policy.config.mcpRules,
-				[intent]: [...policy.config.mcpRules[intent], ...added],
-			},
-		},
-	};
-	const decision = decide(mergedPolicy, call, null);
-	if (decision.action === intent) return { ok: true };
-	return {
-		ok: false,
-		error: intent === "allow"
-			? `the edited rules would not allow this MCP call (still: ${decision.reason})`
-			: `the edited rules would not deny this MCP call (${decision.reason})`,
-	};
+	return validateRemoteSave(call, policy, intent, rules, "mcp", "MCP");
 }
 
 export type ReadRootParseResult = { ok: true; root: string } | { ok: false; error: string };

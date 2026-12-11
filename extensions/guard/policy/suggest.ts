@@ -10,17 +10,16 @@
 import { dirname } from "node:path";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import type { GuardConfig, GuardConfigTransaction, ResolvedGuardConfig } from "./config.ts";
-import { dedupe, loadProjectConfigRaw, loadUserConfigRaw, projectConfigPath, userConfigPath, withGuardConfigTransaction } from "./config.ts";
+import type { GuardConfig, GuardConfigTransaction } from "./config.ts";
+import { dedupe, projectConfigPath, userConfigPath, withAddedTopLevelRules, withGuardConfigTransaction } from "./config.ts";
 import type { GuardCall, PolicyState } from "./decision.ts";
-import { classificationName } from "./classes.ts";
 import { normalizeMatchPath } from "./paths.ts";
 import { decide } from "./decision.ts";
 import type { ShellCommandAnalysis } from "./shellast.ts";
 import { hasWritableRedirect } from "./bashtier.ts";
 import { stripTrailingHarmlessRedirects } from "./shell-text.ts";
 import { globAllowRule } from "./shell-rule-prefill.ts";
-import { formatExactToolRule, isMcpToolName, parseTopLevelRule, type WebFetchRule } from "./rules.ts";
+import { classificationName, formatExactToolRule, isMcpToolName } from "./rules.ts";
 
 /** A partial guard.json patch an "always allow" choice would save. */
 export type SuggestedPatch = Partial<GuardConfig>;
@@ -183,20 +182,9 @@ export function effectiveAllowSuggestion(call: GuardCall, policy: PolicyState, a
 	if (decide(policy, call, analysis).provenance === "explicit-ask") return null;
 	const patch = suggestRule(call, policy, analysis);
 	if (!patch?.allow) return null;
-	const addedShell: string[] = [];
-	const addedWebFetch: WebFetchRule[] = [];
-	for (const raw of patch.allow) {
-		const parsed = parseTopLevelRule(raw);
-		if (!parsed.ok) continue;
-		if (parsed.kind === "host-shell") addedShell.push(parsed.raw);
-		else if (parsed.kind === "web-fetch") addedWebFetch.push(parsed.rule);
-	}
-	const config: ResolvedGuardConfig = {
-		...policy.config,
-		hostBash: { ...policy.config.hostBash, allow: dedupe([...policy.config.hostBash.allow, ...addedShell]) },
-		webFetchRules: { ...policy.config.webFetchRules, allow: [...policy.config.webFetchRules.allow, ...addedWebFetch] },
-	};
-	return decide({ ...policy, config }, call, analysis).action === "allow" ? patch : null;
+	const merged = withAddedTopLevelRules(policy.config, "allow", patch.allow);
+	if (!merged.ok) return null;
+	return decide({ ...policy, config: merged.config }, call, analysis).action === "allow" ? patch : null;
 }
 
 export interface AddToScopeResult {
@@ -206,15 +194,93 @@ export interface AddToScopeResult {
 	added: number;
 }
 
-function unionStrings(existing: unknown, patch: unknown): { list: string[]; added: number } {
+function unionStrings(existing: unknown, patch: unknown, strict: boolean): { list: string[]; added: number } {
 	if (existing !== undefined && (!Array.isArray(existing) || existing.some((value) => typeof value !== "string"))) {
-		throw new Error("cannot merge malformed guard config list");
+		if (strict) throw new Error("cannot merge malformed guard config list");
 	}
 	const base = Array.isArray(existing) ? existing.filter((v): v is string => typeof v === "string") : [];
 	const patchList = Array.isArray(patch) ? patch.filter((v): v is string => typeof v === "string") : [];
 	const uniqueBase = dedupe(base);
 	const merged = dedupe([...uniqueBase, ...patchList]);
 	return { list: merged, added: merged.length - uniqueBase.length };
+}
+
+function mergeRecordSlot(
+	existing: unknown,
+	patch: Record<string, string>,
+	fieldName: string,
+	strict: boolean,
+): { merged: Record<string, string>; added: number } {
+	const isBad = existing !== undefined && (typeof existing !== "object" || existing === null || Array.isArray(existing));
+	if (isBad && strict) throw new Error(`cannot merge malformed guard ${fieldName} config`);
+	const base: Record<string, string> = !isBad && existing ? { ...(existing as Record<string, string>) } : {};
+	let added = 0;
+	for (const [k, v] of Object.entries(patch)) {
+		if (base[k] === undefined) {
+			base[k] = v;
+			added++;
+		}
+	}
+	return { merged: base, added };
+}
+
+/** Merge a GuardConfig patch onto an existing scope object without mutating it. */
+export function mergeGuardConfigPatch(
+	existing: GuardConfig,
+	patch: Partial<GuardConfig>,
+	opts: { scope: ConfigScope; strict?: boolean; countScalarChanges?: boolean } ,
+): { next: GuardConfig; added: number } {
+	const strict = opts.strict ?? true;
+	let added = 0;
+	const next: GuardConfig = { ...existing };
+
+	for (const key of LIST_KEYS) {
+		const patchValue = patch[key];
+		if (patchValue === undefined) continue;
+		const { list, added: n } = unionStrings(existing[key], patchValue, strict);
+		if (n > 0 || list.length > 0) {
+			(next as Record<string, unknown>)[key] = list;
+			added += n;
+		}
+	}
+
+	if (patch.hostBash) {
+		if (existing.hostBash !== undefined && (typeof existing.hostBash !== "object" || existing.hostBash === null || Array.isArray(existing.hostBash))) {
+			if (strict) throw new Error("cannot merge malformed guard hostBash config");
+		}
+		const base = (existing.hostBash && typeof existing.hostBash === "object" && !Array.isArray(existing.hostBash)) ? existing.hostBash : {};
+		const merged = { ...base };
+		for (const slot of ["allow", "deny", "ask"] as const) {
+			const patchRules = patch.hostBash[slot];
+			if (patchRules === undefined) continue;
+			const { list, added: n } = unionStrings(base[slot], patchRules, strict);
+			merged[slot] = list;
+			added += n;
+		}
+		next.hostBash = merged;
+	}
+
+	if (patch.toolClasses) {
+		const r = mergeRecordSlot(existing.toolClasses, patch.toolClasses, "toolClasses", strict);
+		next.toolClasses = r.merged;
+		added += r.added;
+	}
+
+	if (patch.bashValidators) {
+		const r = mergeRecordSlot(existing.bashValidators, patch.bashValidators, "bashValidators", strict);
+		next.bashValidators = r.merged;
+		added += r.added;
+	}
+
+	for (const key of ["cycleShortcut", "model"] as const) {
+		const value = patch[key];
+		if (value === undefined) continue;
+		if (key === "model" && opts.scope === "project") continue;
+		if (opts.countScalarChanges && next[key] !== value) added++;
+		(next as Record<string, unknown>)[key] = value;
+	}
+
+	return { next, added };
 }
 
 /**
@@ -243,127 +309,8 @@ export function addToConfigScopeInTransaction(
 	const home = opts.home ?? homedir();
 	const cwd = opts.cwd ?? process.cwd();
 	if (tx.warnings.length) throw new Error(`cannot save invalid guard configuration: ${tx.warnings.join("; ")}`);
-	const existing = tx[scope];
 	const path = scope === "user" ? userConfigPath(home) : projectConfigPath(cwd);
-	let added = 0;
-	const next: GuardConfig = { ...existing };
-
-	for (const key of LIST_KEYS) {
-		const patchValue = patch[key];
-		if (patchValue === undefined) continue;
-		const { list, added: n } = unionStrings(existing[key], patchValue);
-		if (n > 0 || list.length > 0) {
-			(next as Record<string, unknown>)[key] = list;
-			added += n;
-		}
-	}
-
-	// hostBash: union per slot.
-	if (patch.hostBash) {
-		if (existing.hostBash !== undefined && (typeof existing.hostBash !== "object" || existing.hostBash === null || Array.isArray(existing.hostBash))) throw new Error("cannot merge malformed guard hostBash config");
-		const base = existing.hostBash ?? {};
-		const merged = { ...base };
-		for (const slot of ["allow", "deny", "ask"] as const) {
-			const patchRules = patch.hostBash[slot];
-			if (patchRules === undefined) continue;
-			const { list, added: n } = unionStrings(base[slot], patchRules);
-			merged[slot] = list;
-			added += n;
-		}
-		next.hostBash = merged;
-	}
-
-	// toolClasses: merge per key (existing values win; never removes).
-	if (patch.toolClasses) {
-		if (existing.toolClasses !== undefined && (typeof existing.toolClasses !== "object" || existing.toolClasses === null || Array.isArray(existing.toolClasses))) throw new Error("cannot merge malformed guard toolClasses config");
-		const base = { ...(existing.toolClasses ?? {}) };
-		for (const [k, v] of Object.entries(patch.toolClasses)) {
-			if (base[k] === undefined) {
-				base[k] = v;
-				added++;
-			}
-		}
-		next.toolClasses = base;
-	}
-
-	// bashValidators: merge per key (existing values win).
-	if (patch.bashValidators) {
-		if (existing.bashValidators !== undefined && (typeof existing.bashValidators !== "object" || existing.bashValidators === null || Array.isArray(existing.bashValidators))) throw new Error("cannot merge malformed guard bashValidators config");
-		const base = { ...(existing.bashValidators ?? {}) };
-		for (const [k, v] of Object.entries(patch.bashValidators)) {
-			if (base[k] === undefined) {
-				base[k] = v;
-				added++;
-			}
-		}
-		next.bashValidators = base;
-	}
-
-	// Scalars: set when the patch carries them. The classifier pin is
-	// user-only (guard reads it from the user file), so a project scope never
-	// writes it even if a patch carries one.
-	for (const key of ["cycleShortcut", "model"] as const) {
-		const value = patch[key];
-		if (value === undefined) continue;
-		if (key === "model" && scope === "project") continue;
-		(next as Record<string, unknown>)[key] = value;
-	}
-
+	const { next, added } = mergeGuardConfigPatch(tx[scope], patch, { scope, strict: true });
 	tx.write(scope, next);
 	return { path, added };
-}
-
-/**
- * Count the entries of `patch` that would actually be added to a scope's
- * existing guard.json (the migrate report's `changes`). Never writes.
- */
-export function countPatchChanges(
-	scope: ConfigScope,
-	patch: Partial<GuardConfig>,
-	opts: { cwd?: string; home?: string } = {},
-): number {
-	const home = opts.home ?? homedir();
-	const cwd = opts.cwd ?? process.cwd();
-	const existing: GuardConfig = scope === "user"
-		? loadUserConfigRaw(home)
-		: loadProjectConfigRaw(cwd);
-	let changes = 0;
-
-	for (const key of LIST_KEYS) {
-		const patchValue = patch[key];
-		if (patchValue === undefined || !Array.isArray(patchValue)) continue;
-		const base = Array.isArray(existing[key]) ? (existing[key] as string[]) : [];
-		for (const item of patchValue) {
-			if (typeof item === "string" && !base.includes(item)) changes++;
-		}
-	}
-	if (patch.hostBash) {
-		const base = existing.hostBash ?? {};
-		for (const slot of ["allow", "deny", "ask"] as const) {
-			const baseList = base[slot] ?? [];
-			for (const rule of patch.hostBash[slot] ?? []) {
-				if (!baseList.includes(rule)) changes++;
-			}
-		}
-	}
-	if (patch.toolClasses) {
-		const base = existing.toolClasses ?? {};
-		for (const [k, v] of Object.entries(patch.toolClasses)) {
-			if (base[k] !== v) changes++;
-		}
-	}
-	if (patch.bashValidators) {
-		const base = existing.bashValidators ?? {};
-		for (const [k, v] of Object.entries(patch.bashValidators)) {
-			if (base[k] !== v) changes++;
-		}
-	}
-	for (const key of ["cycleShortcut", "model"] as const) {
-		const value = patch[key];
-		if (value === undefined) continue;
-		if (key === "model" && scope === "project") continue;
-		const current = existing[key];
-		if (JSON.stringify(current) !== JSON.stringify(value)) changes++;
-	}
-	return changes;
 }

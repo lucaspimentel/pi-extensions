@@ -12,9 +12,10 @@
  *
  * Merge semantics (mirroring pi-tool-permissions): scalar keys project-wins
  * (cycleShortcut); list keys (protectedPaths, maskPatterns, maskExceptions,
- * webFetchAllow, classifierEnvironment, classifier NL lists, readRoots,
- * writeRoots) unioned with dedupe; hostBash rule lists unioned per slot (deny > ask > allow is applied at decision time,
- * not merge time).
+ * classifierEnvironment, classifier NL lists, readRoots, writeRoots) unioned
+ * with dedupe; top-level allow/ask/deny rules (plus deprecated hostBash and
+ * webFetchAllow) unioned per domain/slot (deny > ask > allow is applied at
+ * decision time, not merge time).
  */
 
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -364,26 +365,17 @@ function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRule
 	};
 }
 
-function rulePrefix(value: unknown): string | null {
-	if (typeof value !== "string") return null;
+function invalidRuleDomain(value: unknown): "host-shell" | "web-fetch" | "mcp" | "structured" {
+	if (typeof value !== "string") return "structured";
 	const trimmed = value.trim();
-	if (/^mcp__/i.test(trimmed)) return "mcp__";
+	if (/^mcp__/i.test(trimmed)) return "mcp";
 	const m = trimmed.match(/^([A-Za-z0-9_]+)(?:\(|$)/);
-	return m ? normalizeTool(m[1]) : null;
-}
-
-function isShellRulePrefix(value: unknown): boolean {
-	const p = rulePrefix(value);
-	return p === "hostbash" || p === "bash" || p === "pwsh" || p === "powershell";
-}
-
-function isWebFetchRulePrefix(value: unknown): boolean {
-	return rulePrefix(value) === "webfetch";
-}
-
-function isMcpRulePrefix(value: unknown): boolean {
-	const p = rulePrefix(value);
-	return p === "mcp" || p === "mcp__";
+	if (!m) return "structured";
+	const p = normalizeTool(m[1]);
+	if (p === "hostbash" || p === "bash" || p === "pwsh" || p === "powershell") return "host-shell";
+	if (p === "webfetch") return "web-fetch";
+	if (p === "mcp") return "mcp";
+	return "structured";
 }
 
 function coerceTopLevelRules(
@@ -434,14 +426,12 @@ function coerceTopLevelRules(
 			if (!parsed.ok) {
 				warnings.push(`guard config: ${scope} ${slot}[${index}] is invalid (${parsed.error}); ignoring it`);
 				hasSyntaxErrors = true;
-				if (isShellRulePrefix(item)) {
-					if (slot === "deny" || slot === "ask") invalidHostShell = true;
-				} else if (isWebFetchRulePrefix(item)) {
-					if (slot === "deny" || slot === "ask") invalidWebFetch = true;
-				} else if (isMcpRulePrefix(item)) {
-					if (slot === "deny" || slot === "ask") invalidMcp = true;
-				} else {
-					invalidStructured = true;
+				const domain = invalidRuleDomain(item);
+				if (domain === "structured") invalidStructured = true;
+				else if (slot === "deny" || slot === "ask") {
+					if (domain === "host-shell") invalidHostShell = true;
+					else if (domain === "web-fetch") invalidWebFetch = true;
+					else invalidMcp = true;
 				}
 				continue;
 			}
@@ -500,6 +490,40 @@ function coerceToolClasses(raw: unknown, warnings: string[]): Record<string, str
 
 export function dedupe(items: string[]): string[] {
 	return Array.from(new Set(items));
+}
+
+/** Add raw top-level rules into a resolved config's per-domain slot for hypothetical evaluation. */
+export function withAddedTopLevelRules(
+	config: ResolvedGuardConfig,
+	slot: "allow" | "deny",
+	rules: readonly string[],
+	opts?: { requireKind?: "host-shell" | "web-fetch" | "mcp"; label?: string },
+): { ok: true; config: ResolvedGuardConfig } | { ok: false; error: string } {
+	const shell: string[] = [];
+	const webFetch: WebFetchRule[] = [];
+	const mcp: McpRule[] = [];
+	for (const raw of rules) {
+		const parsed = parseTopLevelRule(raw);
+		if (!parsed.ok) {
+			if (opts?.requireKind) return { ok: false, error: `invalid ${opts.label ?? opts.requireKind} rule: ${raw}` };
+			continue;
+		}
+		if (opts?.requireKind && parsed.kind !== opts.requireKind) {
+			return { ok: false, error: `invalid ${opts.label ?? opts.requireKind} rule: ${raw}` };
+		}
+		if (parsed.kind === "host-shell") shell.push(parsed.raw);
+		else if (parsed.kind === "web-fetch") webFetch.push(parsed.rule);
+		else if (parsed.kind === "mcp") mcp.push(parsed.rule);
+	}
+	return {
+		ok: true,
+		config: {
+			...config,
+			...(shell.length > 0 ? { hostBash: { ...config.hostBash, [slot]: dedupe([...config.hostBash[slot], ...shell]) } } : {}),
+			...(webFetch.length > 0 ? { webFetchRules: { ...config.webFetchRules, [slot]: [...config.webFetchRules[slot], ...webFetch] } } : {}),
+			...(mcp.length > 0 ? { mcpRules: { ...config.mcpRules, [slot]: [...config.mcpRules[slot], ...mcp] } } : {}),
+		},
+	};
 }
 
 /**

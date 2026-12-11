@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import type { GuardConfig } from "./config.ts";
 import { dedupe, loadProjectConfigRaw, loadUserConfigRaw } from "./config.ts";
 import { canonicalizeRuleString, formatExactToolRule } from "./rules.ts";
+import { mergeGuardConfigPatch } from "./suggest.ts";
 
 /**
  * Command prefixes whose allow rules look like project-code runners: running
@@ -207,21 +208,6 @@ const DEAD_RETIRED_KEYS = [
 	"discoveryTimeoutMs",
 ] as const;
 
-const MERGE_LIST_KEYS: readonly (keyof GuardConfig)[] = [
-	"allow",
-	"ask",
-	"deny",
-	"protectedPaths",
-	"maskPatterns",
-	"maskExceptions",
-	"readRoots",
-	"writeRoots",
-	"classifierEnvironment",
-	"classifierAllow",
-	"classifierSoftDeny",
-	"classifierHardDeny",
-];
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -374,51 +360,6 @@ function normalizeExistingConfig(
 	return { config: next as GuardConfig, normalized, structuralChanges };
 }
 
-/** Merge an additive migration patch onto an already-normalized GuardConfig. */
-function applyPatchToConfig(base: GuardConfig, patch: GuardConfig): { nextConfig: GuardConfig; added: number } {
-	const next: GuardConfig = structuredClone(base);
-	let added = 0;
-
-	for (const key of MERGE_LIST_KEYS) {
-		const patchList = patch[key];
-		if (!Array.isArray(patchList) || patchList.length === 0) continue;
-		const existingList = Array.isArray(next[key]) ? (next[key] as string[]).filter((v): v is string => typeof v === "string") : [];
-		const uniqueBase = dedupe(existingList);
-		const merged = dedupe([...uniqueBase, ...patchList.filter((v): v is string => typeof v === "string")]);
-		(next as Record<string, unknown>)[key] = merged;
-		added += merged.length - uniqueBase.length;
-	}
-
-	if (patch.toolClasses) {
-		const classes = { ...(isPlainObject(next.toolClasses) ? next.toolClasses : {}) };
-		for (const [k, v] of Object.entries(patch.toolClasses)) {
-			if (classes[k] === undefined) {
-				classes[k] = v;
-				added++;
-			}
-		}
-		next.toolClasses = classes;
-	}
-
-	if (patch.bashValidators) {
-		const validators = { ...(isPlainObject(next.bashValidators) ? next.bashValidators : {}) };
-		for (const [k, v] of Object.entries(patch.bashValidators)) {
-			if (validators[k] === undefined) {
-				validators[k] = v;
-				added++;
-			}
-		}
-		next.bashValidators = validators;
-	}
-
-	if (patch.model !== undefined && next.model !== patch.model) {
-		next.model = patch.model;
-		added++;
-	}
-
-	return { nextConfig: next, added };
-}
-
 /**
  * Compute the migration and normalization for one scope. `existing` is the
  * scope's current guard.json; pass {} when absent.
@@ -491,13 +432,15 @@ function migrateScope(
 		}
 	}
 
-	const applied = applyPatchToConfig(norm.config, patch);
+	const applied = Object.keys(patch).length === 0
+		? { next: norm.config, added: 0 }
+		: mergeGuardConfigPatch(norm.config, patch, { scope, strict: false, countScalarChanges: true });
 	const changes = norm.structuralChanges + applied.added;
 	return {
 		sourcePath: src.path,
 		sourceFound: src.found,
 		patch,
-		nextConfig: applied.nextConfig,
+		nextConfig: applied.next,
 		normalized: norm.normalized,
 		changes,
 		dropped,

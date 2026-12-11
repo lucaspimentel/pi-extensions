@@ -43,6 +43,7 @@ import {
 	type StructuredRedirect,
 } from "./bashtier.ts";
 import { isMcpToolName, mcpRuleMatches, parseRule, ruleMatches, rulePatternAllowsRedirect, webFetchRuleMatches } from "./rules.ts";
+import { ruleToolForNamespace } from "./shell-rule-prefill.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { normalizeMatchPath, normalizeRootList } from "./paths.ts";
@@ -175,9 +176,7 @@ export function hostTierVetoReason(
 }
 
 /** The rule tool name a shell's rules are written against. */
-function ruleToolFor(shell: "host-bash" | "pwsh"): string {
-	return shell === "pwsh" ? "powershell" : "bash";
-}
+const ruleToolFor = ruleToolForNamespace;
 
 /** Match rules first, then supplied spellings, preserving the earliest rule's identity. */
 function matchedHostShellRule(list: readonly string[], shell: "host-bash" | "pwsh", commands: readonly (string | null)[], cwd: string): string | undefined {
@@ -716,30 +715,46 @@ export function isExfilCapableFetch(url: string, config: ResolvedGuardConfig): b
 	return true;
 }
 
+function decideRuleList<T extends { raw: string }>(opts: {
+	profile: PolicyState["profile"];
+	invalid?: boolean;
+	invalidReason: string;
+	rules: { allow: readonly T[]; deny: readonly T[]; ask: readonly T[] };
+	matches: (rule: T) => boolean;
+	label: string;
+	fallbackCell: "allow" | "prompt" | "deny" | "classify";
+	fallbackLabel: string;
+}): Decision {
+	if (opts.profile === "unrestricted") return { action: "allow", reason: `${opts.label}: unrestricted profile allows everything` };
+	if (opts.invalid) return { action: "deny", reason: opts.invalidReason };
+	for (const rule of opts.rules.deny) {
+		if (opts.matches(rule)) return { action: "deny", reason: `matched ${opts.label} deny rule '${rule.raw}'`, matchedRule: rule.raw };
+	}
+	for (const rule of opts.rules.ask) {
+		if (opts.matches(rule)) return { action: "prompt", reason: `matched ${opts.label} ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
+	}
+	if (opts.profile === "yolo") return { action: "allow", reason: `${opts.label}: yolo allows everything else` };
+	if (opts.profile !== "research") {
+		for (const rule of opts.rules.allow) {
+			if (opts.matches(rule)) return { action: "allow", reason: `matched ${opts.label} allow rule '${rule.raw}'`, matchedRule: rule.raw };
+		}
+	}
+	return cellAction(opts.fallbackCell, opts.fallbackLabel);
+}
+
 /** Decide web_fetch with deny > ask > yolo/unrestricted > allow > cell, ignoring allow in research. */
 function decideWebFetch(call: Extract<GuardCall, { kind: "web-fetch" }>, policy: PolicyState): Decision {
 	const { profile, config } = policy;
-	if (profile === "unrestricted") return { action: "allow", reason: "web_fetch: unrestricted profile allows everything" };
-	if (config.webFetchRulesInvalid) return { action: "deny", reason: "invalid web_fetch rule configuration" };
-	for (const rule of config.webFetchRules.deny) {
-		if (webFetchRuleMatches(rule, call.url)) {
-			return { action: "deny", reason: `matched web_fetch deny rule '${rule.raw}'`, matchedRule: rule.raw };
-		}
-	}
-	for (const rule of config.webFetchRules.ask) {
-		if (webFetchRuleMatches(rule, call.url)) {
-			return { action: "prompt", reason: `matched web_fetch ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
-		}
-	}
-	if (profile === "yolo") return { action: "allow", reason: "web_fetch: yolo allows everything else" };
-	if (profile !== "research") {
-		for (const rule of config.webFetchRules.allow) {
-			if (webFetchRuleMatches(rule, call.url)) {
-				return { action: "allow", reason: `matched web_fetch allow rule '${rule.raw}'`, matchedRule: rule.raw };
-			}
-		}
-	}
-	return cellAction(exfilRemoteReadCell(profile), "web_fetch outside the allowlist (exfil-capable)");
+	return decideRuleList({
+		profile,
+		invalid: config.webFetchRulesInvalid,
+		invalidReason: "invalid web_fetch rule configuration",
+		rules: config.webFetchRules,
+		matches: (rule) => webFetchRuleMatches(rule, call.url),
+		label: "web_fetch",
+		fallbackCell: exfilRemoteReadCell(profile),
+		fallbackLabel: "web_fetch outside the allowlist (exfil-capable)",
+	});
 }
 
 /** Decide an MCP tool call with deny > ask > yolo/unrestricted > allow > classification/cell, ignoring allow in research. */
@@ -750,28 +765,17 @@ function decideMcp(
 	fallbackLabel: string,
 ): Decision {
 	const { profile, config } = policy;
-	if (profile === "unrestricted") return { action: "allow", reason: "MCP tool: unrestricted profile allows everything" };
-	if (config.mcpRulesInvalid) return { action: "deny", reason: "invalid MCP rule configuration" };
 	const input = call.input ?? {};
-	for (const rule of config.mcpRules.deny) {
-		if (mcpRuleMatches(rule, call.tool, input)) {
-			return { action: "deny", reason: `matched MCP deny rule '${rule.raw}'`, matchedRule: rule.raw };
-		}
-	}
-	for (const rule of config.mcpRules.ask) {
-		if (mcpRuleMatches(rule, call.tool, input)) {
-			return { action: "prompt", reason: `matched MCP ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
-		}
-	}
-	if (profile === "yolo") return { action: "allow", reason: "MCP tool: yolo allows everything else" };
-	if (profile !== "research") {
-		for (const rule of config.mcpRules.allow) {
-			if (mcpRuleMatches(rule, call.tool, input)) {
-				return { action: "allow", reason: `matched MCP allow rule '${rule.raw}'`, matchedRule: rule.raw };
-			}
-		}
-	}
-	return cellAction(fallbackCell, fallbackLabel);
+	return decideRuleList({
+		profile,
+		invalid: config.mcpRulesInvalid,
+		invalidReason: "invalid MCP rule configuration",
+		rules: config.mcpRules,
+		matches: (rule) => mcpRuleMatches(rule, call.tool, input),
+		label: "MCP",
+		fallbackCell,
+		fallbackLabel,
+	});
 }
 
 /**

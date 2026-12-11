@@ -1047,9 +1047,20 @@ export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<R
 	const answer = await io.select(title, options, signal);
 	if (answer === undefined) return { kind: "deny-once", explicit: false, steering: undefined };
 	if (answer === "Allow once") return { kind: "allow-once" };
-	if (answer === "Deny once") {
-		return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
-	}
+	const denyOnce = async (): Promise<RemoteRuleFlowOutcome> => ({
+		kind: "deny-once",
+		explicit: true,
+		steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`),
+	});
+	const fallbackOutcome = (): Promise<RemoteRuleFlowOutcome> =>
+		intent === "allow" ? Promise.resolve({ kind: "allow-once" }) : denyOnce();
+	const finishSave = async (rules: string[], previewText: string): Promise<RemoteRuleFlowOutcome> => {
+		const steering = intent === "deny"
+			? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
+			: undefined;
+		return { kind: "save", intent, scope, rules, steering, previewText };
+	};
+	if (answer === "Deny once") return denyOnce();
 	if (!options.includes(answer)) throw new Error(`guard: unexpected approval answer: ${answer}`);
 	const intent: "allow" | "deny" = answer.startsWith("Save allow for ") ? "allow" : "deny";
 	const scope = (intent === "allow" ? answer.slice("Save allow for ".length) : answer.slice("Save deny for ".length)) as ConfigScope;
@@ -1070,21 +1081,12 @@ export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<R
 		const validation = deps.validateRules(intent, [prefill]);
 		if (!validation.ok) {
 			io.notify(`guard: ${validation.error}`, "warning");
-			return intent === "allow"
-				? { kind: "allow-once" }
-				: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
+			return fallbackOutcome();
 		}
 		const previewText = buildPreview([prefill]);
 		const confirm = await io.select(previewText, ["Confirm", "Cancel save"], signal);
-		if (confirm !== "Confirm") {
-			return intent === "allow"
-				? { kind: "allow-once" }
-				: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
-		}
-		const steering = intent === "deny"
-			? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
-			: undefined;
-		return { kind: "save", intent, scope, rules: [prefill], steering, previewText };
+		if (confirm !== "Confirm") return fallbackOutcome();
+		return finishSave([prefill], previewText);
 	}
 	const baseTitle = displayLine(`Edit the ${intent} rules to save (${scope})`)
 		+ `\n${displayLine(deps.targetLabel)}: ${displayLine(deps.targetValue)}\n`
@@ -1097,13 +1099,6 @@ export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<R
 		validate: (rules) => deps.validateRules(intent, rules),
 	});
 	const preview = await previewLoop(io, signal, { runEditor, buildPreview });
-	if (preview.kind === "cancelled") {
-		return intent === "allow"
-			? { kind: "allow-once" }
-			: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
-	}
-	const steering = intent === "deny"
-		? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
-		: undefined;
-	return { kind: "save", intent, scope, rules: preview.rules, steering, previewText: preview.previewText };
+	if (preview.kind === "cancelled") return fallbackOutcome();
+	return finishSave(preview.rules, preview.previewText);
 }

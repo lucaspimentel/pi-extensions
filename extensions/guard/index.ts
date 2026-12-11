@@ -14,7 +14,7 @@ import { BASH_PROMPT_SNIPPET, SHELL_TOOL_GUIDELINES, bashToolDescription, create
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
-import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ResolvedGuardConfig } from "./policy/config.ts";
+import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type GuardConfigTransaction, type ResolvedGuardConfig } from "./policy/config.ts";
 import { decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
@@ -24,7 +24,7 @@ import { classificationName, formatExactToolRule, isMcpToolName, isValidRuleTool
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScopeInTransaction, effectiveAllowSuggestion, mcpPrefillRule, readGrantSuggestion, webFetchAllowPrefill, webFetchDenyPrefill } from "./policy/suggest.ts";
-import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, parseWebFetchRuleLines, planAllowSave, planDenyRules, validateMcpSave, validateShellAllowSave, validateShellSave, validateWebFetchSave } from "./policy/save.ts";
+import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, parseWebFetchRuleLines, planAllowSave, planDenyRules, ruleToolForNamespace, validateMcpSave, validateShellAllowSave, validateShellSave, validateWebFetchSave } from "./policy/save.ts";
 import { runExecutionPrompt, runReadGrantPrompt, runRemoteRulePrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, promptActionFor, promptCallSubjects, promptCallText, PromptRefusalError, promptRefusal, recordedRefusal, refusalOutcomeFor, refusalReason, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
@@ -304,8 +304,32 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	async function classify(call: GuardCall, ctx: ExtensionContext) {
 		const model = classifierModel(ctx);
 		if (!model || !config) return { verdict: "no_match" as const, reason: "no classifier model available" };
-		const tool = call.kind === "host-shell" ? call.shell === "pwsh" ? "powershell" : "bash" : "tool" in call ? call.tool : call.kind === "web-fetch" ? "web_fetch" : "unknown";
-		const input = call.kind === "host-shell" ? { command: call.command } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
+		let tool: string;
+		let input: Record<string, unknown>;
+		switch (call.kind) {
+			case "host-shell":
+				tool = ruleToolForNamespace(call.shell);
+				input = { command: call.command };
+				break;
+			case "local-read":
+			case "local-write":
+				tool = call.tool;
+				input = { path: call.path ?? "" };
+				break;
+			case "web-fetch":
+				tool = "web_fetch";
+				input = { url: call.url };
+				break;
+			case "remote-write":
+				tool = call.tool;
+				input = call.input ?? {};
+				break;
+			case "remote-read":
+			case "meta":
+				tool = call.tool;
+				input = {};
+				break;
+		}
 		return { ...await classifyAction((m, cc) => ctx.modelRegistry.streamSimple(m, cc).result(), model, tool, input, resolvedClassifierConfig(config), classifierCache), modelId: String(model.id) };
 	}
 	function mappedCall(name: string, input: Record<string, unknown>) {
@@ -315,10 +339,39 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		if (call.kind !== "host-shell" || call.shell !== "host-bash") return null;
 		return analyzeHostCommand(call.command);
 	}
-	async function decisionFor(name: string, input: Record<string, unknown>, ctx: ExtensionContext, policy = policyFor(ctx), analysis?: ShellCommandAnalysis | null): Promise<Decision> {
-		const call = mappedCall(name, input).call;
+	async function decisionForCall(call: GuardCall, ctx: ExtensionContext, policy = policyFor(ctx), analysis?: ShellCommandAnalysis | null): Promise<Decision> {
 		const resolved = analysis !== undefined ? analysis : await analysisFor(call);
 		return resolveDecision({ ...policy, interactive: ctx.hasUI }, call, (c) => classify(c, ctx), resolved);
+	}
+	async function decisionFor(name: string, input: Record<string, unknown>, ctx: ExtensionContext, policy = policyFor(ctx), analysis?: ShellCommandAnalysis | null): Promise<Decision> {
+		return decisionForCall(mappedCall(name, input).call, ctx, policy, analysis);
+	}
+	async function commitConfigUpdate(opts: {
+		rt: GuardRuntime;
+		epoch: number;
+		ctx: ExtensionContext;
+		targetConfig: ResolvedGuardConfig;
+		expectedSignature: string;
+		signal?: AbortSignal;
+		expiredMessage: string;
+		expiredBase?: () => PromptRecordBase;
+		onLocked: (tx: GuardConfigTransaction, fresh: ResolvedGuardConfig) => void;
+	}): Promise<number> {
+		let owningEpoch = opts.epoch;
+		await transition({ ...state! }, opts.targetConfig, opts.ctx, {
+			epoch: opts.epoch,
+			beforeCommit: () => withGuardConfigTransaction(opts.ctx.cwd, homedir(), (tx) => {
+				if (opts.signal) assertCallActive(opts.signal);
+				const fresh = mergeConfig(tx.user, tx.project, opts.ctx.cwd, homedir());
+				if (tx.warnings.length || configSignature(fresh) !== opts.expectedSignature) {
+					throw promptRefusal("expired", opts.expiredMessage, opts.expiredBase);
+				}
+				opts.onLocked(tx, fresh);
+				owningEpoch = opts.rt.epoch;
+				return mergeConfig(tx.user, tx.project, opts.ctx.cwd, homedir());
+			}),
+		});
+		return owningEpoch;
 	}
 	/**
 	 * Revalidate a captured dialog context immediately before display and
@@ -568,7 +621,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const mapped = mappedCall(event.toolName, input);
 			const analysis = await analysisFor(mapped.call);
 			// No classifier or dialog here for owned tools: execute is authoritative.
-			const decision = owned ? decide({ ...policy, interactive: ctx.hasUI }, mapped.call, analysis) : await decisionFor(event.toolName, input, ctx, policy, analysis);
+			const decision = owned ? decide({ ...policy, interactive: ctx.hasUI }, mapped.call, analysis) : await decisionForCall(mapped.call, ctx, policy, analysis);
 			const labeled = withCodemodeOrigin(decision, nested);
 			// Pathless local writes (memory_write, scratchpad, ...) stay observe-only.
 			const enforcedWrite = enforceWriteEdit && mapped.call.kind === "local-write" && mapped.call.path !== undefined;
@@ -910,31 +963,46 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			return { block: true, reason: reasonText };
 		}
 		const call = mapping.call;
-		const isWebFetch = call.kind === "web-fetch";
-		if (!isWebFetch && call.kind !== "remote-read" && call.kind !== "remote-write") return undefined;
-		const wfCall = isWebFetch ? (call as Extract<GuardCall, { kind: "web-fetch" }>) : null;
-		const mcpCall = !isWebFetch ? (call as Extract<GuardCall, { kind: "remote-read" | "remote-write" }>) : null;
-		const allowPrefill = wfCall ? (webFetchAllowPrefill(wfCall.url) ?? undefined) : mcpPrefillRule(toolName, input);
-		const denyPrefill = wfCall ? webFetchDenyPrefill(wfCall.url) : mcpPrefillRule(toolName, input);
-		const validateCandidate = (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) =>
-			wfCall ? validateWebFetchSave(wfCall, candidate, intent, rules) : validateMcpSave(mcpCall!, candidate, intent, rules);
+		if (call.kind !== "web-fetch" && call.kind !== "remote-read" && call.kind !== "remote-write") return undefined;
+		const spec = call.kind === "web-fetch"
+			? {
+				allowPrefill: webFetchAllowPrefill(call.url) ?? undefined,
+				denyPrefill: webFetchDenyPrefill(call.url),
+				validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateWebFetchSave(call, candidate, intent, rules),
+				parseRules: parseWebFetchRuleLines,
+				toolLabel: "web_fetch",
+				targetLabel: "URL",
+				targetValue: call.url,
+			}
+			: (() => {
+				const prefill = mcpPrefillRule(toolName, input);
+				return {
+					allowPrefill: prefill,
+					denyPrefill: prefill,
+					validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateMcpSave(call, candidate, intent, rules),
+					parseRules: parseMcpRuleLines,
+					toolLabel: toolName,
+					targetLabel: "Tool",
+					targetValue: classificationName(toolName, input),
+				};
+			})();
 		const currentPolicy = policyFor(ctx);
-		const canSaveAllow = decision.provenance !== "explicit-ask" && Boolean(allowPrefill) && validateCandidate(currentPolicy, "allow", [allowPrefill!]).ok;
-		const canSaveDeny = validateCandidate(currentPolicy, "deny", [denyPrefill]).ok;
+		const canSaveAllow = decision.provenance !== "explicit-ask" && Boolean(spec.allowPrefill) && spec.validate(currentPolicy, "allow", [spec.allowPrefill!]).ok;
+		const canSaveDeny = spec.validate(currentPolicy, "deny", [spec.denyPrefill]).ok;
 		const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", (dialogSignal) => runRemoteRulePrompt({
 			io: promptIO(ctx),
 			signal: dialogSignal,
-			toolLabel: isWebFetch ? "web_fetch" : toolName,
-			targetLabel: isWebFetch ? "URL" : "Tool",
-			targetValue: isWebFetch ? wfCall!.url : classificationName(toolName, input),
+			toolLabel: spec.toolLabel,
+			targetLabel: spec.targetLabel,
+			targetValue: spec.targetValue,
 			decision,
 			scopes: ["project", "user"],
 			canSaveAllow,
 			canSaveDeny,
-			allowPrefill,
-			denyPrefill,
-			parseRules: isWebFetch ? parseWebFetchRuleLines : parseMcpRuleLines,
-			validateRules: (intent, rules) => validateCandidate(policyFor(ctx), intent, rules),
+			allowPrefill: spec.allowPrefill,
+			denyPrefill: spec.denyPrefill,
+			parseRules: spec.parseRules,
+			validateRules: (intent, rules) => spec.validate(policyFor(ctx), intent, rules),
 			destination: (scope) => configDestination(ctx, scope),
 		}));
 		if (outcome.kind === "allow-once") {
@@ -947,25 +1015,28 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			return { block: true, reason: `guard: ${toolName} denied` };
 		}
 		const diskConfig = loadConfig(ctx.cwd);
-		const latestCheck = validateCandidate(policyWithSessionOverlays(ctx, diskConfig), outcome.intent, outcome.rules);
+		const latestCheck = spec.validate(policyWithSessionOverlays(ctx, diskConfig), outcome.intent, outcome.rules);
 		if (!latestCheck.ok) {
 			return blockWithRecord(ctx, () => base(decision.reason), `guard: the reviewed rules no longer ${outcome.intent} this call (${latestCheck.error}); nothing saved or executed`, dialogMs);
 		}
 		let owningEpoch = epoch;
 		try {
-			await transition({ ...state! }, diskConfig, ctx, { epoch, beforeCommit: () => withGuardConfigTransaction(ctx.cwd, homedir(), (tx) => {
-				const fresh = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-				if (tx.warnings.length || configSignature(fresh) !== configSignature(diskConfig)) {
-					throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", () => base(decision.reason));
-				}
-				const freshCheck = validateCandidate(policyWithSessionOverlays(ctx, fresh), outcome.intent, outcome.rules);
-				if (!freshCheck.ok) {
-					throw promptRefusal("refused-rules", `guard: the reviewed rules no longer ${outcome.intent} this call (${freshCheck.error}); nothing saved`, () => base(decision.reason));
-				}
-				owningEpoch = rt.epoch;
-				addToConfigScopeInTransaction(tx, outcome.scope, { [outcome.intent]: outcome.rules }, { cwd: ctx.cwd });
-				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-			}) });
+			owningEpoch = await commitConfigUpdate({
+				rt,
+				epoch,
+				ctx,
+				targetConfig: diskConfig,
+				expectedSignature: configSignature(diskConfig),
+				expiredMessage: "guard: config changed while waiting; nothing saved or executed",
+				expiredBase: () => base(decision.reason),
+				onLocked: (tx, fresh) => {
+					const freshCheck = spec.validate(policyWithSessionOverlays(ctx, fresh), outcome.intent, outcome.rules);
+					if (!freshCheck.ok) {
+						throw promptRefusal("refused-rules", `guard: the reviewed rules no longer ${outcome.intent} this call (${freshCheck.error}); nothing saved`, () => base(decision.reason));
+					}
+					addToConfigScopeInTransaction(tx, outcome.scope, { [outcome.intent]: outcome.rules }, { cwd: ctx.cwd });
+				},
+			});
 		} catch (err) {
 			if (err instanceof PromptRefusalError) {
 				recordRefusal(ctx, () => base(decision.reason), err);
@@ -1154,17 +1225,21 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const latestCheck = validateReviewed(policyWithSessionOverlays(ctx, diskConfig));
 			if (!latestCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer authorize the selected steps (${latestCheck.error}); nothing saved or executed`, refusalBase);
 			const target = { ...diskConfig, hostBash: { ...diskConfig.hostBash, allow: dedupe([...diskConfig.hostBash.allow, ...outcome.rules]) } };
-			let owningEpoch = epoch;
-			await transition({ ...state! }, target, ctx, { epoch, beforeCommit: () => withGuardConfigTransaction(ctx.cwd, homedir(), (tx) => {
-				assertCallActive(signal);
-				const fresh = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-				if (tx.warnings.length || configSignature(fresh) !== configSignature(diskConfig)) throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", refusalBase);
-				const freshCheck = validateReviewed(policyWithSessionOverlays(ctx, fresh));
-				if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer authorize the selected steps (${freshCheck.error}); nothing saved`, refusalBase);
-				owningEpoch = rt.epoch;
-				addToConfigScopeInTransaction(tx, outcome.scope, { allow: outcome.rules }, { cwd: ctx.cwd });
-				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-			}) });
+			const owningEpoch = await commitConfigUpdate({
+				rt,
+				epoch,
+				ctx,
+				targetConfig: target,
+				expectedSignature: configSignature(diskConfig),
+				signal,
+				expiredMessage: "guard: config changed while waiting; nothing saved or executed",
+				expiredBase: refusalBase,
+				onLocked: (tx, fresh) => {
+					const freshCheck = validateReviewed(policyWithSessionOverlays(ctx, fresh));
+					if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer authorize the selected steps (${freshCheck.error}); nothing saved`, refusalBase);
+					addToConfigScopeInTransaction(tx, outcome.scope, { allow: outcome.rules }, { cwd: ctx.cwd });
+				},
+			});
 			// Committed: announce the save, then re-decide the ORIGINAL call (never
 			// an extracted remainder) against the post-commit policy. A partial
 			// save still prompting continues the loop with a fresh breakdown; a
@@ -1304,17 +1379,21 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const latestCheck = validateShellSave(shellCall, policyWithSessionOverlays(ctx, diskConfig), "deny", outcome.rules, analysis);
 		if (!latestCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer deny the complete call (${latestCheck.error}); nothing saved`, refusalBase);
 		const target = { ...diskConfig, hostBash: { ...diskConfig.hostBash, deny: dedupe([...diskConfig.hostBash.deny, ...outcome.rules]) } };
-		let owningEpoch = epoch;
-		await transition({ ...state! }, target, ctx, { epoch, beforeCommit: () => withGuardConfigTransaction(ctx.cwd, homedir(), (tx) => {
-			assertCallActive(signal);
-			const fresh = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-			if (tx.warnings.length || configSignature(fresh) !== configSignature(diskConfig)) throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", refusalBase);
-			const freshCheck = validateShellSave(shellCall, policyWithSessionOverlays(ctx, fresh), "deny", outcome.rules, analysis);
-			if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer deny the complete call (${freshCheck.error}); nothing saved`, refusalBase);
-			owningEpoch = rt.epoch;
-			addToConfigScopeInTransaction(tx, outcome.scope, { deny: outcome.rules }, { cwd: ctx.cwd });
-			return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-		}) });
+		const owningEpoch = await commitConfigUpdate({
+			rt,
+			epoch,
+			ctx,
+			targetConfig: target,
+			expectedSignature: configSignature(diskConfig),
+			signal,
+			expiredMessage: "guard: config changed while waiting; nothing saved or executed",
+			expiredBase: refusalBase,
+			onLocked: (tx, fresh) => {
+				const freshCheck = validateShellSave(shellCall, policyWithSessionOverlays(ctx, fresh), "deny", outcome.rules, analysis);
+				if (!freshCheck.ok) throw promptRefusal("refused-rules", `guard: the reviewed rules no longer deny the complete call (${freshCheck.error}); nothing saved`, refusalBase);
+				addToConfigScopeInTransaction(tx, outcome.scope, { deny: outcome.rules }, { cwd: ctx.cwd });
+			},
+		});
 		announceSave(ctx, outcome.scope, "deny", outcome.rules.length);
 		// Committed: keep the saved rule; suppress steering if ownership went
 		// invalid between the commit and the handoff. The denial is already
@@ -1526,16 +1605,22 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			rt.assertAvailable();
 			const diskConfig = loadConfig(ctx.cwd);
 			const target = { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] };
-			await transition({ ...state! }, target, ctx, { epoch, beforeCommit: () => withGuardConfigTransaction(ctx.cwd, homedir(), (tx) => {
-				assertCallActive(signal);
-				const fresh = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-				if (tx.warnings.length || configSignature(fresh) !== configSignature(diskConfig)) throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or replayed", () => base("guard: config changed while waiting; nothing saved or replayed"));
-				if (outcome.kind === "save-root") validateReadRootSave(root, requestPath, ctx.cwd);
-				else validateReadGrant(root, ctx.cwd);
-				if (outcome.kind === "grant-session") sessionReadRoots = [...new Set([...sessionReadRoots, root])];
-				else addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
-				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
-			}) });
+			await commitConfigUpdate({
+				rt,
+				epoch,
+				ctx,
+				targetConfig: target,
+				expectedSignature: configSignature(diskConfig),
+				signal,
+				expiredMessage: "guard: config changed while waiting; nothing saved or replayed",
+				expiredBase: () => base("guard: config changed while waiting; nothing saved or replayed"),
+				onLocked: (tx) => {
+					if (outcome.kind === "save-root") validateReadRootSave(root, requestPath, ctx.cwd);
+					else validateReadGrant(root, ctx.cwd);
+					if (outcome.kind === "grant-session") sessionReadRoots = [...new Set([...sessionReadRoots, root])];
+					else addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
+				},
+			});
 			return outcome.kind === "grant-session"
 				? { kind: "granted", scope: "session", root }
 				: { kind: "granted", scope: outcome.scope, root, savedTo: configDestination(ctx, outcome.scope) };
@@ -1796,8 +1881,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		if (!state || !config || !runtime || epoch === undefined) { notify(ctx, "guard: no active session; migration not saved.", "warning"); return; }
 		if (ownership.signal?.aborted) { notify(ctx, ownership.cancelled.message, "warning"); return; }
 		const scopes = (["user", "project"] as const).filter((scope) => report[scope].changes > 0);
-		if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) { notify(ctx, "guard: migration expired after a config change; nothing was written.", "warning"); return; }
 		if (!scopes.length) { notify(ctx, "guard: migrate wrote 0 new entries: already merged and normalized; no files changed. Re-running adds nothing (union with dedupe)."); return; }
+		if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) { notify(ctx, "guard: migration expired after a config change; nothing was written.", "warning"); return; }
 		let added = 0;
 		const written: string[] = [];
 		try {
