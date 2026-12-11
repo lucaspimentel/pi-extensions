@@ -265,6 +265,72 @@ test("picker: a terminal too short blocks selection but keeps esc", async () => 
 	assert.equal(await promise, undefined);
 });
 
+test("picker: exact height boundary with wrapped step label", async () => {
+	const wrappedSteps: GuardPickerStep[] = [
+		{ occurrenceId: 0, label: "x".repeat(100), detail: "prompt" },
+	];
+	// At rows = 5 (title 1 + detail 1 + indicator 1 + list 1 + hint 1), availableForList = 2: fits with indicator.
+	{
+		const host = makeFakeHost(5);
+		const promise = pickerStage(host.ui as never, new AbortController().signal, { title: "t", steps: wrappedSteps });
+		await tick();
+		const overlay = host.mounts[0].component;
+		const rendered = strip(overlay.render(80)).join("\n");
+		assert.ok(!rendered.includes("too short"), "rows = 5 fits wrapped detail indicator");
+		assert.ok(rendered.includes("\u2026 0/"), "wrapped detail indicator is displayed");
+		overlay.handleInput(SPACE);
+		overlay.handleInput(ENTER);
+		assert.deepEqual(await promise, [0]);
+	}
+	// At rows = 4, availableForList = 1: fallback renders and rejects Space/Enter while keeping Esc.
+	{
+		const host = makeFakeHost(4);
+		let settled = false;
+		const promise = pickerStage(host.ui as never, new AbortController().signal, { title: "t", steps: wrappedSteps });
+		promise.then(() => { settled = true; });
+		await tick();
+		const overlay = host.mounts[0].component;
+		const rendered = strip(overlay.render(80)).join("\n");
+		assert.ok(rendered.includes("too short"), "rows = 4 shows terminal-too-short fallback");
+		overlay.handleInput(SPACE);
+		overlay.handleInput(ENTER);
+		await tick();
+		assert.equal(settled, false, "selection does not settle at rows = 4");
+		assert.equal(host.mounts.length, 1);
+		overlay.handleInput(ESC);
+		assert.equal(await promise, undefined);
+	}
+});
+
+test("picker: live shrink across height boundary blocks hidden toggles", async () => {
+	const wrappedSteps: GuardPickerStep[] = [
+		{ occurrenceId: 0, label: "x".repeat(100), detail: "prompt" },
+	];
+	let currentRows = 5;
+	const host = makeFakeHost(currentRows);
+	Object.defineProperty(host.tui.terminal, "rows", { get: () => currentRows, configurable: true });
+	let settled = false;
+	const promise = pickerStage(host.ui as never, new AbortController().signal, { title: "t", steps: wrappedSteps });
+	promise.then(() => { settled = true; });
+	await tick();
+	const overlay = host.mounts[0].component;
+	assert.ok(!strip(overlay.render(80)).join("\n").includes("too short"));
+	// Shrink below fit boundary after list is constructed.
+	currentRows = 4;
+	assert.ok(strip(overlay.render(80)).join("\n").includes("too short"));
+	overlay.handleInput(SPACE);
+	overlay.handleInput(ENTER);
+	await tick();
+	assert.equal(settled, false, "Space/Enter ignored after shrinking below fit boundary");
+	// Restore fitting height and confirm Space did not toggle hidden state.
+	currentRows = 5;
+	const restored = strip(overlay.render(80)).join("\n");
+	assert.ok(restored.includes("\u25cb "), "hidden Space did not toggle selection");
+	assert.ok(!restored.includes("\u25c9 "));
+	overlay.handleInput(ESC);
+	assert.equal(await promise, undefined);
+});
+
 test("picker: reject construction with no steps", () => {
 	const host = makeFakeHost();
 	assert.rejects(pickerStage(host.ui as never, new AbortController().signal, { title: "t", steps: [] }), /at least one step/);

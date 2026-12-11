@@ -312,51 +312,44 @@ function buildPickerStage(
 		return { body: [wrapped[detailOffset]], indicator: wrapped.length > 1 ? theme.fg("dim", `\u2026 ${detailOffset}/${wrapped.length - 1} (${pageKeys().label})`) : null, pageLines: 1 };
 	};
 
+	const layout = (width: number): string[] | null => {
+		const rows = ctx.rowsFor();
+		const title = titleLines(width);
+		const hints = hintLinesOf(width);
+		const availableForList = rows - title.length - hints.length - 1; // -1 detail line
+		if (availableForList < 2) return null;
+		listOverflows = options.steps.length > availableForList - 1;
+		const maxVisible = Math.max(1, Math.min(options.steps.length, availableForList - (listOverflows ? 1 : 0)));
+		if (!list || lastMaxVisible !== maxVisible) {
+			// Resize: rebuild with the new row budget, preserving highlight
+			// and checkmarks (items are mutated in place).
+			if (list) detachList(list);
+			list = buildList(maxVisible);
+			lastMaxVisible = maxVisible;
+		}
+		applyCheckmarks();
+		list.invalidate();
+		const detail = detailText(width);
+		const listLines = list.render(width);
+		const lines = [
+			...title.map((line) => paddedLine(theme.fg("accent", theme.bold(line)), width)),
+			paddedLine(theme.fg("text", detail.body[0] ?? ""), width),
+			...(detail.indicator ? [paddedLine(detail.indicator, width)] : []),
+			...listLines,
+			...hints,
+		];
+		return lines.length > rows ? null : lines;
+	};
+
 	return {
-		render: (width: number): string[] => {
-			const rows = ctx.rowsFor();
-			const title = titleLines(width);
-			const hints = hintLinesOf(width);
-			const availableForList = rows - title.length - hints.length - 1; // -1 detail line
-			if (availableForList < 2) return blockedLines(width, rows);
-			listOverflows = options.steps.length > availableForList - 1;
-			const maxVisible = Math.max(1, Math.min(options.steps.length, availableForList - (listOverflows ? 1 : 0)));
-			if (!list || lastMaxVisible !== maxVisible) {
-				// Resize: rebuild with the new row budget, preserving highlight
-				// and checkmarks (items are mutated in place).
-				if (list) detachList(list);
-				list = buildList(maxVisible);
-				lastMaxVisible = maxVisible;
-			}
-			applyCheckmarks();
-			list.invalidate();
-			const detail = detailText(width);
-			const listLines = list.render(width);
-			const lines = [
-				...title.map((line) => paddedLine(theme.fg("accent", theme.bold(line)), width)),
-				paddedLine(theme.fg("text", detail.body[0] ?? ""), width),
-				...(detail.indicator ? [paddedLine(detail.indicator, width)] : []),
-				...listLines,
-				...hints,
-			];
-			if (lines.length > rows) return blockedLines(width, rows);
-			return lines;
-		},
+		render: (width: number): string[] => layout(width) ?? blockedLines(width, ctx.rowsFor()),
 		handleInput: (data: string): void => {
-			const width = terminalWidth();
-			const rows = ctx.rowsFor();
-			const title = titleLines(width);
-			const hints = hintLinesOf(width);
-			const availableForList = rows - title.length - hints.length - 1;
-			if (availableForList < 2) {
-				// Fail closed: cancel still works, selection does not.
-				if (getKeybindings().matches(data, "tui.select.cancel")) ctx.settle(undefined);
-				return;
-			}
 			if (getKeybindings().matches(data, "tui.select.cancel")) {
 				ctx.settle(undefined);
 				return;
 			}
+			const width = terminalWidth();
+			if (!layout(width)) return;
 			// Kitty releases must not toggle; space toggles the highlighted step.
 			// Unselectable context rows never toggle.
 			if (!isKeyRelease(data) && !isKeyRepeat(data) && matchesKey(data, "space")) {
