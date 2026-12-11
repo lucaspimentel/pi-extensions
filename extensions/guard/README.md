@@ -2,21 +2,22 @@
 
 Policy-based permission system. Guard replaces `pi-tool-permissions` with one
 extension that registers a single `bash` tool (a host shell gated by
-`HostBash(...)` rules, the read-only tier, and the profile) and
-`request_read_access`, and enforces `write`/`edit` and the structured
-adapters. Guard is a policy gate, not a containment boundary: pair it with an
-OS-level sandbox such as `pi-yolo`. The sandbox, the persistent `python`/`node`
-workers, the protected-path audit, and the workspace lock were removed on
-2026-12-08. See `docs/guard-design.md` for the design (earlier sandbox
-sections there are historical).
+`bash(...)` rules, the read-only tier, and the profile) and
+`request_read_access`, and enforces `write`/`edit`, `web_fetch`, MCP tools
+(`mcp__*` and the `mcp` proxy), and the structured adapters. Guard is a policy
+gate, not a containment boundary: pair it with an OS-level sandbox such as
+`pi-yolo`. The sandbox, the persistent `python`/`node` workers, the
+protected-path audit, and the workspace lock were removed on 2026-12-08. See
+`docs/guard-design.md` for the design (earlier sandbox sections there are
+historical).
 
 **Status:** guard owns the `bash` executor and enforces decisions on it;
-non-owned `write`/`edit` calls are also enforced (block on deny, approval
-dialog on prompt); every other tool call stays observe-only (decisions on
-`guard:decision`, nothing blocked or prompted), except the grep/ffgrep
-secret-mask `tool_result` filter below. Subagent profile inheritance and a
-load-time presence ping let the subagent extension tell a disabled guard from
-an unresponsive one (below).
+non-owned `write`/`edit`, `web_fetch`, and MCP (`mcp__*` / `mcp`) calls are
+also enforced (block on deny, approval dialog with rule saving on prompt); every
+other tool call stays observe-only (decisions on `guard:decision`, nothing
+blocked or prompted), except the grep/ffgrep secret-mask `tool_result` filter
+below. Subagent profile inheritance and a load-time presence ping let the
+subagent extension tell a disabled guard from an unresponsive one (below).
 
 ## Structured-tool rule foundation
 
@@ -47,21 +48,26 @@ Guard is not loaded in the process, `executeStructured` passes `grant = null`
 so tools run without Guard-derived safeguards; once Guard is loaded, missing or
 invalid authorization fails closed.
 
-Structured tool rules live in top-level `allow`, `ask`, and `deny` string arrays
-in `guard.json` / `.pi/guard.local.json` alongside `HostBash(...)` / `Pwsh(...)`
-rules (legacy `hostBash.{allow,ask,deny}` stays readable and merges with top-level
-shell entries; the removed `toolRules` key warns and fails closed for enrolled
-tools). Each structured rule is `Tool` (whole tool) or `Tool(pattern)` where
+All persistent rule entries live in top-level `allow`, `ask`, and `deny` string
+arrays in `guard.json` / `.pi/guard.local.json` using canonical lowercase tool
+names: `bash(...)`, `powershell(...)`, `web_fetch(...)`, bare `mcp__*` /
+`mcp(...)`, and enrolled structured tools (`fs_list`, `fs_manage`, `git_read`,
+`git_write`, `gh_write`). Deprecated `hostBash.{allow,ask,deny}`,
+`webFetchAllow`, and legacy prefixes (`HostBash(...)`, `Pwsh(...)`,
+`WebFetch(...)`, `Mcp(...)`) still merge and execute with a non-blocking load
+warning until `/guard migrate` rewrites them; the removed `toolRules` key warns
+and fails closed for enrolled tools. Each structured rule is `Tool` (whole tool) or `Tool(pattern)` where
 both tool name and subject are case-sensitive: patterns without `*` or `?` match
 the exact subject (for example `git_write(commit:/repo)`), patterns with `*` or
 `?` use glob matching (`*` also matches `/`, for example `git_write(commit:*)`
 or `fs_manage(mkdir:/repo/*)`), and `/regex/` uses a case-sensitive JS regex
 (used automatically by exact saves when a subject contains `*`, `?`, newlines,
-or leading/trailing `/`). Empty `Tool()` and `Bash(...)` (use `HostBash(...)`)
-are rejected and fail closed for enrolled tools; malformed `HostBash`/`Pwsh`
-entries in `deny` or `ask` set `hostShellRulesInvalid` and fail closed for host
-shells without disabling structured tools, and rules naming a structured tool
-not enrolled in the session warn at session start and `/guard reload`. Deny takes precedence over ask,
+or leading/trailing `/`). Empty `Tool()`, `bash()`, `powershell()`,
+`web_fetch()`, and `mcp()` are rejected and fail closed for their respective
+domain; malformed `deny` or `ask` entries set only their domain's invalid flag
+(`hostShellRulesInvalid`, `webFetchRulesInvalid`, `mcpRulesInvalid`, or
+`toolRulesInvalid`) without disabling unrelated tools, and rules naming an
+unknown non-exempt structured tool warn at session start and `/guard reload`. Deny takes precedence over ask,
 then allow across both scopes; every effect also passes its independent safety
 and containment gates (`research` denies writes, secret masks deny reads,
 protected paths and out-of-root `readRoots`/`writeRoots` still gate). Safe
@@ -97,8 +103,8 @@ with the residual interprocess symlink-swap window documented in
 
 | Tool | Implementation |
 |---|---|
-| `bash` | `createBashTool()` with host `BashOperations` (`tools/shell.ts`): one argv-spawned host shell per call (`bash --noprofile --norc -c`), no persistent shell, network and host credentials available. Every call is gated by policy: `HostBash(...)` deny and ask rules, then the tightened read-only tier, then redirect-aware allow rules, then the profile cell (see Host-shell precedence). In `research` only a single complete call the read-only tier proves read-only runs, and everything else is denied. |
-| `pwsh` | Not registered by guard. Pi's built-in `powershell` tool is opt-in (`defaultTools`) and, when enabled, is classified as a host shell on the pwsh tier (`Pwsh(...)` rules, no read-only tier). |
+| `bash` | `createBashTool()` with host `BashOperations` (`tools/shell.ts`): one argv-spawned host shell per call (`bash --noprofile --norc -c`), no persistent shell, network and host credentials available. Every call is gated by policy: `bash(...)` deny and ask rules, then the tightened read-only tier, then redirect-aware allow rules, then the profile cell (see Host-shell precedence). In `research` only a single complete call the read-only tier proves read-only runs, and everything else is denied. |
+| `pwsh` | Not registered by guard. Pi's built-in `powershell` tool is opt-in (`defaultTools`) and, when enabled, is classified as a host shell on the pwsh tier (`powershell(...)` rules, no read-only tier). |
 | `request_read_access` | Model-callable read-access request (registered by `index.ts`, not an owned executor and never routed through the execution queue). Opens the guard read-grant dialog for an absolute host path outside the workspace and configured read roots: a session grant or a persistent read root saved to the guard config. One guard-internal `decisionFor` self-check runs first (deny refuses with the cause; an allow still opens the dialog, which is the consent surface; classifier failures fail closed), the entry itself rejects relative paths, and non-interactive contexts refuse with an actionable diagnostic. It mutates guard authorization state (persistent saves write guard.json) and never re-runs anything: the caller must re-run the read itself after a grant. |
 
 Registration details:
@@ -107,7 +113,7 @@ Registration details:
   (`isOwnedExecutor`); overrides for it are ignored. Every other tool keeps
   the step-2 classification and observe-only behavior.
 - The `bash` description and prompt snippet state that it runs on the host
-  under HostBash rules and the guard profile. In profiles where `bash`
+  under bash rules and the guard profile. In profiles where `bash`
   prompts (`default`, `allow-edits`), the description also notes that a
   command expanding `$VAR` or `$(...)` is ineligible for allow rules and the
   read-only tier, so it prompts, and advises inlining known literal values.
@@ -598,15 +604,14 @@ adds a `tool_result` filter that drops matches from masked files.
 
 User scope `~/.pi/agent/guard.json`, project scope `<cwd>/.pi/guard.local.json`
 (machine-local). Keys: `cycleShortcut`, `allow` / `ask` / `deny` (top-level
-rule string lists for `HostBash(...)`, `Pwsh(...)`, and enrolled structured
-tools like `git_write(commit:*)`), `protectedPaths`, `maskPatterns`,
-`maskExceptions`, `webFetchAllow` (URL globs or `/regex/`), `hostBash`
-(legacy `allow`/`ask`/`deny` lists of `HostBash(...)` / `Pwsh(...)` rules,
-merged with top-level shell rules),
-`readRoots`, `writeRoots`, `toolClasses` (name/glob -> class),
-`bashValidators`, the `model` classifier pin, and
-the `classifierEnvironment` /
-`classifierAllow` / `classifierSoftDeny` / `classifierHardDeny` lists.
+rule string lists for `bash(...)`, `powershell(...)`, `web_fetch(...)`,
+`mcp__*`/`mcp(...)`, and enrolled structured tools like `git_write(commit:*)`),
+`protectedPaths`, `maskPatterns`, `maskExceptions`, `readRoots`, `writeRoots`,
+`toolClasses` (name/glob -> class), `bashValidators`, the `model` classifier pin,
+and the `classifierEnvironment` / `classifierAllow` / `classifierSoftDeny` /
+`classifierHardDeny` lists. Deprecated keys (`hostBash`, `webFetchAllow`) and
+legacy prefixes (`HostBash`, `Pwsh`, `WebFetch`, `Mcp`) still merge with a
+non-blocking load warning until `/guard migrate` normalizes them.
 
 The classifier pin is the top-level string `"model": "provider/modelId"`
 (the model id may contain slashes) and is read from the **user file only**.
@@ -634,7 +639,7 @@ is ignored with a warning and never discards the other scope.
 |---|---|
 | `/guard` | profile picker (all seven profiles) |
 | `/guard help` | usage |
-| `/guard list` | profile, unresolved teardown, protected paths, mask exceptions, webFetchAllow count, persistent host-shell rule counts, session host-shell grants (workspace, active/dormant) and the session rules in force for the current workspace, read/write roots, toolClasses count, classifier (the user pin or "no pin (session model)", whether the pin is ignored and why, and the effective model), debug state |
+| `/guard list` | profile, unresolved teardown, protected paths, mask exceptions, web_fetch allowlist count, persistent rule counts (host-shell, web_fetch, MCP, structured tool), session host-shell grants (workspace, active/dormant) and the session rules in force for the current workspace, read/write roots, toolClasses count, classifier (the user pin or "no pin (session model)", whether the pin is ignored and why, and the effective model), debug state |
 | `/guard reload` | reload guard.json, clear the annotation cache |
 | `/guard profile [name]` | set a profile directly (`unrestricted` included) |
 | `/guard model` / `/guard model clear` | pin the auto-mode classifier model as `"model"` in `~/.pi/agent/guard.json` (picker over models with configured auth, the effective model pre-highlighted; headless prints the pin and, when it is ignored, the reason and the model used instead); `clear` removes the pin so the classifier uses the session model. There is no project-scope pin |
@@ -643,34 +648,43 @@ is ignored with a warning and never discards the other scope.
 
 ### Migrate
 
-`/guard migrate` reads the legacy pi-tool-permissions configs (user:
+`/guard migrate` handles both legacy `pi-tool-permissions` imports (user:
 `~/.pi/agent/pi-tool-permissions.json` with a `~/.pi/tool-permissions.json`
 fallback; project: `.pi/pi-tool-permissions.local.json` with
 `.pi/pi-tool-permissions.json` and `.pi/tool-permissions.json` fallbacks) and
-converts everything that has a guard home:
+in-place normalization of existing `guard.json` / `.pi/guard.local.json` files:
 
-- `Bash(...)` -> `HostBash(...)` in the same slot; `Pwsh(...)` rules kept;
-- `readAllowPaths` -> `readRoots`; `writeAllowPaths` and
-  `bashAllowRedirectsTo` -> `writeRoots`;
-- `WebFetch(...)` allow rules -> `webFetchAllow` verbatim; WebFetch deny/ask
-  rules are dropped with a note;
-- MCP allow rules (bare `mcp__*` names and `Mcp(...)`) -> `toolClasses`
-  entries set to `remote-read`;
-- `bashValidators` as-is; the user-scope `autoMode.classifier`
-  (`{ provider, model }`) -> `"model": "provider/model"` in
-  `~/.pi/agent/guard.json`; a project-scope `autoMode.classifier` is listed
-  as dropped, since guard reads the pin from the user file only;
-  `autoMode.environment`/`allow`/`soft_deny`/`hard_deny` -> the
-  `classifier*` keys.
+- Legacy imports write into top-level `allow`, `ask`, and `deny`:
+  - `Bash(...)` -> `bash(...)` and `Pwsh(...)` -> `powershell(...)`;
+  - `WebFetch(...)` -> `web_fetch(...)` across `allow`, `ask`, and `deny`;
+  - `Mcp(...)` -> `mcp(...)` and bare `mcp__*` -> `mcp__*` across `allow`, `ask`, and `deny`;
+  - `readAllowPaths` -> `readRoots`; `writeAllowPaths` and
+    `bashAllowRedirectsTo` -> `writeRoots`;
+  - `bashValidators` as-is; the user-scope `autoMode.classifier`
+    (`{ provider, model }`) -> `"model": "provider/model"` in
+    `~/.pi/agent/guard.json` (a project-scope one is listed as dropped);
+    `autoMode.environment`/`allow`/`soft_deny`/`hard_deny` -> `classifier*`.
+- In-place normalization upgrades existing `guard.json` / `.pi/guard.local.json`:
+  - moves `hostBash.{allow,ask,deny}` into top-level `allow`/`ask`/`deny`
+    (`HostBash` -> `bash`, `Pwsh` -> `powershell`) and deletes `hostBash`;
+  - moves `webFetchAllow` into top-level `allow` as `web_fetch(...)` and deletes
+    `webFetchAllow`;
+  - moves `toolClasses` `mcp__*` entries set to `"remote-read"` into top-level
+    `allow` and removes them (dropping an empty `toolClasses` object; note
+    that `research` ignores `allow` rules and falls back to annotations/heuristics);
+  - rewrites legacy prefixes in `allow`/`ask`/`deny` (`HostBash`, `Bash`, `Pwsh`,
+    `WebFetch`, `Mcp`) to canonical lowercase names;
+  - upgrades retired `toolRules` objects to top-level string rules and user
+    `classifier` (`{ provider, model }`) to `model`, and strips retired dead keys
+    (`gondolin`, `discovery*`, project `classifier` / `model`).
 
 Dropped (reported, never written): Read/Write/Edit/Grep/Glob/Ls/Find rules,
 other tools' rules, `toolDefaults`, `defaultAction`, `nonInteractiveAsk`,
 and the implicit-allow toggles. Rules that look like project-code runners
 (cargo/dotnet build/test, pytest, npm run/install, make, ...) are copied but
 listed for a manual purge. `/guard migrate dry` only previews; without a UI
-it behaves like dry. On Write, each scope's patch is unioned into that
-scope's file with dedupe, so re-running adds nothing and nothing is ever
-removed.
+it behaves like dry. On Write, each changed scope writes its normalized and
+merged config atomically; re-running reports zero changes.
 
 ### Events
 

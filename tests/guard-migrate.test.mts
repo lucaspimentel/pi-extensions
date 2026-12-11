@@ -6,9 +6,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { userConfigPath, projectConfigPath, loadProjectConfigRaw, type GuardConfig } from "../extensions/guard/policy/config.ts";
+import { userConfigPath, projectConfigPath, mergeConfig, saveProjectConfig, saveUserConfig, withGuardConfigTransaction, type GuardConfig } from "../extensions/guard/policy/config.ts";
+import { decide } from "../extensions/guard/policy/decision.ts";
 import { computeMigration, looksLikeProjectCodeRunner } from "../extensions/guard/policy/migrate.ts";
-import { addToConfigScope } from "../extensions/guard/policy/suggest.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -33,22 +33,21 @@ test("migration previews respect existing map entries that save helpers never ov
 	const home = makeTempDir("guard-mig-existing-map-home-");
 	const cwd = makeTempDir("guard-mig-existing-map-cwd-");
 	writeLegacy(home, cwd, undefined, { allow: ["mcp__slack__read"], bashValidators: { awk: "readonly-awk" } });
-	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ toolClasses: { mcp__slack__read: "remote-write" }, bashValidators: { awk: "none" } }));
+	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ allow: ["mcp__slack__read"], bashValidators: { awk: "none" } }));
 	const report = computeMigration(home, cwd);
 	assert.equal(report.project.changes, 0);
-	assert.equal(addToConfigScope("project", report.project.patch, { cwd, home }).added, 0);
 });
 
 test("looksLikeProjectCodeRunner flags project-code runners only", () => {
-	assert.equal(looksLikeProjectCodeRunner("HostBash(cargo build --release)"), true);
+	assert.equal(looksLikeProjectCodeRunner("bash(cargo build --release)"), true);
 	assert.equal(looksLikeProjectCodeRunner("HostBash(dotnet test *)"), true);
-	assert.equal(looksLikeProjectCodeRunner("HostBash(pytest -q)"), true);
-	assert.equal(looksLikeProjectCodeRunner("HostBash(npm install)"), true);
-	assert.equal(looksLikeProjectCodeRunner("HostBash(npm test *)"), false, "npm test is not in the suspect list; npm run/install are");
-	assert.equal(looksLikeProjectCodeRunner("HostBash(git push *)"), false);
+	assert.equal(looksLikeProjectCodeRunner("bash(pytest -q)"), true);
+	assert.equal(looksLikeProjectCodeRunner("bash(npm install)"), true);
+	assert.equal(looksLikeProjectCodeRunner("bash(npm test *)"), false, "npm test is not in the suspect list; npm run/install are");
+	assert.equal(looksLikeProjectCodeRunner("bash(git push *)"), false);
 });
 
-test("migrate converts every legacy key with a guard home", () => {
+test("migrate converts every legacy key with a guard home into canonical top-level rules", () => {
 	const home = makeTempDir("guard-mig-home-");
 	const cwd = makeTempDir("guard-mig-cwd-");
 	writeLegacy(
@@ -58,6 +57,7 @@ test("migrate converts every legacy key with a guard home", () => {
 			allow: [
 				"Bash(git status*)",
 				"Bash(cargo build *)",
+				"Pwsh(Get-ChildItem)",
 				"WebFetch(https://github.com/*)",
 				"WebFetch(/docs\\.datadoghq\\.com/)",
 				"mcp__atlassian__discover",
@@ -65,7 +65,7 @@ test("migrate converts every legacy key with a guard home", () => {
 				"Glob",
 				"Grep",
 			],
-			deny: ["Bash(rm -rf*)", "Write(.env*)", "WebFetch(evil.com)"],
+			deny: ["Bash(rm -rf*)", "Write(.env*)", "WebFetch(evil.com)", "Mcp(delete_*)"],
 			ask: ["Bash(git push*)", "WebFetch(*)", "Mcp(atlassian_*)"],
 			bashValidators: { duckdb: "readonly-duckdb" },
 			readAllowPaths: ["~/source", "/tmp/logs"],
@@ -97,10 +97,20 @@ test("migrate converts every legacy key with a guard home", () => {
 	const u = report.user;
 	assert.equal(u.sourceFound, true);
 	assert.ok(u.sourcePath.endsWith(path.join(".pi", "agent", "pi-tool-permissions.json")));
-	assert.deepEqual(u.patch.hostBash?.allow, ["HostBash(git status*)", "HostBash(cargo build *)"]);
-	assert.deepEqual(u.patch.hostBash?.deny, ["HostBash(rm -rf*)"]);
-	assert.deepEqual(u.patch.hostBash?.ask, ["HostBash(git push*)"]);
-	assert.deepEqual(u.patch.webFetchAllow, ["https://github.com/*", "/docs\\.datadoghq\\.com/"], "URL globs and /regex/ carry verbatim");
+	assert.deepEqual(u.patch.allow, [
+		"bash(git status*)",
+		"bash(cargo build *)",
+		"powershell(Get-ChildItem)",
+		"web_fetch(https://github.com/*)",
+		"web_fetch(/docs\\.datadoghq\\.com/)",
+		"mcp__atlassian__discover",
+		"mcp(slack_*)",
+	]);
+	assert.deepEqual(u.patch.deny, ["bash(rm -rf*)", "web_fetch(evil.com)", "mcp(delete_*)"]);
+	assert.deepEqual(u.patch.ask, ["bash(git push*)", "web_fetch(*)", "mcp(atlassian_*)"]);
+	assert.equal(u.patch.hostBash, undefined);
+	assert.equal(u.patch.webFetchAllow, undefined);
+	assert.equal(u.patch.toolClasses, undefined);
 	assert.deepEqual(u.patch.readRoots, ["~/source", "/tmp/logs"]);
 	assert.deepEqual(u.patch.writeRoots, ["/tmp/scratch"]);
 	assert.deepEqual(u.patch.bashValidators, { duckdb: "readonly-duckdb" });
@@ -110,17 +120,15 @@ test("migrate converts every legacy key with a guard home", () => {
 	assert.deepEqual(u.patch.classifierAllow, ["Running tests and linters"]);
 	assert.deepEqual(u.patch.classifierSoftDeny, ["Force pushing"]);
 	assert.deepEqual(u.patch.classifierHardDeny, ["Exfiltration"]);
-	assert.equal(u.patch.toolClasses?.["mcp__atlassian__discover"], "remote-read", "bare mcp__ names become toolClasses reads");
-	assert.equal(u.patch.toolClasses?.["slack_*"], "remote-read", "Mcp(...) patterns become toolClasses reads");
 
 	// Project scope conversions, including the bashAllowRedirectsTo alias.
 	const p = report.project;
 	assert.equal(p.sourceFound, true);
-	assert.deepEqual(p.patch.hostBash?.allow, ["HostBash(dotnet build *)"]);
-	assert.deepEqual(p.patch.hostBash?.deny, ["HostBash(sudo*)"]);
+	assert.deepEqual(p.patch.allow, ["bash(dotnet build *)"]);
+	assert.deepEqual(p.patch.deny, ["bash(sudo*)"]);
 	assert.deepEqual(p.patch.writeRoots, ["/tmp"], "bashAllowRedirectsTo becomes writeRoots when writeAllowPaths is absent");
 
-	// Dropped lists.
+	// Dropped lists (WebFetch and Mcp deny/ask are no longer dropped).
 	const userDropped = u.dropped.join("\n");
 	assert.match(userDropped, /nonInteractiveAsk/);
 	assert.match(userDropped, /defaultAction/);
@@ -131,9 +139,8 @@ test("migrate converts every legacy key with a guard home", () => {
 	assert.match(userDropped, /'Glob'/);
 	assert.match(userDropped, /'Grep'/);
 	assert.match(userDropped, /Write\(\.env\*\)/);
-	assert.match(userDropped, /WebFetch\(evil\.com\)/, "WebFetch deny/ask rules are dropped with a note");
-	assert.match(userDropped, /WebFetch\(\*\)/);
-	assert.match(userDropped, /Mcp\(atlassian_\*\)/, "MCP deny/ask rules are dropped");
+	assert.doesNotMatch(userDropped, /WebFetch\(evil\.com\)/);
+	assert.doesNotMatch(userDropped, /Mcp\(atlassian_\*\)/);
 	const projectDropped = p.dropped.join("\n");
 	assert.match(projectDropped, /'Read'/);
 	// The project scope never gets a pin: guard reads it from the user config only.
@@ -142,9 +149,9 @@ test("migrate converts every legacy key with a guard home", () => {
 	assert.match(projectDropped, /autoMode\.classifier: prov-p\/pinned \(guard reads the classifier pin from the user config only; use \/guard model\)/);
 
 	// Suspected runners are copied but listed.
-	assert.ok(u.suspectedRunners.includes("HostBash(cargo build *)"));
-	assert.ok(p.suspectedRunners.includes("HostBash(dotnet build *)"));
-	assert.ok(!u.suspectedRunners.includes("HostBash(git status*)"));
+	assert.ok(u.suspectedRunners.includes("bash(cargo build *)"));
+	assert.ok(p.suspectedRunners.includes("bash(dotnet build *)"));
+	assert.ok(!u.suspectedRunners.includes("bash(git status*)"));
 
 	// Summary is human-readable and mentions both scopes and the purge advice.
 	assert.match(report.summary, /user:/);
@@ -156,14 +163,15 @@ test("migrate converts every legacy key with a guard home", () => {
 	assert.ok(p.changes > 0);
 });
 
-test("WebFetch allow rules land in webFetchAllow; MCP allow rules in toolClasses (no cross-contamination)", () => {
+test("WebFetch and MCP rules land in top-level allow/ask/deny (no hostBash, webFetchAllow, or toolClasses patch)", () => {
 	const home = makeTempDir("guard-mig-web-home-");
 	const cwd = makeTempDir("guard-mig-web-cwd-");
 	writeLegacy(home, cwd, { allow: ["WebFetch(https://docs.*)", "Mcp(github_*)"] }, undefined);
 	const report = computeMigration(home, cwd);
-	assert.deepEqual(report.user.patch.webFetchAllow, ["https://docs.*"]);
-	assert.deepEqual(report.user.patch.hostBash, undefined, "no Bash rules: no hostBash patch");
-	assert.equal(report.user.patch.toolClasses?.["github_*"], "remote-read");
+	assert.deepEqual(report.user.patch.allow, ["web_fetch(https://docs.*)", "mcp(github_*)"]);
+	assert.equal(report.user.patch.webFetchAllow, undefined);
+	assert.equal(report.user.patch.hostBash, undefined);
+	assert.equal(report.user.patch.toolClasses, undefined);
 });
 
 test("migrate is idempotent: a second run changes nothing and the files are identical", () => {
@@ -184,27 +192,16 @@ test("migrate is idempotent: a second run changes nothing and the files are iden
 	assert.ok(first.user.changes > 0);
 	assert.ok(first.project.changes > 0);
 
-	// Write like the command does: union with dedupe, never removes.
-	let written = 0;
-	for (const scope of ["user", "project"] as const) {
-		const r = addToConfigScope(scope, first[scope].patch, { home, cwd });
-		written += r.added;
-	}
-	assert.ok(written > 0);
+	saveUserConfig(first.user.nextConfig, home);
+	saveProjectConfig(cwd, first.project.nextConfig);
 	const userAfterFirst = fs.readFileSync(userConfigPath(home), "utf8");
 	const projectAfterFirst = fs.readFileSync(projectConfigPath(cwd), "utf8");
 
 	const second = computeMigration(home, cwd);
 	assert.equal(second.user.changes, 0, "second run: zero changes for the user scope");
 	assert.equal(second.project.changes, 0, "second run: zero changes for the project scope");
-	const secondWrite = (() => {
-		let n = 0;
-		for (const scope of ["user", "project"] as const) {
-			n += addToConfigScope(scope, second[scope].patch, { home, cwd }).added;
-		}
-		return n;
-	})();
-	assert.equal(secondWrite, 0, "re-writing the same patch adds nothing");
+	assert.deepEqual(second.user.normalized, []);
+	assert.deepEqual(second.project.normalized, []);
 	assert.equal(fs.readFileSync(userConfigPath(home), "utf8"), userAfterFirst, "user guard.json is byte-identical");
 	assert.equal(fs.readFileSync(projectConfigPath(cwd), "utf8"), projectAfterFirst, "project guard.local.json is byte-identical");
 });
@@ -218,29 +215,100 @@ test("migrate counts the user model pin as a change only when it differs", () =>
 	const report = computeMigration(home, cwd);
 	assert.equal(report.user.patch.model, "baseten/zai-org/GLM-5.2");
 	assert.equal(report.user.changes, 1, "a different pin is one change");
-	addToConfigScope("user", report.user.patch, { home, cwd });
+	saveUserConfig(report.user.nextConfig, home);
 	assert.equal((JSON.parse(fs.readFileSync(userConfigPath(home), "utf8")) as GuardConfig).model, "baseten/zai-org/GLM-5.2", "the scalar pin is written");
 	assert.equal(computeMigration(home, cwd).user.changes, 0, "the same pin is no change");
 });
 
-test("migrate unions into existing guard.json entries without removing them", () => {
-	const home = makeTempDir("guard-mig-union-home-");
-	const cwd = makeTempDir("guard-mig-union-cwd-");
+test("migrate normalizes existing guard.json files (hostBash, webFetchAllow, toolClasses mcp__, legacy prefixes, retired keys)", () => {
+	const home = makeTempDir("guard-mig-norm-home-");
+	const cwd = makeTempDir("guard-mig-norm-cwd-");
 	writeLegacy(home, cwd, { allow: ["Bash(git status*)"] }, undefined);
 	fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
-	const existing: GuardConfig = {
-		hostBash: { deny: ["HostBash(rm -rf*)"], allow: ["HostBash(ls *)"] },
-		webFetchAllow: ["https://keep.example.com/*"],
-	};
-	fs.writeFileSync(userConfigPath(home), JSON.stringify(existing), "utf8");
+	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+	fs.writeFileSync(
+		userConfigPath(home),
+		JSON.stringify({
+			allow: ["HostBash(ls *)", "WebFetch(https://old.example.com/*)", "Mcp(slack_*)"],
+			hostBash: { deny: ["HostBash(rm -rf*)"], allow: ["HostBash(ls *)", "Pwsh(Get-Date)"] },
+			webFetchAllow: ["https://keep.example.com/*"],
+			toolClasses: { mcp__atlassian__discover: "remote-read", mcp__slack__post: "remote-write", custom_read: "remote-read" },
+			toolRules: { deny: [{ tool: "git_write", subject: "push:/repo", match: "exact" }] },
+			classifier: { provider: "anthropic", model: "claude-haiku-4-5" },
+			gondolin: true,
+			discoveryPruneNames: ["node_modules"],
+			cycleShortcut: "ctrl+alt+q",
+		}),
+		"utf8",
+	);
+	fs.writeFileSync(
+		projectConfigPath(cwd),
+		JSON.stringify({
+			toolClasses: { mcp__github__get_issue: "remote-read" },
+			model: "proj/ignored",
+			classifier: { provider: "p", model: "m" },
+			discoveryMatchCap: 500,
+			discoveryTimeoutMs: 1000,
+		}),
+		"utf8",
+	);
+
 	const report = computeMigration(home, cwd);
-	assert.deepEqual(report.user.patch.hostBash?.allow, ["HostBash(git status*)"]);
-	assert.equal(report.user.changes, 1, "only the new allow rule would be added");
-	addToConfigScope("user", report.user.patch, { home, cwd });
-	const merged = JSON.parse(fs.readFileSync(userConfigPath(home), "utf8")) as GuardConfig;
-	assert.deepEqual(merged.hostBash?.deny, ["HostBash(rm -rf*)"], "existing deny survives");
-	assert.deepEqual(merged.hostBash?.allow, ["HostBash(ls *)", "HostBash(git status*)"]);
-	assert.deepEqual(merged.webFetchAllow, ["https://keep.example.com/*"]);
+	assert.ok(report.user.changes > 0);
+	assert.ok(report.project.changes > 0);
+	assert.ok(report.user.normalized.length > 0);
+	assert.ok(report.project.normalized.length > 0);
+
+	const uNext = report.user.nextConfig as Record<string, unknown>;
+	assert.deepEqual(uNext.allow, [
+		"bash(ls *)",
+		"web_fetch(https://old.example.com/*)",
+		"mcp(slack_*)",
+		"powershell(Get-Date)",
+		"web_fetch(https://keep.example.com/*)",
+		"mcp__atlassian__discover",
+		"bash(git status*)",
+	]);
+	assert.deepEqual(uNext.deny, ["bash(rm -rf*)", "git_write(push:/repo)"]);
+	assert.equal("hostBash" in uNext, false);
+	assert.equal("webFetchAllow" in uNext, false);
+	assert.equal("toolRules" in uNext, false);
+	assert.equal("classifier" in uNext, false);
+	assert.equal("gondolin" in uNext, false);
+	assert.equal("discoveryPruneNames" in uNext, false);
+	assert.deepEqual(uNext.toolClasses, { mcp__slack__post: "remote-write", custom_read: "remote-read" }, "non-remote-read and non-mcp__ entries stay in toolClasses");
+	assert.equal(uNext.model, "anthropic/claude-haiku-4-5");
+	assert.equal(uNext.cycleShortcut, "ctrl+alt+q", "unrelated keys survive");
+
+	const pNext = report.project.nextConfig as Record<string, unknown>;
+	assert.deepEqual(pNext.allow, ["mcp__github__get_issue"]);
+	assert.equal("toolClasses" in pNext, false, "empty toolClasses object is deleted");
+	assert.equal("model" in pNext, false);
+	assert.equal("classifier" in pNext, false);
+	assert.equal("discoveryMatchCap" in pNext, false);
+	assert.equal("discoveryTimeoutMs" in pNext, false);
+
+	// Persist via transaction and verify second run is a complete no-op.
+	withGuardConfigTransaction(cwd, home, (tx) => {
+		tx.write("user", report.user.nextConfig);
+		tx.write("project", report.project.nextConfig);
+	});
+	const second = computeMigration(home, cwd);
+	assert.equal(second.user.changes, 0);
+	assert.equal(second.project.changes, 0);
+	assert.deepEqual(second.user.normalized, []);
+	assert.deepEqual(second.project.normalized, []);
+
+	// Migrated web_fetch(...) rules preserve exact URL matching semantics from webFetchAllow.
+	const beforeCfg = mergeConfig({ webFetchAllow: ["https://keep.example.com/*"] }, {}, cwd, home);
+	const afterCfg = mergeConfig(report.user.nextConfig, {}, cwd, home);
+	for (const url of ["https://keep.example.com/a/b", "https://other.example.com/a"]) {
+		assert.equal(
+			decide({ profile: "default", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url }, null).action,
+			decide({ profile: "default", config: beforeCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url }, null).action,
+			url,
+		);
+	}
 });
 
 test("migrate with no legacy configs finds nothing and patches nothing", () => {

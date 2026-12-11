@@ -42,7 +42,7 @@ import {
 	validatorApprovedBashArgv,
 	type StructuredRedirect,
 } from "./bashtier.ts";
-import { parseRule, ruleMatches, rulePatternAllowsRedirect, compilePattern } from "./rules.ts";
+import { isMcpToolName, mcpRuleMatches, parseRule, ruleMatches, rulePatternAllowsRedirect, webFetchRuleMatches } from "./rules.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { normalizeMatchPath, normalizeRootList } from "./paths.ts";
@@ -74,7 +74,7 @@ export type GuardCall =
 	| { kind: "local-read"; tool: string; path?: string }
 	| { kind: "local-write"; tool: string; path?: string }
 	| { kind: "web-fetch"; url: string }
-	| { kind: "remote-read"; tool: string }
+	| { kind: "remote-read"; tool: string; input?: Record<string, unknown> }
 	| { kind: "remote-write"; tool: string; input?: Record<string, unknown> }
 	| { kind: "meta"; tool: string };
 
@@ -176,7 +176,7 @@ export function hostTierVetoReason(
 
 /** The rule tool name a shell's rules are written against. */
 function ruleToolFor(shell: "host-bash" | "pwsh"): string {
-	return shell === "pwsh" ? "Pwsh" : "HostBash";
+	return shell === "pwsh" ? "powershell" : "bash";
 }
 
 /** Match rules first, then supplied spellings, preserving the earliest rule's identity. */
@@ -708,13 +708,70 @@ export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" 
 	return cellAction(cell, "write/edit");
 }
 
-/** True when a web_fetch URL matches no webFetchAllow entry (exfil-capable). */
+/** True when a web_fetch URL matches no web_fetch allow rule (exfil-capable). */
 export function isExfilCapableFetch(url: string, config: ResolvedGuardConfig): boolean {
-	if (config.webFetchAllow.length === 0) return true;
-	for (const pattern of config.webFetchAllow) {
-		if (compilePattern(pattern).test(url)) return false;
+	for (const rule of config.webFetchRules.allow) {
+		if (webFetchRuleMatches(rule, url)) return false;
 	}
 	return true;
+}
+
+/** Decide web_fetch with deny > ask > yolo/unrestricted > allow > cell, ignoring allow in research. */
+function decideWebFetch(call: Extract<GuardCall, { kind: "web-fetch" }>, policy: PolicyState): Decision {
+	const { profile, config } = policy;
+	if (profile === "unrestricted") return { action: "allow", reason: "web_fetch: unrestricted profile allows everything" };
+	if (config.webFetchRulesInvalid) return { action: "deny", reason: "invalid web_fetch rule configuration" };
+	for (const rule of config.webFetchRules.deny) {
+		if (webFetchRuleMatches(rule, call.url)) {
+			return { action: "deny", reason: `matched web_fetch deny rule '${rule.raw}'`, matchedRule: rule.raw };
+		}
+	}
+	for (const rule of config.webFetchRules.ask) {
+		if (webFetchRuleMatches(rule, call.url)) {
+			return { action: "prompt", reason: `matched web_fetch ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
+		}
+	}
+	if (profile === "yolo") return { action: "allow", reason: "web_fetch: yolo allows everything else" };
+	if (profile !== "research") {
+		for (const rule of config.webFetchRules.allow) {
+			if (webFetchRuleMatches(rule, call.url)) {
+				return { action: "allow", reason: `matched web_fetch allow rule '${rule.raw}'`, matchedRule: rule.raw };
+			}
+		}
+	}
+	return cellAction(exfilRemoteReadCell(profile), "web_fetch outside the allowlist (exfil-capable)");
+}
+
+/** Decide an MCP tool call with deny > ask > yolo/unrestricted > allow > classification/cell, ignoring allow in research. */
+function decideMcp(
+	call: Extract<GuardCall, { kind: "remote-read" | "remote-write" }>,
+	policy: PolicyState,
+	fallbackCell: "allow" | "prompt" | "deny" | "classify",
+	fallbackLabel: string,
+): Decision {
+	const { profile, config } = policy;
+	if (profile === "unrestricted") return { action: "allow", reason: "MCP tool: unrestricted profile allows everything" };
+	if (config.mcpRulesInvalid) return { action: "deny", reason: "invalid MCP rule configuration" };
+	const input = call.input ?? {};
+	for (const rule of config.mcpRules.deny) {
+		if (mcpRuleMatches(rule, call.tool, input)) {
+			return { action: "deny", reason: `matched MCP deny rule '${rule.raw}'`, matchedRule: rule.raw };
+		}
+	}
+	for (const rule of config.mcpRules.ask) {
+		if (mcpRuleMatches(rule, call.tool, input)) {
+			return { action: "prompt", reason: `matched MCP ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
+		}
+	}
+	if (profile === "yolo") return { action: "allow", reason: "MCP tool: yolo allows everything else" };
+	if (profile !== "research") {
+		for (const rule of config.mcpRules.allow) {
+			if (mcpRuleMatches(rule, call.tool, input)) {
+				return { action: "allow", reason: `matched MCP allow rule '${rule.raw}'`, matchedRule: rule.raw };
+			}
+		}
+	}
+	return cellAction(fallbackCell, fallbackLabel);
 }
 
 /**
@@ -722,7 +779,7 @@ export function isExfilCapableFetch(url: string, config: ResolvedGuardConfig): b
  * "classify" results must be resolved through resolveDecision().
  */
 export function decide(policy: PolicyState, call: GuardCall, analysis: ShellCommandAnalysis | null): Decision {
-	const { profile, config } = policy;
+	const { profile } = policy;
 	switch (call.kind) {
 		case "host-shell":
 			return decideHostShellCommand(call, policy, analysis);
@@ -731,12 +788,16 @@ export function decide(policy: PolicyState, call: GuardCall, analysis: ShellComm
 		case "local-write":
 			return decideLocalWrite(call, policy);
 		case "web-fetch":
-			return isExfilCapableFetch(call.url, config)
-				? cellAction(exfilRemoteReadCell(profile), "web_fetch outside the allowlist (exfil-capable)")
-				: { action: "allow", reason: "web_fetch inside the allowlist" };
+			return decideWebFetch(call, policy);
 		case "remote-read":
+			if (isMcpToolName(call.tool)) {
+				return decideMcp(call, policy, otherRemoteReadCell(profile), `MCP read (${call.tool})`);
+			}
 			return cellAction(otherRemoteReadCell(profile), "remote read (not attacker-readable)");
 		case "remote-write":
+			if (isMcpToolName(call.tool)) {
+				return decideMcp(call, policy, remoteWriteCell(profile), `MCP write (${call.tool})`);
+			}
 			return cellAction(remoteWriteCell(profile), "remote write");
 		case "meta":
 			return cellAction(metaCell(profile), "meta tool (nested calls are gated individually)");

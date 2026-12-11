@@ -18,7 +18,8 @@
  * `mcp__slack__*read*` match either style.
  */
 
-import { compilePattern } from "./rules.ts";
+import { classificationName, compilePattern } from "./rules.ts";
+export { classificationName };
 
 /** The classes of guard's profile table. */
 export type ToolClass =
@@ -47,23 +48,6 @@ export function isToolClass(value: unknown): value is ToolClass {
 /** Case-insensitive exact key compare; keys keep their underscores. */
 function sameKey(a: string, b: string): boolean {
 	return a.toLowerCase() === b.toLowerCase();
-}
-
-/**
- * The classification name a `toolClasses` key matches against. Built-in MCP
- * calls arrive as `mcp__<server>__<tool>` and pass through unchanged. The
- * `mcp` proxy (pi-mcp-adapter) carries the target in `input.tool` (and
- * optionally a server field); its classification name is
- * `mcp__<server>__<input.tool>`, or `mcp:<input.tool>` when no server is
- * present, so globs can target both server and tool.
- */
-export function classificationName(toolName: string, input: Record<string, unknown> = {}): string {
-	if (toolName.toLowerCase() !== "mcp") return toolName;
-	// `mcp` proxy: build the classification name from the input.
-	const inner = typeof input.tool === "string" ? input.tool : "";
-	if (!inner) return toolName;
-	const server = typeof input.server === "string" && input.server ? input.server : undefined;
-	return server ? `mcp__${server}__${inner}` : `mcp:${inner}`;
 }
 
 /** Guard's built-in map: pi built-ins, this repo's tools, and common packages. */
@@ -147,6 +131,7 @@ function webFetchClass(input: Record<string, unknown>, webFetchAllow: readonly s
 	const url = String(input.url ?? "");
 	if (webFetchAllow === undefined || webFetchAllow.length === 0) return "exfil-remote-read";
 	for (const pattern of webFetchAllow) {
+		if (pattern === "*") return "remote-read";
 		try {
 			if (compilePattern(pattern).test(url)) return "remote-read";
 		} catch {

@@ -1,4 +1,4 @@
-/** Guard owns the bash executor and enforces write/edit; other non-owned tool decisions remain observe-only. */
+/** Guard owns the bash executor and enforces write/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools stay observe-only. */
 import { createBashTool, ExtensionSelectorComponent, type ExtensionAPI, type ExtensionContext, type ExtensionCommandContext, type ToolAnnotations, type ToolLoadout, type ToolLoadoutChanges, type AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -20,12 +20,12 @@ import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandA
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
 import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, structuredEffectSafety, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
-import { formatExactToolRule, isValidRuleToolName, type ToolRule } from "./policy/rules.ts";
+import { classificationName, formatExactToolRule, isMcpToolName, isValidRuleToolName, type ToolRule } from "./policy/rules.ts";
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
-import { addToConfigScopeInTransaction, effectiveAllowSuggestion, readGrantSuggestion } from "./policy/suggest.ts";
-import { parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, planAllowSave, planDenyRules, validateShellAllowSave, validateShellSave } from "./policy/save.ts";
-import { runExecutionPrompt, runReadGrantPrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, type PromptFlowIO } from "./prompt-flow.ts";
+import { addToConfigScopeInTransaction, effectiveAllowSuggestion, mcpPrefillRule, readGrantSuggestion, webFetchAllowPrefill, webFetchDenyPrefill } from "./policy/suggest.ts";
+import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, parseWebFetchRuleLines, planAllowSave, planDenyRules, validateMcpSave, validateShellAllowSave, validateShellSave, validateWebFetchSave } from "./policy/save.ts";
+import { runExecutionPrompt, runReadGrantPrompt, runRemoteRulePrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, promptActionFor, promptCallSubjects, promptCallText, PromptRefusalError, promptRefusal, recordedRefusal, refusalOutcomeFor, refusalReason, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
 import { createSessionState, footerLabel, mapToolCallToGuardCall, profileEventPayload, profileChangeAllowed, setProfile, toPolicyState, type GuardSessionState } from "./policy/state.ts";
@@ -304,7 +304,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	async function classify(call: GuardCall, ctx: ExtensionContext) {
 		const model = classifierModel(ctx);
 		if (!model || !config) return { verdict: "no_match" as const, reason: "no classifier model available" };
-		const tool = call.kind === "host-shell" ? call.shell === "pwsh" ? "pwsh" : "HostBash" : "tool" in call ? call.tool : call.kind === "web-fetch" ? "webfetch" : "unknown";
+		const tool = call.kind === "host-shell" ? call.shell === "pwsh" ? "powershell" : "bash" : "tool" in call ? call.tool : call.kind === "web-fetch" ? "web_fetch" : "unknown";
 		const input = call.kind === "host-shell" ? { command: call.command } : call.kind === "local-read" || call.kind === "local-write" ? { path: call.path ?? "" } : call.kind === "web-fetch" ? { url: call.url } : call.kind === "remote-write" ? call.input ?? {} : {};
 		return { ...await classifyAction((m, cc) => ctx.modelRegistry.streamSimple(m, cc).result(), model, tool, input, resolvedClassifierConfig(config), classifierCache), modelId: String(model.id) };
 	}
@@ -552,10 +552,12 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	pi.on("tool_call", async (event, ctx) => {
 		const owned = isOwnedExecutor(event.toolName);
 		if (!owned && !["write", "edit"].includes(event.toolName.toLowerCase()) && structuredAdapters.has(event.toolName)) return;
-		// Write/edit on non-owned tools is enforced (settled 2026-10-16 design):
-		// block on deny, approval dialog on prompt. Everything else stays
-		// observe-only. Captured outside the try so failures fail closed.
-		const enforceWriteEdit = !owned && (event.toolName.toLowerCase() === "write" || event.toolName.toLowerCase() === "edit");
+		// Enforce write/edit, web_fetch, and MCP tools in tool_call; other
+		// non-owned tools stay observe-only. Captured outside try so failures fail closed.
+		const lowerTool = event.toolName.toLowerCase();
+		const enforceWriteEdit = !owned && (lowerTool === "write" || lowerTool === "edit");
+		const enforceWebFetch = !owned && lowerTool === "web_fetch";
+		const enforceMcp = !owned && isMcpToolName(event.toolName);
 		// Also outside the try: the codemode origin, so the record of a failure
 		// that happens before any decision can still carry it.
 		const nested = callIsNested(event.toolCallId, event.parentToolCallId);
@@ -569,7 +571,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const decision = owned ? decide({ ...policy, interactive: ctx.hasUI }, mapped.call, analysis) : await decisionFor(event.toolName, input, ctx, policy, analysis);
 			const labeled = withCodemodeOrigin(decision, nested);
 			// Pathless local writes (memory_write, scratchpad, ...) stay observe-only.
-			const enforced = enforceWriteEdit && mapped.call.kind === "local-write" && mapped.call.path !== undefined;
+			const enforcedWrite = enforceWriteEdit && mapped.call.kind === "local-write" && mapped.call.path !== undefined;
+			const enforcedRemote = enforceWebFetch || enforceMcp;
+			const enforced = enforcedWrite || enforcedRemote;
 			// Built inside the record's try, never here.
 			const base = (): PromptRecordBase => recordBaseFor(event.toolName, mapped, labeled.reason, promptActionFor(labeled.action), analysis, nested, event.toolCallId);
 			decided = base;
@@ -583,7 +587,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				recordPrompt(ctx, () => buildPromptRecord(base(), outcome, { reason: blocked }));
 				return { block: true, reason: blocked };
 			}
-			if (enforced && runtime) return await enforceLocalWrite(runtime, event.toolName, mapped, ctx, labeled, event.toolCallId, nested);
+			if (enforcedWrite && runtime) return await enforceLocalWrite(runtime, event.toolName, mapped, ctx, labeled, event.toolCallId, nested);
+			if (enforcedRemote) {
+				if (!runtime) return { block: true, reason: `guard: ${event.toolName} authorization failed closed: runtime unavailable` };
+				return await enforceRemoteRule(runtime, event.toolName, input, mapped, ctx, labeled, event.toolCallId, nested);
+			}
 		} catch (err) {
 			// Fail closed first, then record: the record is best effort and must never
 			// change the block reason or whether the call is blocked at all.
@@ -599,6 +607,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			};
 			if (owned) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: authorization failed closed: ${String(err)}` }; }
 			if (enforceWriteEdit) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: write/edit authorization failed closed: ${String(err)}` }; }
+			if (enforceWebFetch || enforceMcp) { recordRefusal(ctx, decided ?? fallback, err); return { block: true, reason: `guard: ${event.toolName} authorization failed closed: ${String(err)}` }; }
 			// Observation errors never block unrelated tools.
 		}
 	});
@@ -873,6 +882,117 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		} catch (err) {
 			return blockWithRecord(ctx, () => base(decision.reason), `guard: profile transition failed; write/edit denied: ${String(err)}`, dialogMs);
 		}
+	}
+	/** Enforce web_fetch and MCP calls in tool_call with interactive rule saving. */
+	async function enforceRemoteRule(
+		rt: GuardRuntime,
+		toolName: string,
+		input: Record<string, unknown>,
+		mapping: ReturnType<typeof mappedCall>,
+		ctx: ExtensionContext,
+		decision: Decision,
+		toolCallId: string,
+		nested: boolean,
+	): Promise<{ block: true; reason: string } | undefined> {
+		const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
+		rt.assertAvailable();
+		const epoch = rt.epoch;
+		const cwd = rt.policy.cwd;
+		if (decision.action === "deny") {
+			const reasonText = `guard: ${decision.reason}`;
+			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
+			return { block: true, reason: reasonText };
+		}
+		if (decision.action === "allow") return undefined;
+		if (!ctx.hasUI) {
+			const reasonText = `guard: headless ${toolName} prompts deny`;
+			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
+			return { block: true, reason: reasonText };
+		}
+		const call = mapping.call;
+		const isWebFetch = call.kind === "web-fetch";
+		if (!isWebFetch && call.kind !== "remote-read" && call.kind !== "remote-write") return undefined;
+		const wfCall = isWebFetch ? (call as Extract<GuardCall, { kind: "web-fetch" }>) : null;
+		const mcpCall = !isWebFetch ? (call as Extract<GuardCall, { kind: "remote-read" | "remote-write" }>) : null;
+		const allowPrefill = wfCall ? (webFetchAllowPrefill(wfCall.url) ?? undefined) : mcpPrefillRule(toolName, input);
+		const denyPrefill = wfCall ? webFetchDenyPrefill(wfCall.url) : mcpPrefillRule(toolName, input);
+		const validateCandidate = (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) =>
+			wfCall ? validateWebFetchSave(wfCall, candidate, intent, rules) : validateMcpSave(mcpCall!, candidate, intent, rules);
+		const currentPolicy = policyFor(ctx);
+		const canSaveAllow = decision.provenance !== "explicit-ask" && Boolean(allowPrefill) && validateCandidate(currentPolicy, "allow", [allowPrefill!]).ok;
+		const canSaveDeny = validateCandidate(currentPolicy, "deny", [denyPrefill]).ok;
+		const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", (dialogSignal) => runRemoteRulePrompt({
+			io: promptIO(ctx),
+			signal: dialogSignal,
+			toolLabel: isWebFetch ? "web_fetch" : toolName,
+			targetLabel: isWebFetch ? "URL" : "Tool",
+			targetValue: isWebFetch ? wfCall!.url : classificationName(toolName, input),
+			decision,
+			scopes: ["project", "user"],
+			canSaveAllow,
+			canSaveDeny,
+			allowPrefill,
+			denyPrefill,
+			parseRules: isWebFetch ? parseWebFetchRuleLines : parseMcpRuleLines,
+			validateRules: (intent, rules) => validateCandidate(policyFor(ctx), intent, rules),
+			destination: (scope) => configDestination(ctx, scope),
+		}));
+		if (outcome.kind === "allow-once") {
+			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+			return undefined;
+		}
+		if (outcome.kind === "deny-once") {
+			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
+			deliverSteering(outcome.steering, undefined, rt, epoch, cwd);
+			return { block: true, reason: `guard: ${toolName} denied` };
+		}
+		const diskConfig = loadConfig(ctx.cwd);
+		const latestCheck = validateCandidate(policyWithSessionOverlays(ctx, diskConfig), outcome.intent, outcome.rules);
+		if (!latestCheck.ok) {
+			return blockWithRecord(ctx, () => base(decision.reason), `guard: the reviewed rules no longer ${outcome.intent} this call (${latestCheck.error}); nothing saved or executed`, dialogMs);
+		}
+		let owningEpoch = epoch;
+		try {
+			await transition({ ...state! }, diskConfig, ctx, { epoch, beforeCommit: () => withGuardConfigTransaction(ctx.cwd, homedir(), (tx) => {
+				const fresh = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
+				if (tx.warnings.length || configSignature(fresh) !== configSignature(diskConfig)) {
+					throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", () => base(decision.reason));
+				}
+				const freshCheck = validateCandidate(policyWithSessionOverlays(ctx, fresh), outcome.intent, outcome.rules);
+				if (!freshCheck.ok) {
+					throw promptRefusal("refused-rules", `guard: the reviewed rules no longer ${outcome.intent} this call (${freshCheck.error}); nothing saved`, () => base(decision.reason));
+				}
+				owningEpoch = rt.epoch;
+				addToConfigScopeInTransaction(tx, outcome.scope, { [outcome.intent]: outcome.rules }, { cwd: ctx.cwd });
+				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
+			}) });
+		} catch (err) {
+			if (err instanceof PromptRefusalError) {
+				recordRefusal(ctx, () => base(decision.reason), err);
+				return { block: true, reason: err.message };
+			}
+			return blockWithRecord(ctx, () => base(decision.reason), `guard: save failed; ${toolName} denied: ${String(err)}`, dialogMs);
+		}
+		announceSave(ctx, outcome.scope, outcome.intent, outcome.rules.length);
+		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), outcome.intent === "allow" ? "save-allow" : "save-deny", {
+			dialogMs,
+			rules: outcome.rules,
+			scope: outcome.scope,
+		}));
+		if (outcome.intent === "deny") {
+			deliverSteering(outcome.steering, undefined, rt, owningEpoch, cwd);
+			return { block: true, reason: `guard: ${toolName} denied` };
+		}
+		if (rt !== runtime || rt.teardownFailure || rt.epoch !== owningEpoch || rt.policy.cwd !== cwd || ctx.cwd !== cwd) {
+			return { block: true, reason: "guard: approval expired after a policy change" };
+		}
+		rt.assertAvailable();
+		const freshDecision = withCodemodeOrigin(await decisionFor(toolName, input, ctx, policyFor(ctx)), nested);
+		if (rt !== runtime || rt.teardownFailure || rt.epoch !== owningEpoch || rt.policy.cwd !== cwd || ctx.cwd !== cwd) {
+			return { block: true, reason: "guard: approval expired after a policy change" };
+		}
+		if (freshDecision.action === "allow") return undefined;
+		return { block: true, reason: `guard: ${freshDecision.reason}` };
 	}
 	/**
 	 * authorize with this call's refusal recorded before the error propagates:
@@ -1660,7 +1780,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				dialogSignal.throwIfAborted();
 				if (!rt) throw new Error("guard: migration expired; nothing was written.");
 				assertDialogCurrent(rt, epoch as number, ctx, cwd as string, "guard: migration expired; nothing was written.");
-				const answer = await admittedDialog(ctx, () => gatedSelect(ctx, "Write the migration into guard.json (union, never removes)?", ["Write", "Cancel"], dialogSignal));
+				const answer = await admittedDialog(ctx, () => gatedSelect(ctx, "Write migration & normalization changes into guard.json?", ["Write", "Cancel"], dialogSignal));
 				dialogSignal.throwIfAborted();
 				assertDialogCurrent(rt, epoch as number, ctx, cwd as string, "guard: migration expired; nothing was written.");
 				return answer;
@@ -1675,10 +1795,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		runtime?.assertAvailable();
 		if (!state || !config || !runtime || epoch === undefined) { notify(ctx, "guard: no active session; migration not saved.", "warning"); return; }
 		if (ownership.signal?.aborted) { notify(ctx, ownership.cancelled.message, "warning"); return; }
-		const scopes = (["user", "project"] as const).filter((scope) => report[scope].sourceFound && Object.keys(report[scope].patch).length);
-		if (!scopes.length) { notify(ctx, "guard: migrate: nothing to write."); return; }
+		const scopes = (["user", "project"] as const).filter((scope) => report[scope].changes > 0);
 		if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) { notify(ctx, "guard: migration expired after a config change; nothing was written.", "warning"); return; }
-		if (scopes.every((scope) => report[scope].changes === 0)) { notify(ctx, "guard: migrate wrote 0 new entries: already merged; no files changed. Re-running adds nothing (union with dedupe)."); return; }
+		if (!scopes.length) { notify(ctx, "guard: migrate wrote 0 new entries: already merged and normalized; no files changed. Re-running adds nothing (union with dedupe)."); return; }
 		let added = 0;
 		const written: string[] = [];
 		try {
@@ -1690,11 +1809,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				const current = mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
 				if (tx.warnings.length || configSignature(current) !== configSignature(diskConfig)) throw new Error("guard: config changed while waiting; migration not saved");
 				const fresh = computeMigration(homedir(), ctx.cwd);
-				if (JSON.stringify([fresh.user.patch, fresh.project.patch]) !== JSON.stringify([report.user.patch, report.project.patch])) throw new Error("guard: legacy migration sources changed; preview again before saving");
+				if (JSON.stringify([fresh.user.nextConfig, fresh.project.nextConfig]) !== JSON.stringify([report.user.nextConfig, report.project.nextConfig])) throw new Error("guard: migration sources changed; preview again before saving");
 				for (const scope of scopes) {
-					const result = addToConfigScopeInTransaction(tx, scope, report[scope].patch, { cwd: ctx.cwd });
-					added += result.added;
-					written.push(`${result.path} (+${result.added})`);
+					tx.write(scope, report[scope].nextConfig);
+					added += report[scope].changes;
+					written.push(`${scope === "user" ? userConfigPath() : projectConfigPath(ctx.cwd)} (${report[scope].changes} change(s))`);
 				}
 				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
 			}) }, { epoch, check: () => assertOwnerLive(ownership) });
@@ -1706,6 +1825,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (err === ownership.cancelled) { notify(ctx, ownership.cancelled.message, "warning"); return; }
 			throw err;
 		}
+		refreshClassifierLabel(ctx);
 		notify(ctx, `guard: migrate wrote ${added} new entr${added === 1 ? "y" : "ies"}:\n${written.join("\n")}\nRe-running adds nothing (union with dedupe).`);
 	}
 	/** /guard list line: the user pin (or the session model) plus the model that would actually classify. */
@@ -1728,8 +1848,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			`unresolved teardown: ${runtime?.teardownFailure ?? "none"}`,
 			`protected paths (top level): ${[...PROTECTED_TOP_LEVEL, ...cfg.protectedPaths].join(", ")}`,
 			`mask exceptions: ${cfg.maskExceptions.join(", ") || "(none)"}`,
-			`web_fetch allowlist: ${cfg.webFetchAllow.length} glob(s)`,
+			`web_fetch allowlist: ${cfg.webFetchAllow.length} pattern(s)`,
 			`persistent host-shell rules: ${config.hostBash.deny.length} deny, ${config.hostBash.ask.length} ask, ${config.hostBash.allow.length} allow`,
+			`persistent web_fetch rules: ${config.webFetchRules.deny.length} deny, ${config.webFetchRules.ask.length} ask, ${config.webFetchRules.allow.length} allow`,
+			`persistent MCP rules: ${config.mcpRules.deny.length} deny, ${config.mcpRules.ask.length} ask, ${config.mcpRules.allow.length} allow`,
 			`persistent tool rules: ${config.toolRules.deny.length} deny, ${config.toolRules.ask.length} ask, ${config.toolRules.allow.length} allow`,
 			`session host-shell grants (this session only, never written to config): ${sessionShellRules.list().map((grant) => `${grant.rules.length} allow @ ${grant.scope.workspace}${scopeContains(grant.scope, ctx.cwd) ? "" : " (dormant)"}`).join("; ") || "(none)"}`,
 			...(sessionShellRules.list().some((grant) => scopeContains(grant.scope, ctx.cwd)) ? [`session rules in force here: ${sessionShellRules.rulesFor(ctx.cwd).join(", ")}`] : []),
@@ -1755,12 +1877,12 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const command = args.trim();
 			if (!command || command === "profile") { await pickProfile(ctx); return; }
 			if (command === "help") {
-				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy", "/guard reload            Reload guard.json", "/guard model             Pick the classifier model (saved to user config)", "/guard model clear       Remove the classifier pin (use the session model)", "/guard migrate [dry]     Preview before confirming migration", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}; unrestricted is command-only.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash and write/edit; other non-owned tools remain observe-only (grep results are secret-filtered).",
+				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy", "/guard reload            Reload guard.json", "/guard model             Pick the classifier model (saved to user config)", "/guard model clear       Remove the classifier pin (use the session model)", "/guard migrate [dry]     Preview before confirming migration & normalization", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}; unrestricted is command-only.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash, write/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools remain observe-only (grep results are secret-filtered).",
 				"Approval prompts: Allow once, Allow for this session (memory-only rules for this workspace and its subdirectories, never written to config), and project/user saves. /guard list shows the session records.", "Headless prompts deny. Raw descendants may escape tracking; tightening cannot undo previous host effects.", "Subagent children inherit this session's effective profile at each spawn and cannot leave it except for research (guard:subagent-snapshot-request)."].join("\n"));
 				return;
 			}
 			if (command === "list") { showList(ctx); return; }
-			if (command === "debug on" || command === "debug off") { debugEnabled = command.endsWith("on"); notify(ctx, `guard: debug ${debugEnabled ? "ON" : "OFF"}; owned tools and write/edit enforce, others observe.`); return; }
+			if (command === "debug on" || command === "debug off") { debugEnabled = command.endsWith("on"); notify(ctx, `guard: debug ${debugEnabled ? "ON" : "OFF"}; owned tools, write/edit, web_fetch, MCP, and structured tools enforce, others observe.`); return; }
 			if (command === "migrate" || command === "migrate dry") { await migrate(ctx, command.endsWith("dry")); return; }
 			if (/^model(\s|$)/i.test(command)) {
 				const sub = command.slice(5).trim().toLowerCase();

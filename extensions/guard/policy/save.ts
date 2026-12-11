@@ -18,7 +18,7 @@ import type { ShellCommandAnalysis } from "./shellast.ts";
 import type { SuggestedPatch } from "./suggest.ts";
 import { effectiveAllowSuggestion } from "./suggest.ts";
 import { normalizeMatchPath } from "./paths.ts";
-import { isExactStructuredRule, normalizeTool, parseRule, parseTopLevelRule, type ToolRule } from "./rules.ts";
+import { isExactStructuredRule, parseRule, parseTopLevelRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
 import { dedupe } from "./config.ts";
 import { homedir } from "node:os";
 import { escapeExactPattern, exactDenyRule, globAllowRule, ruleToolForNamespace } from "./shell-rule-prefill.ts";
@@ -79,22 +79,22 @@ function parseRuleLines(
 }
 
 /**
- * Parse one editor line into a host-shell rule expression. Wrong shell
- * namespaces and non-compiling patterns are rejected; glob/regex/tool-wide
- * broadening is accepted here and reviewed through the caller's preview.
+ * Parse one editor line into a canonical host-shell rule expression. Wrong
+ * shell namespaces, legacy prefixes, and non-compiling patterns are rejected;
+ * glob/regex/tool-wide broadening is accepted here and reviewed through the
+ * caller's preview.
  */
 export function parseShellRuleLine(raw: string, shell: "host-bash" | "pwsh"): { ok: true; rule: string } | { ok: false; error: string } {
 	const line = raw.trim();
 	if (!line) return { ok: false, error: "empty rule" };
 	const expected = ruleToolForNamespace(shell);
-	let parsed: ReturnType<typeof parseRule>;
-	try {
-		parsed = parseRule(line);
-	} catch (err) {
-		return { ok: false, error: `rule does not compile: ${err instanceof Error ? err.message : String(err)}` };
+	const parsed = parseTopLevelRule(line);
+	if (!parsed.ok) return { ok: false, error: parsed.error };
+	if (parsed.kind !== "host-shell") return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
+	const m = parsed.raw.match(/^([A-Za-z0-9_]+)(?:\(([\s\S]*)\))?$/);
+	if (!m || m[1] !== expected) {
+		return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
 	}
-	if (!parsed) return { ok: false, error: `not a rule expression (expected ${expected}(pattern) or ${expected})` };
-	if (parsed.tool !== normalizeTool(expected)) return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
 	return { ok: true, rule: parsed.raw };
 }
 
@@ -246,6 +246,96 @@ export function planDenyRules(
 		.map((step) => step.subject ?? step.rawSubject);
 	if (rules.some((subject) => /[\r\n]/.test(subject))) return [];
 	return dedupe(rules.map((subject) => exactDenyRule(call.shell, subject)));
+}
+
+/** Parse editor lines for canonical web_fetch rules (rejects legacy WebFetch prefix). */
+export function parseWebFetchRuleLines(text: string): ParseResult {
+	return parseRuleLines(text, (line) => {
+		const parsed = parseTopLevelRule(line);
+		if (!parsed.ok) return { ok: false, error: parsed.error };
+		if (parsed.kind !== "web-fetch" || parsed.deprecated) {
+			return { ok: false, error: "rule must use canonical web_fetch(...) or web_fetch syntax" };
+		}
+		return { ok: true, rule: parsed.raw };
+	});
+}
+
+/** Parse editor lines for canonical MCP rules (bare mcp__* or canonical mcp(...); rejects legacy Mcp prefix). */
+export function parseMcpRuleLines(text: string): ParseResult {
+	return parseRuleLines(text, (line) => {
+		const parsed = parseTopLevelRule(line);
+		if (!parsed.ok) return { ok: false, error: parsed.error };
+		if (parsed.kind !== "mcp" || parsed.deprecated) {
+			return { ok: false, error: "rule must use canonical mcp__* or mcp(...) syntax" };
+		}
+		return { ok: true, rule: parsed.raw };
+	});
+}
+
+/** Validate a hypothetical web_fetch rule merge against the original call. */
+export function validateWebFetchSave(
+	call: Extract<GuardCall, { kind: "web-fetch" }>,
+	policy: PolicyState,
+	intent: "allow" | "deny",
+	rules: readonly string[],
+): ValidationResult {
+	const added: WebFetchRule[] = [];
+	for (const raw of rules) {
+		const parsed = parseTopLevelRule(raw);
+		if (!parsed.ok || parsed.kind !== "web-fetch") return { ok: false, error: `invalid web_fetch rule: ${raw}` };
+		added.push(parsed.rule);
+	}
+	const mergedPolicy: PolicyState = {
+		...policy,
+		config: {
+			...policy.config,
+			webFetchRules: {
+				...policy.config.webFetchRules,
+				[intent]: [...policy.config.webFetchRules[intent], ...added],
+			},
+		},
+	};
+	const decision = decide(mergedPolicy, call, null);
+	if (decision.action === intent) return { ok: true };
+	return {
+		ok: false,
+		error: intent === "allow"
+			? `the edited rules would not allow this web_fetch call (still: ${decision.reason})`
+			: `the edited rules would not deny this web_fetch call (${decision.reason})`,
+	};
+}
+
+/** Validate a hypothetical MCP rule merge against the original call. */
+export function validateMcpSave(
+	call: Extract<GuardCall, { kind: "remote-read" | "remote-write" }>,
+	policy: PolicyState,
+	intent: "allow" | "deny",
+	rules: readonly string[],
+): ValidationResult {
+	const added: McpRule[] = [];
+	for (const raw of rules) {
+		const parsed = parseTopLevelRule(raw);
+		if (!parsed.ok || parsed.kind !== "mcp") return { ok: false, error: `invalid MCP rule: ${raw}` };
+		added.push(parsed.rule);
+	}
+	const mergedPolicy: PolicyState = {
+		...policy,
+		config: {
+			...policy.config,
+			mcpRules: {
+				...policy.config.mcpRules,
+				[intent]: [...policy.config.mcpRules[intent], ...added],
+			},
+		},
+	};
+	const decision = decide(mergedPolicy, call, null);
+	if (decision.action === intent) return { ok: true };
+	return {
+		ok: false,
+		error: intent === "allow"
+			? `the edited rules would not allow this MCP call (still: ${decision.reason})`
+			: `the edited rules would not deny this MCP call (${decision.reason})`,
+	};
 }
 
 export type ReadRootParseResult = { ok: true; root: string } | { ok: false; error: string };

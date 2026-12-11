@@ -13,14 +13,14 @@ test("bashToolDescription describes the host shell and the research restriction"
 	assert.match(text, /^Host shell: runs on the host/);
 	assert.ok(text.includes("NATIVE"), "the native text is kept");
 	assert.match(text, /the research profile runs only read-only-tier commands/);
-	assert.ok(text.endsWith("Subject to HostBash rules and guard profile (the research profile runs only read-only-tier commands)."));
+	assert.ok(text.endsWith("Subject to bash rules and guard profile (the research profile runs only read-only-tier commands)."));
 });
 
-test("the read-tool clause sits before the HostBash rules sentence", () => {
+test("the read-tool clause sits before the bash rules sentence", () => {
 	const clause = "GitHub reads are gh_read, not a shell.";
 	const text = bashToolDescription("NATIVE", false, clause);
 	assert.ok(text.indexOf(clause) > text.indexOf("NATIVE"));
-	assert.ok(text.indexOf(clause) < text.indexOf("Subject to HostBash rules"));
+	assert.ok(text.indexOf(clause) < text.indexOf("Subject to bash rules"));
 	assert.equal(bashToolDescription("NATIVE", false, "  "), bashToolDescription("NATIVE"), "a blank clause changes nothing");
 	assert.equal(bashToolDescription("NATIVE", false, ` ${clause} `), bashToolDescription("NATIVE", false, clause), "a padded clause is normalized");
 });
@@ -30,7 +30,7 @@ test("the expansion note appears only where the host shell prompts", () => {
 	assert.ok(gated.endsWith(` ${HOST_SHELL_EXPANSION_NOTE}`));
 	assert.doesNotMatch(bashToolDescription("NATIVE"), /expands \$VAR/);
 	const withClause = bashToolDescription("NATIVE", true, "GitHub reads are gh_read, not a shell.");
-	assert.ok(withClause.includes(`GitHub reads are gh_read, not a shell. Subject to HostBash rules`));
+	assert.ok(withClause.includes(`GitHub reads are gh_read, not a shell. Subject to bash rules`));
 	assert.ok(withClause.endsWith(HOST_SHELL_EXPANSION_NOTE));
 });
 

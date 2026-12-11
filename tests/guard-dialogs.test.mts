@@ -393,10 +393,12 @@ function assertMutationApplied(kind: "profile" | "migrate", h: Harness, cwd: str
 	if (kind === "profile") {
 		assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "the profile was applied");
 	} else {
-		const project = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.deepEqual(project.hostBash?.allow, ["HostBash(echo imported)"], "the project scope was written");
-		const user = JSON.parse(fs.readFileSync(path.join(process.env.HOME!, ".pi", "agent", "guard.json"), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.deepEqual(user.hostBash?.allow, ["HostBash(echo home-imported)"], "the user scope was written");
+		const project = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[]; hostBash?: unknown };
+		assert.deepEqual(project.allow, ["bash(echo imported)"], "the project scope was written");
+		assert.equal(project.hostBash, undefined);
+		const user = JSON.parse(fs.readFileSync(path.join(process.env.HOME!, ".pi", "agent", "guard.json"), "utf8")) as { allow?: string[]; hostBash?: unknown };
+		assert.deepEqual(user.allow, ["bash(echo home-imported)"], "the user scope was written");
+		assert.equal(user.hostBash, undefined);
 	}
 }
 
@@ -977,8 +979,9 @@ test("session replacement cancels the migration confirmation; a fresh confirmati
 		selector.answer("Write");
 		await fresh;
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), true, "the fresh confirmation writes");
-		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.deepEqual(saved.hostBash?.allow, ["HostBash(echo imported)"]);
+		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[]; hostBash?: unknown };
+		assert.deepEqual(saved.allow, ["bash(echo imported)"]);
+		assert.equal(saved.hostBash, undefined);
 		// Re-running adds nothing (union with dedupe).
 		h.notifications.length = 0;
 		const again = h.commandHandlers.get("guard")!("migrate", ctx);
@@ -1897,10 +1900,10 @@ test("a compound allow bundle saves per-step rules and runs the original command
 		const result = await pending;
 		assert.equal(result.structuredContent.exit_code, 0, "the original compound command ran unchanged");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
-		assert.deepEqual(saved.allow, ["HostBash(touch compound-marker)"], "only the step lacking permission was saved");
+		assert.deepEqual(saved.allow, ["bash(touch compound-marker)"], "only the step lacking permission was saved");
 		// No session state reaches disk: the file contains exactly the reviewed patch
 		// under exactly the expected top-level keys.
-		assert.deepEqual(saved, { allow: ["HostBash(touch compound-marker)"] });
+		assert.deepEqual(saved, { allow: ["bash(touch compound-marker)"] });
 	});
 });
 
@@ -1930,7 +1933,7 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		owned.pressEnter(); // continue
 		await owned.waitForOverlays(3);
 		const editor = owned.renderLast();
-		assert.match(editor, /HostBash\(\/\^curl https/, "the exact deny rule is prefilled");
+		assert.match(editor, /bash\(\/\^curl https/, "the exact deny rule is prefilled");
 		owned.pressEnter(); // submit unchanged
 		await owned.waitForOverlays(4);
 		assert.match(owned.renderLast(), /Confirm deny save \(user\)/, "the separate preview opened");
@@ -1941,7 +1944,7 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		assert.equal(h.steering[0].text, "use a mirror instead");
 		assert.ok(inputCalls[0]?.signal, "steering collection is signal-aware");
 		const saved = JSON.parse(fs.readFileSync(userConfigPath(homedir()), "utf8")) as { deny?: string[] };
-		assert.deepEqual(saved.deny, ["HostBash(/^curl https:\\/\\/guard-deny\\.example$/)"], "the deny rule was saved to the user scope");
+		assert.deepEqual(saved.deny, ["bash(/^curl https:\\/\\/guard-deny\\.example$/)"], "the deny rule was saved to the user scope");
 	});
 });
 

@@ -25,12 +25,12 @@ import { coerceModelPin, parseModelRef } from "../../shared/model-pin.ts";
 import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
-import { compilePattern, normalizeTool, parseTopLevelRule, type ToolRule } from "./rules.ts";
+import { compilePattern, normalizeTool, parseTopLevelRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
 
 export const USER_CONFIG_REL = "guard.json";
 export const PROJECT_CONFIG_REL = join(".pi", "guard.local.json");
 
-/** Rule lists for the host shell tier (HostBash(...) rules). */
+/** Rule lists for the host shell tier (`bash(...)` / `powershell(...)` rules). */
 export interface HostBashRules {
 	allow?: string[];
 	deny?: string[];
@@ -44,14 +44,28 @@ export interface ToolRules {
 	ask?: ToolRule[];
 }
 
+/** Resolved web_fetch rules (populated from top-level allow/ask/deny and legacy webFetchAllow). */
+export interface WebFetchRules {
+	allow?: WebFetchRule[];
+	deny?: WebFetchRule[];
+	ask?: WebFetchRule[];
+}
+
+/** Resolved MCP rules (populated from top-level allow/ask/deny). */
+export interface McpRules {
+	allow?: McpRule[];
+	deny?: McpRule[];
+	ask?: McpRule[];
+}
+
 export interface GuardConfig {
 	/** Cycle hotkey; default "ctrl+alt+g" (pi-tool-permissions owns ctrl+alt+p). */
 	cycleShortcut?: string;
-	/** Top-level allow rules: HostBash(...)/Pwsh(...) and structured tool rules like git_write(commit:*). */
+	/** Top-level allow rules: bash(...), powershell(...), web_fetch(...), mcp__* / mcp(...), and structured tool rules. */
 	allow?: string[];
-	/** Top-level ask rules: HostBash(...)/Pwsh(...) and structured tool rules. */
+	/** Top-level ask rules. */
 	ask?: string[];
-	/** Top-level deny rules: HostBash(...)/Pwsh(...) and structured tool rules. */
+	/** Top-level deny rules. */
 	deny?: string[];
 	/** Extra top-level protected path names (added to the built-in list). */
 	protectedPaths?: string[];
@@ -59,9 +73,9 @@ export interface GuardConfig {
 	maskPatterns?: string[];
 	/** Mask exceptions (per-project opt-outs, e.g. ".env.local"). */
 	maskExceptions?: string[];
-	/** web_fetch URL globs that are NOT exfil-capable (matched against the full URL). */
+	/** Legacy web_fetch URL globs that are NOT exfil-capable (deprecated: use web_fetch(...) in allow). */
 	webFetchAllow?: string[];
-	/** Legacy HostBash(...) / Pwsh(...) rules for the host shell tier (merged with top-level allow/ask/deny). */
+	/** Legacy HostBash(...) / Pwsh(...) rules for the host shell tier (deprecated: use top-level allow/ask/deny). */
 	hostBash?: HostBashRules;
 	/** Read roots for the read-only tier's path containment. */
 	readRoots?: string[];
@@ -91,6 +105,12 @@ export interface ResolvedGuardConfig {
 	maskPatterns: string[];
 	maskExceptions: string[];
 	webFetchAllow: string[];
+	webFetchRules: Required<WebFetchRules>;
+	/** Invalid web_fetch deny/ask configuration must fail closed for web_fetch. */
+	webFetchRulesInvalid?: boolean;
+	mcpRules: Required<McpRules>;
+	/** Invalid MCP deny/ask configuration must fail closed for MCP tools. */
+	mcpRulesInvalid?: boolean;
 	hostBash: Required<HostBashRules>;
 	/** Invalid host-shell deny/ask configuration must fail closed for host shells. */
 	hostShellRulesInvalid?: boolean;
@@ -281,8 +301,8 @@ export function saveToolRulesInTransaction(
 ): void {
 	const warnings = [...tx.warnings];
 	const existing = tx[scope];
-	coerceTopLevelRules(existing, warnings, scope);
-	if (warnings.length) throw new Error("cannot save rules to invalid guard configuration");
+	const coerced = coerceTopLevelRules(existing, warnings, scope);
+	if (tx.warnings.length || coerced.hasSyntaxErrors) throw new Error("cannot save rules to invalid guard configuration");
 	const current = Array.isArray(existing[intent]) ? [...existing[intent]] : [];
 	for (const raw of rules) {
 		const parsed = parseTopLevelRule(raw);
@@ -344,26 +364,56 @@ function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRule
 	};
 }
 
+function rulePrefix(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	const trimmed = value.trim();
+	if (/^mcp__/i.test(trimmed)) return "mcp__";
+	const m = trimmed.match(/^([A-Za-z0-9_]+)(?:\(|$)/);
+	return m ? normalizeTool(m[1]) : null;
+}
+
 function isShellRulePrefix(value: unknown): boolean {
-	if (typeof value !== "string") return false;
-	const m = value.trim().match(/^([A-Za-z0-9_]+)(?:\(|$)/);
-	if (!m) return false;
-	const normalized = normalizeTool(m[1]);
-	return normalized === "hostbash" || normalized === "pwsh";
+	const p = rulePrefix(value);
+	return p === "hostbash" || p === "bash" || p === "pwsh" || p === "powershell";
+}
+
+function isWebFetchRulePrefix(value: unknown): boolean {
+	return rulePrefix(value) === "webfetch";
+}
+
+function isMcpRulePrefix(value: unknown): boolean {
+	const p = rulePrefix(value);
+	return p === "mcp" || p === "mcp__";
 }
 
 function coerceTopLevelRules(
 	raw: GuardConfig,
 	warnings: string[],
 	scope: string,
-): { hostBash: Required<HostBashRules>; toolRules: Required<ToolRules>; invalidStructured: boolean; invalidHostShell: boolean } {
+): {
+	hostBash: Required<HostBashRules>;
+	webFetchRules: Required<WebFetchRules>;
+	mcpRules: Required<McpRules>;
+	toolRules: Required<ToolRules>;
+	invalidStructured: boolean;
+	invalidHostShell: boolean;
+	invalidWebFetch: boolean;
+	invalidMcp: boolean;
+	hasSyntaxErrors: boolean;
+} {
 	const hostBash: Required<HostBashRules> = { allow: [], deny: [], ask: [] };
+	const webFetchRules: Required<WebFetchRules> = { allow: [], deny: [], ask: [] };
+	const mcpRules: Required<McpRules> = { allow: [], deny: [], ask: [] };
 	const toolRules: Required<ToolRules> = { allow: [], deny: [], ask: [] };
 	let invalidStructured = false;
 	let invalidHostShell = false;
+	let invalidWebFetch = false;
+	let invalidMcp = false;
+	let hasSyntaxErrors = false;
 	if (Object.prototype.hasOwnProperty.call(raw, "toolRules")) {
 		warnings.push(`guard config: ${scope} "toolRules" was removed; move rules to top-level "allow", "ask", and "deny" arrays (e.g. "git_write(commit:*)")`);
 		invalidStructured = true;
+		hasSyntaxErrors = true;
 	}
 	for (const slot of ["allow", "deny", "ask"] as const) {
 		const value = raw[slot];
@@ -371,25 +421,40 @@ function coerceTopLevelRules(
 		if (!Array.isArray(value)) {
 			warnings.push(`guard config: ${scope} ${slot} must be a list; ignoring it`);
 			invalidStructured = true;
-			if (slot === "deny" || slot === "ask") invalidHostShell = true;
+			hasSyntaxErrors = true;
+			if (slot === "deny" || slot === "ask") {
+				invalidHostShell = true;
+				invalidWebFetch = true;
+				invalidMcp = true;
+			}
 			continue;
 		}
 		for (const [index, item] of value.entries()) {
 			const parsed = parseTopLevelRule(item);
 			if (!parsed.ok) {
 				warnings.push(`guard config: ${scope} ${slot}[${index}] is invalid (${parsed.error}); ignoring it`);
+				hasSyntaxErrors = true;
 				if (isShellRulePrefix(item)) {
 					if (slot === "deny" || slot === "ask") invalidHostShell = true;
+				} else if (isWebFetchRulePrefix(item)) {
+					if (slot === "deny" || slot === "ask") invalidWebFetch = true;
+				} else if (isMcpRulePrefix(item)) {
+					if (slot === "deny" || slot === "ask") invalidMcp = true;
 				} else {
 					invalidStructured = true;
 				}
 				continue;
 			}
+			if ("deprecated" in parsed && parsed.deprecated) {
+				warnings.push(`guard config: ${scope} ${slot}[${index}] ${parsed.deprecated}`);
+			}
 			if (parsed.kind === "host-shell") hostBash[slot].push(parsed.raw);
+			else if (parsed.kind === "web-fetch") webFetchRules[slot].push(parsed.rule);
+			else if (parsed.kind === "mcp") mcpRules[slot].push(parsed.rule);
 			else toolRules[slot].push(parsed.rule);
 		}
 	}
-	return { hostBash, toolRules, invalidStructured, invalidHostShell };
+	return { hostBash, webFetchRules, mcpRules, toolRules, invalidStructured, invalidHostShell, invalidWebFetch, invalidMcp, hasSyntaxErrors };
 }
 
 function coerceValidators(raw: unknown, warnings: string[]): Record<string, string> | undefined {
@@ -458,8 +523,36 @@ export function mergeConfig(
 	const projectTop = coerceTopLevelRules(project, warnings, "project");
 	const toolRulesInvalid = userTop.invalidStructured || projectTop.invalidStructured;
 	const hostShellRulesInvalid = userTop.invalidHostShell || projectTop.invalidHostShell;
+	const webFetchRulesInvalid = userTop.invalidWebFetch || projectTop.invalidWebFetch;
+	const mcpRulesInvalid = userTop.invalidMcp || projectTop.invalidMcp;
+	if (Object.prototype.hasOwnProperty.call(user, "hostBash")) {
+		warnings.push('guard config: user "hostBash" is deprecated; move rules to top-level "allow", "ask", and "deny" and run /guard migrate');
+	}
+	if (Object.prototype.hasOwnProperty.call(project, "hostBash")) {
+		warnings.push('guard config: project "hostBash" is deprecated; move rules to top-level "allow", "ask", and "deny" and run /guard migrate');
+	}
 	const userHostBash = coerceHostBash(user.hostBash, warnings);
 	const projectHostBash = coerceHostBash(project.hostBash, warnings);
+	if (Object.prototype.hasOwnProperty.call(user, "webFetchAllow")) {
+		warnings.push('guard config: user "webFetchAllow" is deprecated; use "web_fetch(...)" in top-level "allow" and run /guard migrate');
+	}
+	if (Object.prototype.hasOwnProperty.call(project, "webFetchAllow")) {
+		warnings.push('guard config: project "webFetchAllow" is deprecated; use "web_fetch(...)" in top-level "allow" and run /guard migrate');
+	}
+	const legacyWebFetchRules = dedupe([
+		...stringList(user.webFetchAllow, warnings, "webFetchAllow"),
+		...stringList(project.webFetchAllow, warnings, "webFetchAllow"),
+	]).map((pattern): WebFetchRule => ({ pattern, raw: `web_fetch(${pattern})` }));
+	const webFetchRules: Required<WebFetchRules> = {
+		allow: [...legacyWebFetchRules, ...userTop.webFetchRules.allow, ...projectTop.webFetchRules.allow],
+		deny: [...userTop.webFetchRules.deny, ...projectTop.webFetchRules.deny],
+		ask: [...userTop.webFetchRules.ask, ...projectTop.webFetchRules.ask],
+	};
+	const mcpRules: Required<McpRules> = {
+		allow: [...userTop.mcpRules.allow, ...projectTop.mcpRules.allow],
+		deny: [...userTop.mcpRules.deny, ...projectTop.mcpRules.deny],
+		ask: [...userTop.mcpRules.ask, ...projectTop.mcpRules.ask],
+	};
 	const validatorsRaw = { ...coerceValidators(user.bashValidators, warnings), ...coerceValidators(project.bashValidators, warnings) };
 	// toolClasses: project wins per key; invalid classes are warned and ignored.
 	const userClasses = coerceToolClasses(user.toolClasses, warnings) ?? {};
@@ -485,7 +578,11 @@ export function mergeConfig(
 		protectedPaths: dedupe([...stringList(user.protectedPaths, warnings, "protectedPaths"), ...stringList(project.protectedPaths, warnings, "protectedPaths")]),
 		maskPatterns: dedupe([...stringList(user.maskPatterns, warnings, "maskPatterns"), ...stringList(project.maskPatterns, warnings, "maskPatterns")]),
 		maskExceptions: dedupe([...stringList(user.maskExceptions, warnings, "maskExceptions"), ...stringList(project.maskExceptions, warnings, "maskExceptions")]),
-		webFetchAllow: dedupe([...stringList(user.webFetchAllow, warnings, "webFetchAllow"), ...stringList(project.webFetchAllow, warnings, "webFetchAllow")]),
+		webFetchAllow: dedupe(webFetchRules.allow.map((rule) => rule.pattern ?? "*")),
+		webFetchRules,
+		webFetchRulesInvalid,
+		mcpRules,
+		mcpRulesInvalid,
 		hostBash: {
 			allow: dedupe([...userHostBash.allow, ...projectHostBash.allow, ...userTop.hostBash.allow, ...projectTop.hostBash.allow]),
 			deny: dedupe([...userHostBash.deny, ...projectHostBash.deny, ...userTop.hostBash.deny, ...projectTop.hostBash.deny]),
@@ -527,10 +624,12 @@ export function resolvedClassifierConfig(cfg: ResolvedGuardConfig) {
 export function loadConfig(cwd: string, home: string = homedir()): ResolvedGuardConfig {
 	const { user, project, warnings } = loadConfigRaws(cwd, home);
 	const merged = mergeConfig(user, project, cwd, home);
-	// An unreadable or invalid config could contain a tool or shell deny/ask rule.
+	// An unreadable or invalid config could contain a tool, shell, web_fetch, or MCP deny/ask rule.
 	if (warnings.length > 0) {
 		merged.toolRulesInvalid = true;
 		merged.hostShellRulesInvalid = true;
+		merged.webFetchRulesInvalid = true;
+		merged.mcpRulesInvalid = true;
 	}
 	return merged;
 }

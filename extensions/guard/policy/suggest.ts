@@ -20,6 +20,7 @@ import type { ShellCommandAnalysis } from "./shellast.ts";
 import { hasWritableRedirect } from "./bashtier.ts";
 import { stripTrailingHarmlessRedirects } from "./shell-text.ts";
 import { globAllowRule } from "./shell-rule-prefill.ts";
+import { formatExactToolRule, isMcpToolName, parseTopLevelRule, type WebFetchRule } from "./rules.ts";
 
 /** A partial guard.json patch an "always allow" choice would save. */
 export type SuggestedPatch = Partial<GuardConfig>;
@@ -51,19 +52,42 @@ function writeRootSuggestion(path: string, cwd: string): string {
 	return dirname(normalizeMatchPath(path, cwd));
 }
 
+export function webFetchAllowPrefill(url: string): string | null {
+	const parsed = urlSchemeAndHost(url);
+	if (!parsed) return null;
+	return `web_fetch(${parsed.scheme}://${parsed.host}/*)`;
+}
+
+export function webFetchDenyPrefill(url: string): string {
+	return formatExactToolRule("web_fetch", url);
+}
+
+export function mcpPrefillRule(toolName: string, input: Record<string, unknown> = {}): string {
+	if (toolName.toLowerCase() !== "mcp") return toolName;
+	const inner = typeof input.tool === "string" ? input.tool.trim() : "";
+	const server = typeof input.server === "string" ? input.server.trim() : "";
+	if (server && inner) {
+		const combined = `mcp__${server}__${inner}`;
+		if (!/[()\s]/.test(combined)) return combined;
+		return formatExactToolRule("mcp", combined);
+	}
+	if (inner) return formatExactToolRule("mcp", inner);
+	return "mcp";
+}
+
 /**
  * The config entry an "always" choice would save for this call, or null when
  * there is nothing worth saving (e.g. a prompt on a remote write has no
  * allow-shaped home). Pure: returns data, never writes.
  *
- * - host shell: canonical per-step Bash rules, or a whole raw Pwsh rule,
+ * - host shell: canonical per-step bash rules, or a whole raw powershell rule,
  *   in the call's shell namespace. Bash prefills use anchored exact patterns
  *   for wildcard, regex-shaped, and expansion-marker subjects;
- * - web_fetch: `https://<host>/*`, for webFetchAllow;
+ * - web_fetch: `web_fetch(<scheme>://<host>/*)`, for top-level allow;
  * - local read outside the roots: the grant directory, for readRoots;
  * - write outside the roots: the directory, for writeRoots;
- * - remote tools: `{ toolClasses: { <name>: "remote-read" } }` only when the
- *   decision was a prompt on a read-like call; otherwise null.
+ * - remote tools: `{ allow: [...] }` for MCP tools, or
+ *   `{ toolClasses: { <name>: "remote-read" } }` for other read-like remote calls.
  */
 export function suggestRule(call: GuardCall, policy: PolicyState, analysis: ShellCommandAnalysis | null): SuggestedPatch | null {
 	switch (call.kind) {
@@ -71,7 +95,7 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 			if (/[\r\n]/.test(call.command)) return null;
 			if (call.shell === "pwsh") {
 				if (!call.command.trim()) return null;
-				return { allow: [`Pwsh(${call.command})`] };
+				return { allow: [`powershell(${call.command})`] };
 			}
 			if (analysis === null || analysis.cause !== null || analysis.calls.length === 0) return null;
 			// Active shell expansion can never be pre-authorized by a legacy
@@ -86,9 +110,8 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 			return { allow: dedupe(subjects.map((subject) => globAllowRule("host-bash", subject!))) };
 		}
 		case "web-fetch": {
-			const host = urlHost(call.url);
-			if (!host) return null;
-			return { webFetchAllow: [`https://${host}/*`] };
+			const rule = webFetchAllowPrefill(call.url);
+			return rule ? { allow: [rule] } : null;
 		}
 		case "local-read": {
 			if (call.path === undefined || call.path.trim() === "") return null;
@@ -101,7 +124,7 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 			return { writeRoots: [dir] };
 		}
 		case "remote-read": {
-			// Only a prompt on a read-like remote call has a toolClasses home.
+			// Only a prompt on a read-like remote call has a rule/toolClasses home.
 			return null;
 		}
 		default:
@@ -111,8 +134,8 @@ export function suggestRule(call: GuardCall, policy: PolicyState, analysis: Shel
 
 /**
  * Remote-read variant consulted by the step-3 dialog: a prompt on a
- * read-classified call can be saved as a `toolClasses` entry pinning the
- * tool to remote-read. Returns null for anything else.
+ * read-classified call can be saved as an allow rule (MCP) or a `toolClasses`
+ * entry pinning the tool to remote-read. Returns null for anything else.
  */
 export function suggestRemoteReadRule(
 	toolName: string,
@@ -120,18 +143,19 @@ export function suggestRemoteReadRule(
 	action: "allow" | "prompt" | "deny",
 ): SuggestedPatch | null {
 	if (action !== "prompt") return null;
+	if (isMcpToolName(toolName)) return { allow: [mcpPrefillRule(toolName, input)] };
 	const name = classificationName(toolName, input);
 	return { toolClasses: { [name]: "remote-read" } };
 }
 
-function urlHost(url: string): string | null {
+function urlSchemeAndHost(url: string): { scheme: "http" | "https"; host: string } | null {
 	try {
 		const parsed = new URL(url);
 		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-		return parsed.host;
+		return { scheme: parsed.protocol === "https:" ? "https" : "http", host: parsed.host };
 	} catch {
-		const m = url.match(/^https?:\/\/([^/?#]+)/i);
-		return m ? m[1] : null;
+		const m = url.match(/^(https?):\/\/([^/?#]+)/i);
+		return m ? { scheme: m[1].toLowerCase() as "http" | "https", host: m[2] } : null;
 	}
 }
 
@@ -159,9 +183,18 @@ export function effectiveAllowSuggestion(call: GuardCall, policy: PolicyState, a
 	if (decide(policy, call, analysis).provenance === "explicit-ask") return null;
 	const patch = suggestRule(call, policy, analysis);
 	if (!patch?.allow) return null;
+	const addedShell: string[] = [];
+	const addedWebFetch: WebFetchRule[] = [];
+	for (const raw of patch.allow) {
+		const parsed = parseTopLevelRule(raw);
+		if (!parsed.ok) continue;
+		if (parsed.kind === "host-shell") addedShell.push(parsed.raw);
+		else if (parsed.kind === "web-fetch") addedWebFetch.push(parsed.rule);
+	}
 	const config: ResolvedGuardConfig = {
 		...policy.config,
-		hostBash: { ...policy.config.hostBash, allow: dedupe([...policy.config.hostBash.allow, ...patch.allow]) },
+		hostBash: { ...policy.config.hostBash, allow: dedupe([...policy.config.hostBash.allow, ...addedShell]) },
+		webFetchRules: { ...policy.config.webFetchRules, allow: [...policy.config.webFetchRules.allow, ...addedWebFetch] },
 	};
 	return decide({ ...policy, config }, call, analysis).action === "allow" ? patch : null;
 }

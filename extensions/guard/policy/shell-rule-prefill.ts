@@ -1,7 +1,7 @@
 /** Helpers for building shell rule prefills. User-edited broad rules remain valid. */
 
-export function ruleToolForNamespace(shell: "host-bash" | "pwsh"): "HostBash" | "Pwsh" {
-	return shell === "pwsh" ? "Pwsh" : "HostBash";
+export function ruleToolForNamespace(shell: "host-bash" | "pwsh"): "bash" | "powershell" {
+	return shell === "pwsh" ? "powershell" : "bash";
 }
 
 /** Escape a subject into an anchored exact pattern. */

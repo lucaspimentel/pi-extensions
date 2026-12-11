@@ -442,6 +442,50 @@ test("web_fetch: exfil-capable vs allowlisted, per-profile cells", () => {
 	assert.equal(isExfilCapableFetch("https://anything.example.com", makeConfig()), true, "empty allowlist: everything is exfil-capable");
 });
 
+test("web_fetch top-level allow/ask/deny precedence and strict research", () => {
+	const cfg = makeConfig({
+		allow: ["web_fetch(https://docs.example.com/*)"],
+		ask: ["web_fetch(https://docs.example.com/ask/*)"],
+		deny: ["web_fetch(https://docs.example.com/ask/secret)"],
+	});
+	// Precedence: deny > ask > allow.
+	assert.equal(decide(makePolicy({ config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "deny");
+	assert.equal(decide(makePolicy({ config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/other" }).action, "prompt");
+	assert.equal(decide(makePolicy({ config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "allow");
+	assert.equal(decide(makePolicy({ profile: "auto", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "allow");
+	assert.equal(decide(makePolicy({ profile: "auto", config: cfg }), { kind: "web-fetch", url: "https://other.example.com/" }).action, "classify");
+	// Strict research: allow rules are ignored, deny/ask still apply.
+	assert.equal(decide(makePolicy({ profile: "research", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "prompt");
+	assert.equal(decide(makePolicy({ profile: "research", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "deny");
+	// yolo honors deny/ask; unrestricted ignores all rules.
+	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "deny");
+	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/other" }).action, "prompt");
+	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "web-fetch", url: "https://other.example.com/" }).action, "allow");
+	assert.equal(decide(makePolicy({ profile: "unrestricted", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "allow");
+});
+
+test("MCP top-level allow/ask/deny precedence and strict research", () => {
+	const cfg = makeConfig({
+		allow: ["mcp__slack__post_message", "mcp(read_*)"],
+		ask: ["mcp__slack__post_ask", "mcp__readonly__ask"],
+		deny: ["mcp__slack__post_deny", "mcp(delete_*)"],
+	});
+	// remote-write MCP tool allowed by rule in default/allow-edits/auto/trusted.
+	for (const profile of ["default", "allow-edits", "auto", "trusted"] as const) {
+		assert.equal(decide(makePolicy({ profile, config: cfg }), { kind: "remote-write", tool: "mcp__slack__post_message", input: {} }).action, "allow", profile);
+		assert.equal(decide(makePolicy({ profile, config: cfg }), { kind: "remote-write", tool: "mcp", input: { tool: "read_issue" } }).action, "allow", profile);
+	}
+	// Strict research ignores allow rules for MCP (remote-write denies, remote-read allows).
+	assert.equal(decide(makePolicy({ profile: "research", config: cfg }), { kind: "remote-write", tool: "mcp__slack__post_message", input: {} }).action, "deny");
+	assert.equal(decide(makePolicy({ profile: "research", config: cfg }), { kind: "remote-read", tool: "mcp__slack__read_channel", input: {} }).action, "allow");
+	// deny and ask beat remote-read allow cell and yolo.
+	assert.equal(decide(makePolicy({ profile: "default", config: cfg }), { kind: "remote-read", tool: "mcp__readonly__ask", input: {} }).action, "prompt");
+	assert.equal(decide(makePolicy({ profile: "default", config: cfg }), { kind: "remote-read", tool: "mcp", input: { tool: "delete_item" } }).action, "deny");
+	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "remote-write", tool: "mcp__slack__post_deny", input: {} }).action, "deny");
+	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "remote-write", tool: "mcp__slack__post_ask", input: {} }).action, "prompt");
+	assert.equal(decide(makePolicy({ profile: "unrestricted", config: cfg }), { kind: "remote-write", tool: "mcp__slack__post_deny", input: {} }).action, "allow");
+});
+
 test("other remote reads are always allowed; remote writes follow their cell; meta always allowed", () => {
 	const writeExpected: Record<Profile, string> = {
 		research: "deny",

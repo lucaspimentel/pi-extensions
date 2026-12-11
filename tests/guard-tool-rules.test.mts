@@ -1,19 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeConfig } from "../extensions/guard/policy/config.ts";
-import { formatExactToolRule, parseToolRule, parseTopLevelRule, toolRuleMatches, parseRule, ruleMatches } from "../extensions/guard/policy/rules.ts";
+import { mergeConfig, saveToolRulesInTransaction, withGuardConfigTransaction } from "../extensions/guard/policy/config.ts";
+import { canonicalizeRuleString, formatExactToolRule, mcpRuleMatches, parseToolRule, parseTopLevelRule, toolRuleMatches, parseRule, ruleMatches, webFetchRuleMatches } from "../extensions/guard/policy/rules.ts";
 import { adaptStructuredCall, decideStructuredCall, executionIdentity, STRUCTURED_ADAPTERS, structuredEffectSafety, type StructuredCall } from "../extensions/guard/policy/structured.ts";
 import { decideHostShellCommand, type PolicyState } from "../extensions/guard/policy/decision.ts";
 import type { Profile } from "../extensions/guard/policy/profiles.ts";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
-test("top-level allow/ask/deny merge in scope order, route HostBash/Pwsh, and fail closed on malformed or legacy entries", () => {
+test("top-level allow/ask/deny merge in scope order, route canonical and legacy rules, and fail closed on malformed or retired entries", () => {
 	const result = mergeConfig(
 		{
-			allow: ["read(a)", null as any, "HostBash(git status *)", "Bash(git push *)", "git_write()"],
+			allow: ["read(a)", null as any, "bash(git status *)", "HostBash(git diff *)", "web_fetch(https://github.com/*)", "mcp__slack__*", "git_write()"],
 			deny: "bad" as any,
 		},
 		{
-			allow: ["read(a)", "Pwsh(Get-ChildItem)"],
+			allow: ["read(a)", "powershell(Get-ChildItem)", "mcp(read_*)"],
 			ask: ["write", "git_write(/[invalid/)"],
 		},
 		"/work",
@@ -27,13 +30,16 @@ test("top-level allow/ask/deny merge in scope order, route HostBash/Pwsh, and fa
 		ask: [{ tool: "write" }],
 	});
 	assert.deepEqual(result.hostBash, {
-		allow: ["HostBash(git status *)", "Pwsh(Get-ChildItem)"],
+		allow: ["bash(git status *)", "HostBash(git diff *)", "powershell(Get-ChildItem)"],
 		deny: [],
 		ask: [],
 	});
+	assert.equal(result.webFetchRules.allow.length, 1);
+	assert.equal(result.webFetchRules.allow[0].pattern, "https://github.com/*");
+	assert.equal(result.mcpRules.allow.length, 2);
 	assert.equal(result.toolRulesInvalid, true);
 	assert.ok(result.warnings.some((w) => w.includes("user allow[1]")));
-	assert.ok(result.warnings.some((w) => w.includes('use "HostBash(...)" instead of "Bash(...)"')));
+	assert.ok(result.warnings.some((w) => w.includes('"HostBash" is deprecated; use "bash"')));
 	assert.ok(result.warnings.some((w) => w.includes("empty pattern")));
 	assert.ok(result.warnings.some((w) => w.includes("user deny must be a list")));
 	assert.ok(result.warnings.some((w) => w.includes("project ask[1]") && w.includes("invalid regex")));
@@ -46,9 +52,48 @@ test("top-level allow/ask/deny merge in scope order, route HostBash/Pwsh, and fa
 	assert.ok(legacy.warnings.some((w) => w.includes('"toolRules" was removed')));
 });
 
-test("malformed top-level shell deny/ask fail closed for host shells without tripping toolRulesInvalid, and malformed shell allow leaves structured tools unaffected", () => {
-	const badShellDeny = mergeConfig({ deny: ["HostBash(/[/)", "HostBash("] }, {}, "/work");
+test("deprecated hostBash, webFetchAllow, and legacy prefixes emit non-blocking warnings and do not block saveToolRulesInTransaction", () => {
+	const merged = mergeConfig(
+		{
+			hostBash: { allow: ["HostBash(ls *)"] },
+			webFetchAllow: ["https://docs.example.com/*"],
+			allow: ["HostBash(git status)", "Pwsh(dir)", "WebFetch(https://a.example/*)", "Mcp(slack_*)"],
+		},
+		{},
+		"/work",
+	);
+	assert.equal(merged.hostShellRulesInvalid, false);
+	assert.equal(merged.webFetchRulesInvalid, false);
+	assert.equal(merged.mcpRulesInvalid, false);
+	assert.equal(merged.toolRulesInvalid, false);
+	assert.ok(merged.warnings.some((w) => w.includes('"hostBash" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('"webFetchAllow" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "HostBash" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "Pwsh" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "WebFetch" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "Mcp" is deprecated')));
+
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "guard-tx-dep-home-"));
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "guard-tx-dep-cwd-"));
+	try {
+		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+		fs.writeFileSync(path.join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["HostBash(ls *)"], hostBash: { allow: ["HostBash(pwd)"] } }), "utf8");
+		withGuardConfigTransaction(cwd, home, (tx) => {
+			saveToolRulesInTransaction(tx, "project", "allow", ["git_write(commit:/work)"], "git_write");
+		});
+		const saved = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "guard.local.json"), "utf8")) as { allow: string[] };
+		assert.deepEqual(saved.allow, ["HostBash(ls *)", "git_write(commit:/work)"]);
+	} finally {
+		fs.rmSync(home, { recursive: true, force: true });
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("malformed top-level shell, web_fetch, and MCP deny/ask fail closed per domain without tripping unrelated domains", () => {
+	const badShellDeny = mergeConfig({ deny: ["bash(/[/)", "HostBash("] }, {}, "/work");
 	assert.equal(badShellDeny.hostShellRulesInvalid, true);
+	assert.equal(badShellDeny.webFetchRulesInvalid, false);
+	assert.equal(badShellDeny.mcpRulesInvalid, false);
 	assert.equal(badShellDeny.toolRulesInvalid, false);
 	const shellDecision = decideHostShellCommand(
 		{ kind: "host-shell", shell: "host-bash", command: "ls" },
@@ -58,25 +103,66 @@ test("malformed top-level shell deny/ask fail closed for host shells without tri
 	assert.equal(shellDecision.action, "deny");
 	assert.match(shellDecision.reason, /invalid host-shell rule configuration/);
 
-	const badShellAsk = mergeConfig({ ask: ["Pwsh(/[/)"] }, {}, "/work");
+	const badShellAsk = mergeConfig({ ask: ["powershell(/[/)"] }, {}, "/work");
 	assert.equal(badShellAsk.hostShellRulesInvalid, true);
 	assert.equal(badShellAsk.toolRulesInvalid, false);
 
-	const badShellAllow = mergeConfig({ allow: ["HostBash(/[/)"] }, {}, "/work");
+	const badShellAllow = mergeConfig({ allow: ["bash(/[/)"] }, {}, "/work");
 	assert.equal(badShellAllow.hostShellRulesInvalid, false);
 	assert.equal(badShellAllow.toolRulesInvalid, false);
 
+	const badWebDeny = mergeConfig({ deny: ["web_fetch(/[/)"] }, {}, "/work");
+	assert.equal(badWebDeny.webFetchRulesInvalid, true);
+	assert.equal(badWebDeny.hostShellRulesInvalid, false);
+	assert.equal(badWebDeny.mcpRulesInvalid, false);
+	assert.equal(badWebDeny.toolRulesInvalid, false);
+
+	const badMcpAsk = mergeConfig({ ask: ["mcp(/[/)"] }, {}, "/work");
+	assert.equal(badMcpAsk.mcpRulesInvalid, true);
+	assert.equal(badMcpAsk.hostShellRulesInvalid, false);
+	assert.equal(badMcpAsk.webFetchRulesInvalid, false);
+	assert.equal(badMcpAsk.toolRulesInvalid, false);
+
 	const badStructured = mergeConfig({ allow: ["git_write(/[/)"] }, {}, "/work");
 	assert.equal(badStructured.hostShellRulesInvalid, false);
+	assert.equal(badStructured.webFetchRulesInvalid, false);
+	assert.equal(badStructured.mcpRulesInvalid, false);
 	assert.equal(badStructured.toolRulesInvalid, true);
 });
 
-test("top-level string rules validate strictly and distinguish bare, exact, glob, and regex forms", () => {
-	for (const invalid of [null, [], {}, "", "   ", "a()", "a(", "a(x) trailing", "a b(x)", "Bash(ls)", "a(/[bad/)", "HostBash(/[bad/)"]) {
+test("top-level string rules validate strictly and distinguish canonical, legacy, bare, exact, glob, and regex forms", () => {
+	for (const invalid of [null, [], {}, "", "   ", "a()", "bash()", "powershell()", "web_fetch()", "mcp()", "mcp__foo()", "mcp__foo bar", "a(", "a(x) trailing", "a b(x)", "a(/[bad/)", "bash(/[bad/)", "web_fetch(/[bad/)", "mcp(/[bad/)"]) {
 		assert.equal(parseTopLevelRule(invalid).ok, false, `expected invalid: ${JSON.stringify(invalid)}`);
 	}
+	assert.equal(parseToolRule("bash(ls)"), null);
 	assert.equal(parseToolRule("HostBash(ls)"), null);
-	assert.equal(parseToolRule("Pwsh(dir)"), null);
+	assert.equal(parseToolRule("powershell(dir)"), null);
+	assert.equal(parseToolRule("web_fetch(https://example.com/*)"), null);
+	assert.equal(parseToolRule("mcp__slack__*"), null);
+	assert.equal(parseToolRule("mcp(read_*)"), null);
+
+	const wf = parseTopLevelRule("web_fetch(https://docs.example.com/*)");
+	assert.ok(wf.ok && wf.kind === "web-fetch" && !wf.deprecated);
+	assert.equal(webFetchRuleMatches(wf.rule, "https://docs.example.com/a/b"), true);
+	assert.equal(webFetchRuleMatches(wf.rule, "https://evil.example.com/"), false);
+
+	const mcpBare = parseTopLevelRule("mcp__slack__*");
+	assert.ok(mcpBare.ok && mcpBare.kind === "mcp" && !mcpBare.deprecated);
+	assert.equal(mcpRuleMatches(mcpBare.rule, "mcp__slack__read_channel", {}), true);
+	assert.equal(mcpRuleMatches(mcpBare.rule, "mcp", { server: "slack", tool: "read_channel" }), true);
+	assert.equal(mcpRuleMatches(mcpBare.rule, "mcp__github__get_issue", {}), false);
+
+	const mcpProxy = parseTopLevelRule("mcp(read_*)");
+	assert.ok(mcpProxy.ok && mcpProxy.kind === "mcp" && !mcpProxy.deprecated);
+	assert.equal(mcpRuleMatches(mcpProxy.rule, "mcp", { tool: "read_file" }), true);
+	assert.equal(mcpRuleMatches(mcpProxy.rule, "mcp", { tool: "write_file" }), false);
+
+	assert.equal(canonicalizeRuleString("HostBash(git *)").canonical, "bash(git *)");
+	assert.equal(canonicalizeRuleString("Bash(git *)").canonical, "bash(git *)");
+	assert.equal(canonicalizeRuleString("Pwsh(dir)").canonical, "powershell(dir)");
+	assert.equal(canonicalizeRuleString("WebFetch(https://x/*)").canonical, "web_fetch(https://x/*)");
+	assert.equal(canonicalizeRuleString("Mcp(slack_*)").canonical, "mcp(slack_*)");
+	assert.equal(canonicalizeRuleString("bash(git *)").changed, false);
 
 	const all = parseToolRule("a")!;
 	assert.equal(toolRuleMatches(all, "a"), true);

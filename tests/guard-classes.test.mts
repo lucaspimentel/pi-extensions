@@ -310,14 +310,14 @@ test("isToolClass validates class names", () => {
 
 // ── suggestRule ───────────────────────────────────────────────────────────────
 
-test("suggestRule: host shell suggests glob commands, never prefixes", () => {
+test("suggestRule: host shell suggests canonical commands, never prefixes", () => {
 	const policy = makePolicy();
 	const two = suggestRule({ kind: "host-shell", shell: "host-bash", command: "cargo test --release foo" }, policy);
-	assert.deepEqual(two, { allow: ["HostBash(cargo test --release foo)"] });
+	assert.deepEqual(two, { allow: ["bash(cargo test --release foo)"] });
 	const one = suggestRule({ kind: "host-shell", shell: "host-bash", command: "make" }, policy);
-	assert.deepEqual(one, { allow: ["HostBash(make)"] });
+	assert.deepEqual(one, { allow: ["bash(make)"] });
 	const pwsh = suggestRule({ kind: "host-shell", shell: "pwsh", command: "Get-Content x.txt" }, policy);
-	assert.deepEqual(pwsh, { allow: ["Pwsh(Get-Content x.txt)"] });
+	assert.deepEqual(pwsh, { allow: ["powershell(Get-Content x.txt)"] });
 	assert.equal(suggestRule({ kind: "host-shell", shell: "host-bash", command: "" }, policy), null);
 	assert.equal(suggestRule({ kind: "host-shell", shell: "host-bash", command: "echo a\necho b" }, policy), null);
 });
@@ -327,12 +327,12 @@ test("wildcard host suggestions match exactly and do not grow prefixes", () => {
 	const policy = makePolicy();
 	const patch = effectiveAllowSuggestion({ kind: "host-shell", shell: "host-bash", command }, policy);
 	assert.ok(patch);
-	assert.ok(patch.allow![0].startsWith("HostBash(/^"), "wildcards use an exact regex");
+	assert.ok(patch.allow![0].startsWith("bash(/^"), "wildcards use an exact regex");
 	const parsed = parseRule(patch.allow![0])!;
-	assert.equal(ruleMatches(parsed, "HostBash", { command }, policy.cwd), true);
-	assert.equal(ruleMatches(parsed, "HostBash", { command: command + " extra" }, policy.cwd), false, "the glob stays anchored");
-	assert.equal(ruleMatches(parsed, "HostBash", { command: command.replace("*?", "AB") }, policy.cwd), false);
-	const config = mergeConfig({ hostBash: { deny: ["HostBash(echo *)"] } }, patch, policy.cwd);
+	assert.equal(ruleMatches(parsed, "bash", { command }, policy.cwd), true);
+	assert.equal(ruleMatches(parsed, "bash", { command: command + " extra" }, policy.cwd), false, "the glob stays anchored");
+	assert.equal(ruleMatches(parsed, "bash", { command: command.replace("*?", "AB") }, policy.cwd), false);
+	const config = mergeConfig({ deny: ["bash(echo *)"] }, patch, policy.cwd);
 	assert.equal(decide({ ...policy, config }, { kind: "host-shell", shell: "host-bash", command }).action, "deny");
 	assert.equal(effectiveAllowSuggestion({ kind: "host-shell", shell: "host-bash", command }, { ...policy, config }), null);
 });
@@ -363,10 +363,14 @@ test("save unions dedupe duplicate existing lists without negative addition coun
 	assert.deepEqual(loadProjectConfigRaw(cwd).readRoots, ["/r"]);
 });
 
-test("suggestRule: web_fetch suggests an https host glob", () => {
+test("suggestRule: web_fetch suggests a canonical web_fetch host glob", () => {
 	assert.deepEqual(
 		suggestRule({ kind: "web-fetch", url: "https://docs.datadoghq.com/api/?q=1" }, makePolicy()),
-		{ webFetchAllow: ["https://docs.datadoghq.com/*"] },
+		{ allow: ["web_fetch(https://docs.datadoghq.com/*)"] },
+	);
+	assert.deepEqual(
+		suggestRule({ kind: "web-fetch", url: "http://internal.example:8080/x" }, makePolicy()),
+		{ allow: ["web_fetch(http://internal.example:8080/*)"] },
 	);
 	assert.equal(suggestRule({ kind: "web-fetch", url: "not a url" }, makePolicy()), null);
 });
@@ -389,10 +393,18 @@ test("suggestRule: outside-root read suggests the covering directory; outside-ro
 	assert.equal(readGrantSuggestion("relative/file.txt", cwd), normalizedCwd, "relative paths resolve against cwd");
 });
 
-test("suggestRemoteReadRule only fires on prompts on read-classified calls", () => {
+test("suggestRemoteReadRule returns canonical allow rules for MCP and toolClasses for other remote calls", () => {
 	assert.deepEqual(
 		suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "prompt"),
-		{ toolClasses: { mcp__atlassian__getIssue: "remote-read" } },
+		{ allow: ["mcp__atlassian__getIssue"] },
+	);
+	assert.deepEqual(
+		suggestRemoteReadRule("mcp", { server: "slack", tool: "read_channel" }, "prompt"),
+		{ allow: ["mcp__slack__read_channel"] },
+	);
+	assert.deepEqual(
+		suggestRemoteReadRule("pup_custom", {}, "prompt"),
+		{ toolClasses: { pup_custom: "remote-read" } },
 	);
 	assert.equal(suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "allow"), null);
 	assert.equal(suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "deny"), null);

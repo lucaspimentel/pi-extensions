@@ -17,13 +17,17 @@ import {
 	globAllowRule,
 	exactDenyRule,
 	notExactShellRules,
+	parseMcpRuleLines,
 	parseReadRootInput,
 	parseShellRuleLine,
 	parseShellRuleLines,
+	parseWebFetchRuleLines,
 	planAllowSave as planAllowSavePolicy,
 	planDenyRules,
+	validateMcpSave,
 	validateShellAllowSave as validateShellAllowSavePolicy,
 	validateShellSave as validateShellSavePolicy,
+	validateWebFetchSave,
 } from "../extensions/guard/policy/save.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 import { compilePattern, parseRule } from "../extensions/guard/policy/rules.ts";
@@ -63,10 +67,10 @@ function planAllowSave(call: Extract<GuardCall, { kind: "host-shell" }>, policy:
 
 // ── Rule line parsing ───────────────────────────────────────────────────────
 
-test("rule lines parse with the existing grammar and dedupe", () => {
-	const parsed = parseShellRuleLines("HostBash(/^echo hi$/)\n  HostBash(/^echo hi$/)  \nHostBash(git *)", "host-bash");
+test("rule lines parse with the canonical grammar and dedupe", () => {
+	const parsed = parseShellRuleLines("bash(/^echo hi$/)\n  bash(/^echo hi$/)  \nbash(git *)", "host-bash");
 	assert.ok(parsed.ok);
-	assert.deepEqual(parsed.rules, ["HostBash(/^echo hi$/)", "HostBash(git *)"]);
+	assert.deepEqual(parsed.rules, ["bash(/^echo hi$/)", "bash(git *)"]);
 });
 
 test("empty editor text is a validation error, not a cancellation", () => {
@@ -75,17 +79,20 @@ test("empty editor text is a validation error, not a cancellation", () => {
 	assert.match(parsed.error, /no rules entered/);
 });
 
-test("wrong shell namespace is rejected", () => {
-	const pwsh = parseShellRuleLine("Pwsh(/^Get-ChildItem$/)", "host-bash");
+test("wrong shell namespace and legacy prefixes are rejected in save editor", () => {
+	const pwsh = parseShellRuleLine("powershell(/^Get-ChildItem$/)", "host-bash");
 	assert.equal(pwsh.ok, false);
-	assert.match(pwsh.error, /must be HostBash/);
-	const bash = parseShellRuleLine("HostBash(/^ls$/)", "pwsh");
+	assert.match(pwsh.error, /must be bash/);
+	const bash = parseShellRuleLine("bash(/^ls$/)", "pwsh");
 	assert.equal(bash.ok, false);
-	assert.match(bash.error, /must be Pwsh/);
+	assert.match(bash.error, /must be powershell/);
+	const legacy = parseShellRuleLine("HostBash(git *)", "host-bash");
+	assert.equal(legacy.ok, false);
+	assert.match(legacy.error, /must be bash/);
 });
 
 test("uncompilable regex and non-rule text are rejected with line numbers", () => {
-	const bad = parseShellRuleLines("HostBash(/([)/)\nnot a rule\nBash(/^ls$/)", "host-bash");
+	const bad = parseShellRuleLines("bash(/([)/)\nnot a rule\nHostBash(/^ls$/)", "host-bash");
 	assert.equal(bad.ok, false);
 	assert.match(bad.error, /line 1/);
 	assert.match(bad.error, /line 2/);
@@ -93,9 +100,9 @@ test("uncompilable regex and non-rule text are rejected with line numbers", () =
 });
 
 test("tool-wide broadening (bare tool rule) parses and is reviewed via preview", () => {
-	const parsed = parseShellRuleLines("HostBash", "host-bash");
+	const parsed = parseShellRuleLines("bash", "host-bash");
 	assert.ok(parsed.ok);
-	assert.deepEqual(parsed.rules, ["HostBash"]);
+	assert.deepEqual(parsed.rules, ["bash"]);
 });
 
 // ── Complete-call hypothetical validation ───────────────────────────────────
@@ -146,7 +153,7 @@ test("a reliable breakdown plans per-step rules, even for a single-command promp
 	assert.ok(plan);
 	assert.equal(plan.kind, "per-step");
 	assert.ok(plan.kind === "per-step");
-	assert.deepEqual(plan.perStep, [{ occurrenceId: 0, rule: "HostBash(curl https://example.com)" }]);
+	assert.deepEqual(plan.perStep, [{ occurrenceId: 0, rule: "bash(curl https://example.com)" }]);
 });
 
 test("an unavailable breakdown (pwsh) keeps the whole-call suggestion when it provably works", () => {
@@ -158,7 +165,7 @@ test("an unavailable breakdown (pwsh) keeps the whole-call suggestion when it pr
 	assert.ok(plan);
 	assert.equal(plan.kind, "whole-call");
 	assert.ok(plan.kind === "whole-call");
-	assert.deepEqual(plan.rules, ["Pwsh(Get-ChildItem)"]);
+	assert.deepEqual(plan.rules, ["powershell(Get-ChildItem)"]);
 });
 
 test("a host-bash command with an incomplete analysis cannot be allow-saved", () => {
@@ -180,7 +187,7 @@ test("a whole-call suggestion for a compound command is retired on a reliable br
 	assert.equal(plan.kind, "per-step");
 	if (plan.kind !== "per-step") return;
 	// Only the step lacking effective permission gets a rule; echo a is tier-allowed.
-	assert.deepEqual(plan.perStep, [{ occurrenceId: 1, rule: "HostBash(curl https://example.com)" }]);
+	assert.deepEqual(plan.perStep, [{ occurrenceId: 1, rule: "bash(curl https://example.com)" }]);
 	// The full prefill validates per-step over all prompting occurrence IDs.
 	assert.deepEqual(validateShellAllowSave(call, policy, plan.perStep.map((entry) => entry.rule), plan.perStep.map((entry) => entry.occurrenceId)), { ok: true });
 });
@@ -217,7 +224,7 @@ test("redirect steps produce redirect-aware (verbatim) per-step rules that valid
 	assert.ok(plan);
 	assert.equal(plan.kind, "per-step");
 	if (plan.kind !== "per-step") return;
-	assert.deepEqual(plan.perStep, [{ occurrenceId: 0, rule: "HostBash(echo hi > /tmp/out.txt)" }]);
+	assert.deepEqual(plan.perStep, [{ occurrenceId: 0, rule: "bash(echo hi > /tmp/out.txt)" }]);
 	assert.ok(plan.perStep[0].rule.includes(">"), "the pattern contains '>' so it is redirect-aware");
 	assert.deepEqual(validateShellAllowSave(call, policy, plan.perStep.map((entry) => entry.rule), plan.perStep.map((entry) => entry.occurrenceId)), { ok: true });
 });
@@ -349,11 +356,11 @@ test("read-root input rejects multiple lines and multiple tokens", () => {
 });
 
 test("ordinary Bash and PowerShell prefills stay unchanged; deny prefills are exact", () => {
-	assert.equal(globAllowRule("host-bash", "echo a.b(c)"), "HostBash(echo a.b(c))");
-	assert.equal(globAllowRule("pwsh", "Get-Child*"), "Pwsh(Get-Child*)");
-	assert.equal(globAllowRule("pwsh", "/tmp/"), "Pwsh(/tmp/)");
-	assert.equal(globAllowRule("pwsh", "@guard:exp:2a"), "Pwsh(@guard:exp:2a)");
-	assert.equal(exactDenyRule("pwsh", "Get-Child*"), "Pwsh(/^Get-Child\\*$/)");
+	assert.equal(globAllowRule("host-bash", "echo a.b(c)"), "bash(echo a.b(c))");
+	assert.equal(globAllowRule("pwsh", "Get-Child*"), "powershell(Get-Child*)");
+	assert.equal(globAllowRule("pwsh", "/tmp/"), "powershell(/tmp/)");
+	assert.equal(globAllowRule("pwsh", "@guard:exp:2a"), "powershell(@guard:exp:2a)");
+	assert.equal(exactDenyRule("pwsh", "Get-Child*"), "powershell(/^Get-Child\\*$/)");
 });
 
 test("Bash allow prefills are anchored exact for wildcard, regex-shaped, and expansion-marker subjects", () => {
@@ -414,7 +421,7 @@ test("tilde commands save a readable rule that round-trips through compile and m
 	// A readable tilde rule never reaches the quoted/escaped literal spelling.
 	const tilde = shellCall("cd ~/x");
 	const tildeRule = suggestRule(tilde, policy, analysisForSync(tilde))!.allow![0];
-	assert.equal(tildeRule, "HostBash(cd ~/x)");
+	assert.equal(tildeRule, "bash(cd ~/x)");
 	for (const literal of ["cd '~/x'", String.raw`cd \~/x`]) {
 		const literalCall = shellCall(literal);
 		assert.equal(explainHostShellCommandPolicy(literalCall, allowed(tildeRule), analysisForSync(literalCall)).decision.action, "prompt", literal);
@@ -469,11 +476,11 @@ test("an intentional broad regex is still accepted and flagged as advisory", () 
 	const call = shellCall("/tmp/");
 	// User-edited broad regexes retain their existing semantics and warning.
 	assert.equal(compilePattern("/tmp/").test("rm -rf /var/tmp"), true);
-	assert.deepEqual(validateShellAllowSave(call, policy, ["HostBash(/tmp/)"], [0]), { ok: true });
-	assert.deepEqual(notExactShellRules("HostBash(/tmp/)", ["/tmp/"]), ["HostBash(/tmp/)"]);
-	const bad = parseShellRuleLines("HostBash(/(/)", "host-bash");
+	assert.deepEqual(validateShellAllowSave(call, policy, ["bash(/tmp/)"], [0]), { ok: true });
+	assert.deepEqual(notExactShellRules("bash(/tmp/)", ["/tmp/"]), ["bash(/tmp/)"]);
+	const bad = parseShellRuleLines("bash(/(/)", "host-bash");
 	assert.equal(bad.ok, false);
-	if (!bad.ok) assert.match(bad.error, /does not compile/);
+	if (!bad.ok) assert.match(bad.error, /invalid regex/);
 });
 
 test("redirect steps keep the allow-subject versus deny-subject distinction", () => {
@@ -487,7 +494,7 @@ test("redirect steps keep the allow-subject versus deny-subject distinction", ()
 	const curlStep = explanation.steps.find((step) => step.subject?.startsWith("curl "))!;
 	// A harmless trailing redirect is stripped from the allow subject but kept
 	// in the deny subject.
-	assert.equal(plan.perStep[0].rule, "HostBash(curl https://example.com)");
+	assert.equal(plan.perStep[0].rule, "bash(curl https://example.com)");
 	assert.equal(globAllowRule("host-bash", curlStep.allowSubject), plan.perStep[0].rule);
 	assert.deepEqual(planDenyRules(call, explanation, [curlStep.occurrenceId]), [exactDenyRule("host-bash", "curl https://example.com 2>& 1")]);
 	assert.deepEqual(validateShellAllowSave(call, policy, plan.perStep.map((entry) => entry.rule), plan.perStep.map((entry) => entry.occurrenceId)), { ok: true });
@@ -507,6 +514,32 @@ test("an expansion-bearing step receives no allow plan or suggestion", () => {
 	// Even a hand-built anchored marker rule cannot pass validation: the
 	// merged policy still prompts on the expansion-bearing step.
 	assert.notEqual(validateShellAllowSavePolicy(call, policy, [exactDenyRule("host-bash", subject)], [0], analysis).ok, true);
+});
+
+test("web_fetch and MCP save parsers/validators enforce canonical syntax and strict research", () => {
+	const wfOk = parseWebFetchRuleLines("web_fetch(https://docs.example.com/*)\nweb_fetch(https://docs.example.com/*)");
+	assert.ok(wfOk.ok);
+	assert.deepEqual(wfOk.rules, ["web_fetch(https://docs.example.com/*)"]);
+	assert.equal(parseWebFetchRuleLines("WebFetch(https://docs.example.com/*)").ok, false);
+	assert.equal(parseWebFetchRuleLines("bash(ls)").ok, false);
+
+	const mcpOk = parseMcpRuleLines("mcp__slack__*\nmcp(read_*)");
+	assert.ok(mcpOk.ok);
+	assert.deepEqual(mcpOk.rules, ["mcp__slack__*", "mcp(read_*)"]);
+	assert.equal(parseMcpRuleLines("Mcp(slack_*)").ok, false);
+	assert.equal(parseMcpRuleLines("web_fetch(https://a.com/*)").ok, false);
+
+	const wfCall: GuardCall = { kind: "web-fetch", url: "https://docs.example.com/a" };
+	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
+	assert.equal(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://other.example.com/*)"]).ok, false);
+	assert.equal(validateWebFetchSave(wfCall, makePolicy({ profile: "research" }), "allow", ["web_fetch(https://docs.example.com/*)"]).ok, false);
+	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy({ profile: "research" }), "deny", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
+
+	const mcpCall: GuardCall = { kind: "remote-write", tool: "mcp__slack__post_message", input: { channel: "C1" } };
+	assert.deepEqual(validateMcpSave(mcpCall, makePolicy(), "allow", ["mcp__slack__*"]), { ok: true });
+	assert.equal(validateMcpSave(mcpCall, makePolicy(), "allow", ["mcp__github__*"]).ok, false);
+	assert.equal(validateMcpSave(mcpCall, makePolicy({ profile: "research" }), "allow", ["mcp__slack__*"]).ok, false);
+	assert.deepEqual(validateMcpSave(mcpCall, makePolicy({ profile: "research" }), "deny", ["mcp__slack__post_message"]), { ok: true });
 });
 
 // ── Edited read-root validation (runtime.ts, real filesystem) ────────────────

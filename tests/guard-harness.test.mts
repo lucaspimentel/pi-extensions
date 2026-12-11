@@ -32,6 +32,7 @@ interface Harness {
 	tools: Array<{ name: string; annotations?: Record<string, boolean> }>;
 	registeredTools: Map<string, { execute: (...args: any[]) => Promise<any>; annotations?: Record<string, boolean | undefined>; description?: string; promptSnippet?: string; promptGuidelines?: readonly string[]; prepareLoadout?: (loadout?: HarnessLoadout) => { descriptions?: Record<string, string> } | undefined }>;
 	steering: Array<{ text: string; deliverAs?: string }>;
+	entries: Array<{ customType: string; data: unknown }>;
 }
 
 /** The structural loadout a request hands the guard loadout hook. */
@@ -52,6 +53,7 @@ function makeHarness(tools: Harness["tools"] = []): Harness {
 		tools,
 		registeredTools: new Map(),
 		steering: [],
+		entries: [],
 	};
 	const api = {
 		on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
@@ -68,7 +70,7 @@ function makeHarness(tools: Harness["tools"] = []): Harness {
 		},
 		registerFlag: () => {},
 		// Mirrors the real API: guard records its prompts and refusals as custom entries.
-		appendEntry: () => {},
+		appendEntry: (customType: string, data: unknown) => { h.entries.push({ customType, data }); },
 		sendUserMessage: (text: string, options?: { deliverAs?: string }) => { h.steering.push({ text, deliverAs: options?.deliverAs }); },
 		getCommands: () => h.commands,
 		getActiveTools: () => h.tools.map((t) => t.name),
@@ -450,7 +452,7 @@ test("harness: /guard migrate dry writes nothing", async () => {
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("migrate dry", ctx);
 		assert.ok(h.notifications.some((n) => /migrate \(dry\)/.test(n)));
-		assert.ok(h.notifications.some((n) => /HostBash\(dotnet build \*\)/.test(n)), "the report shows the converted rule");
+		assert.ok(h.notifications.some((n) => /bash\(dotnet build \*\)/.test(n)), "the report shows the converted rule");
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "dry writes nothing");
 		assert.equal(fs.existsSync(userConfigPath(process.env.HOME as string)), false, "dry writes nothing to the user scope");
 	});
@@ -475,10 +477,12 @@ test("harness: /guard migrate with a confirm choice writes both scopes idempoten
 		};
 		await h.commandHandlers.get("guard")!("migrate", ctx);
 		ctx.ui.select = async () => "Write";
-		const projectCfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.deepEqual(projectCfg.hostBash?.allow, ["HostBash(dotnet build *)"], "project scope written");
-		const userCfg = JSON.parse(fs.readFileSync(userConfigPath(home), "utf8")) as { hostBash?: { allow?: string[] }; readRoots?: string[] };
-		assert.deepEqual(userCfg.hostBash?.allow, ["HostBash(git status*)"], "user scope written");
+		const projectCfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[]; hostBash?: unknown };
+		assert.deepEqual(projectCfg.allow, ["bash(dotnet build *)"], "project scope written to top-level allow");
+		assert.equal(projectCfg.hostBash, undefined);
+		const userCfg = JSON.parse(fs.readFileSync(userConfigPath(home), "utf8")) as { allow?: string[]; readRoots?: string[]; hostBash?: unknown };
+		assert.deepEqual(userCfg.allow, ["bash(git status*)"], "user scope written to top-level allow");
+		assert.equal(userCfg.hostBash, undefined);
 		assert.deepEqual(userCfg.readRoots, ["/tmp/docs"], "readAllowPaths became readRoots");
 		assert.ok(h.notifications.some((n) => /wrote \d+ new entr/.test(n)));
 		assert.ok(h.notifications.some((n) => /union with dedupe/.test(n)));
@@ -541,10 +545,10 @@ test("harness: /guard list and reload report the effective policy", async () => 
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("reload", ctx);
 		assert.ok(h.notifications.some((n) => /config reloaded/.test(n)));
-		// help mentions the observe-only coexistence note.
+		// help mentions enforcement and observe-only boundaries.
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("help", ctx);
-		assert.match(h.notifications.join("\n"), /ENFORCES bash and write\/edit; other non-owned tools remain observe-only/);
+		assert.match(h.notifications.join("\n"), /ENFORCES bash, write\/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools remain observe-only/);
 		assert.match(h.notifications.join("\n"), /unrestricted is command-only/);
 		assert.doesNotMatch(h.notifications.join("\n"), /\/guard ack/);
 	});
@@ -569,7 +573,7 @@ test("the registered bash tool has the host-shell snippet, the routing guideline
 		const cwd = makeTempDir("guard-loadout-");
 		const ctx = harnessCtx(h, cwd);
 		const bash = h.registeredTools.get("bash")!;
-		assert.equal(bash.promptSnippet, "Run a shell command on the host (gated by guard's HostBash rules and profile)");
+		assert.equal(bash.promptSnippet, "Run a shell command on the host (gated by guard's bash rules and profile)");
 		const guidelines = bash.promptGuidelines ?? [];
 		assert.equal(guidelines.length, 1);
 		assert.match(guidelines[0], /dedicated read tools, not the shell/, "the read-tool routing bullet");
@@ -580,7 +584,7 @@ test("the registered bash tool has the host-shell snippet, the routing guideline
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
 		const live = bash.prepareLoadout!().descriptions!;
 		assert.deepEqual(Object.keys(live), ["bash"]);
-		assert.match(live.bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved HostBash rules/);
+		assert.match(live.bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved bash rules/);
 		// The no-argument hook still carries no read-tool clause.
 		assert.doesNotMatch(live.bash, /gh_read|git_read/);
 		// Loadout threading: a request that declares the read tools and codemode gets the fan-out clause.
@@ -598,7 +602,7 @@ test("the registered bash tool has the host-shell snippet, the routing guideline
 		await guardCmd("profile trusted", ctx);
 		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR/);
 		await guardCmd("profile allow-edits", ctx);
-		assert.match(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved HostBash rules/);
+		assert.match(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved bash rules/);
 		await guardCmd("profile research", ctx);
 		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR/);
 
@@ -660,14 +664,14 @@ test("explicit asks offer once/deny only; fallback saves exact effective rules",
 		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview"]);
 		assert.doesNotMatch(overlays[0].text, /Save allow for/, "explicit ask never offers allow saves");
 		assert.match(overlays[3].text, /Confirm deny save \(project\)/);
-		assert.deepEqual(JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")).deny, ["HostBash(/^echo asked$/)"]);
+		assert.deepEqual(JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")).deny, ["bash(/^echo asked$/)"]);
 		const saveOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save allow for project"
 		const result = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx);
 		assert.equal(saveOverlays[0].kind, "selector");
 		assert.equal(result.structuredContent.exit_code, 0);
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8"));
 		assert.deepEqual(saved.hostBash.ask, ["HostBash(echo asked)"]);
-		assert.deepEqual(saved.allow, ["HostBash(touch guard-harness-probe)"]);
+		assert.deepEqual(saved.allow, ["bash(touch guard-harness-probe)"]);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -925,7 +929,7 @@ test("per-step allow save: partial commit re-prompts with the saved step allowed
 		assert.match(overlays[1].text, /Select the steps to allow \(project\)/, "the picker opened over the breakdown steps");
 		assert.match(overlays[1].text, /◉ touch guard-harness-probe/, "prompting steps start preselected");
 		const saved = savedRules(cwd);
-		assert.deepEqual(saved, ["HostBash(touch guard-harness-probe-2)"], "exactly the selected step's rule was saved");
+		assert.deepEqual(saved, ["bash(touch guard-harness-probe-2)"], "exactly the selected step's rule was saved");
 		// The fresh dialog recomputes the breakdown: the saved step is allowed context.
 		assert.ok(overlays[4].text.includes("[✓] touch guard-harness-probe-2"), "the saved step now shows as allowed", overlays[4].text);
 		assert.ok(overlays[4].text.includes("» [?] touch guard-harness-probe"), "the unselected step still prompts");
@@ -948,7 +952,7 @@ test("per-step allow save: full coverage commits once, executes, and omits the s
 		const result = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the call executed without a further prompt");
 		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "editor", "preview"], "a single prompting step skips the picker and no second dialog opens");
-		assert.deepEqual(savedRules(cwd), ["HostBash(touch guard-harness-probe)"]);
+		assert.deepEqual(savedRules(cwd), ["bash(touch guard-harness-probe)"]);
 		const saveNotices = h.notifications.filter((n) => /saved \d+ allow rule/.test(n));
 		assert.equal(saveNotices.length, 1);
 		assert.doesNotMatch(saveNotices[0], /still prompt/);
@@ -1014,7 +1018,7 @@ test("per-step allow save: cancellation after the commit keeps the rule but neve
 			/abort|cancel|expired/,
 		);
 		assert.ok(overlays.length >= 5, "the fresh dialog opened before the cancellation");
-		assert.deepEqual(savedRules(cwd), ["HostBash(touch guard-harness-probe-2)"], "the committed rule persists");
+		assert.deepEqual(savedRules(cwd), ["bash(touch guard-harness-probe-2)"], "the committed rule persists");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -1045,7 +1049,7 @@ test("per-step allow save: an external policy change between iterations expires 
 			/expired|research/,
 		);
 		assert.equal(secondSelector, true, "the fresh dialog opened before the external change");
-		assert.deepEqual(savedRules(cwd), ["HostBash(touch guard-harness-probe-2)"], "the first save persists");
+		assert.deepEqual(savedRules(cwd), ["bash(touch guard-harness-probe-2)"], "the first save persists");
 		assert.equal(overlays.filter((o) => o.kind === "preview").length, 1, "no further save was committed");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -1075,7 +1079,7 @@ test("initial selector esc denies without saving or executing; deny saves now an
 			assert.match(denyNotices[0], /saved 1 deny rule\(s\) for project \(/);
 			assert.doesNotMatch(denyNotices[0], /still prompt/);
 			const cfg = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { deny?: string[] };
-			assert.deepEqual(cfg.deny, ["HostBash(/^touch guard-harness-probe$/)"]);
+			assert.deepEqual(cfg.deny, ["bash(/^touch guard-harness-probe$/)"]);
 		}
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -1112,7 +1116,7 @@ test("session allow grants memory-only rules, runs matching commands without a d
 		const list = h.notifications.join("\n");
 		assert.match(list, /persistent host-shell rules: 0 deny, 0 ask, 0 allow/, "persistent rules stay zero");
 		assert.ok(list.includes(`session host-shell grants (this session only, never written to config): 1 allow @ ${cwd}`));
-		assert.match(list, /session rules in force here: HostBash\(touch guard-harness-probe\)/);
+		assert.match(list, /session rules in force here: bash\(touch guard-harness-probe\)/);
 		// Child isolation: the subagent handshake still carries the profile only, never
 		// the parent's session grants.
 		h.emitted.length = 0;
@@ -1222,7 +1226,7 @@ test("session rules never leak into a persistent save", async () => {
 		installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save allow for project"
 		await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-session-probe-two" }, undefined, undefined, ctx);
 		const saved = savedRules(cwd);
-		assert.deepEqual(saved, ["HostBash(touch guard-session-probe-two)"], "only the reviewed persistent rule was written");
+		assert.deepEqual(saved, ["bash(touch guard-session-probe-two)"], "only the reviewed persistent rule was written");
 		assert.ok(!saved.some((rule) => rule.includes("guard-session-probe-one")), "the session rule is absent from disk");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -1303,7 +1307,7 @@ test("aborting a session grant after its commit keeps the rules but never execut
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "nothing was written to disk");
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /session rules in force here: HostBash\(touch guard-harness-probe-2\)/, "the partial grant persists for the session");
+		assert.match(h.notifications.join("\n"), /session rules in force here: bash\(touch guard-harness-probe-2\)/, "the partial grant persists for the session");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -1329,10 +1333,125 @@ test("session allow: a partial grant re-prompts and the second dialog completes 
 		// Exactly the selected step's rule was granted, and it applies on its own.
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /session rules in force here: HostBash\(touch guard-harness-probe-2\)/);
+		assert.match(h.notifications.join("\n"), /session rules in force here: bash\(touch guard-harness-probe-2\)/);
 		const standalone = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe-2" }, undefined, undefined, ctx);
 		assert.equal(standalone.structuredContent.exit_code, 0, "the granted step runs on its own");
 		assert.equal(overlays.length, 5, "the granted rule needs no dialog");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("enforced web_fetch and MCP: allow/deny/prompt, interactive saves, headless deny, strict research, and exempt unknown-tool warnings", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-remote-enforce-");
+		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+		fs.writeFileSync(
+			projectConfigPath(cwd),
+			JSON.stringify({
+				allow: ["web_fetch(https://allowed.example.com/*)", "mcp__slack__read_channel"],
+				deny: ["web_fetch(https://blocked.example.com/*)", "mcp__slack__delete_channel"],
+			}),
+			"utf8",
+		);
+		const ctx = harnessCtx(h, cwd);
+		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
+
+		// web_fetch, mcp, and mcp__* rules never emit unknown-structured-tool warnings.
+		assert.equal(
+			h.notifications.some((n) => n.includes("matches no structured tool enrolled")),
+			false,
+			"web_fetch and MCP rules are exempt from unknown-structured-tool warnings",
+		);
+
+		const toolCall = h.handlers["tool_call"][0];
+
+		// Policy allow runs without prompting; policy deny blocks.
+		assert.equal(await toolCall({ toolName: "web_fetch", toolCallId: "wf-1", input: { url: "https://allowed.example.com/docs" } }, ctx), undefined);
+		const wfBlocked = await toolCall({ toolName: "web_fetch", toolCallId: "wf-2", input: { url: "https://blocked.example.com/a" } }, ctx);
+		assert.equal(wfBlocked?.block, true);
+		assert.match(wfBlocked?.reason ?? "", /matched web_fetch deny rule/);
+
+		assert.equal(await toolCall({ toolName: "mcp__slack__read_channel", toolCallId: "mcp-1", input: {} }, ctx), undefined);
+		const mcpBlocked = await toolCall({ toolName: "mcp__slack__delete_channel", toolCallId: "mcp-2", input: {} }, ctx);
+		assert.equal(mcpBlocked?.block, true);
+		assert.match(mcpBlocked?.reason ?? "", /matched MCP deny rule/);
+
+		// Unruled web_fetch with owned editor saves web_fetch(https://new.example.com/*) and allows subsequent calls.
+		const wfOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]); // "Save allow for project"
+		assert.equal(await toolCall({ toolName: "web_fetch", toolCallId: "wf-3", input: { url: "https://new.example.com/page" } }, ctx), undefined);
+		assert.deepEqual(wfOverlays.map((o) => o.kind), ["selector", "editor", "preview"]);
+		assert.ok(savedRules(cwd).includes("web_fetch(https://new.example.com/*)"));
+		assert.equal(await toolCall({ toolName: "web_fetch", toolCallId: "wf-4", input: { url: "https://new.example.com/other" } }, ctx), undefined);
+		assert.equal(wfOverlays.length, 3, "saved rule authorizes follow-up call without dialog");
+
+		// Unruled remote-write MCP with direct-confirm fallback saves deny rule with steering and blocks.
+		const mcpCtx = harnessCtx(h, cwd);
+		mcpCtx.ui.select = async (_title?: string, options?: string[]) => {
+			if (options?.includes("Save deny for project")) return "Save deny for project";
+			if (options?.includes("Confirm")) return "Confirm";
+			return undefined;
+		};
+		mcpCtx.ui.input = async () => "do not post to slack";
+		const mcpSaveDeny = await toolCall({ toolName: "mcp__slack__post_message", toolCallId: "mcp-3", input: { text: "hi" } }, mcpCtx);
+		assert.equal(mcpSaveDeny?.block, true);
+		const projectAfterMcp = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { deny?: string[] };
+		assert.ok(projectAfterMcp.deny?.includes("mcp__slack__post_message"));
+		assert.ok(h.steering.some((m) => m.text === "do not post to slack"));
+
+		// Headless mode denies unruled web_fetch and MCP prompts without dialog.
+		const headlessCtx = harnessCtx(h, cwd);
+		headlessCtx.hasUI = false;
+		const headlessWf = await toolCall({ toolName: "web_fetch", toolCallId: "wf-5", input: { url: "https://unruled.example.com/x" } }, headlessCtx);
+		assert.equal(headlessWf?.block, true);
+		assert.match(headlessWf?.reason ?? "", /web_fetch/);
+		assert.match(headlessWf?.reason ?? "", /non-interactive prompt collapses to deny/);
+		const headlessMcp = await toolCall({ toolName: "mcp__github__create_issue", toolCallId: "mcp-4", input: {} }, headlessCtx);
+		assert.equal(headlessMcp?.block, true);
+		assert.match(headlessMcp?.reason ?? "", /mcp__github__create_issue/);
+		assert.match(headlessMcp?.reason ?? "", /non-interactive prompt collapses to deny/);
+
+		// Strict research: ignores allow rules for web_fetch and MCP, never offers Save allow.
+		await h.commandHandlers.get("guard")!("profile research", ctx);
+		let offeredResearch: string[] = [];
+		ctx.ui = harnessCtx(h, cwd).ui;
+		ctx.ui.select = async (_title?: string, options?: string[]) => { offeredResearch = options ?? []; return "Deny once"; };
+		const researchWf = await toolCall({ toolName: "web_fetch", toolCallId: "wf-6", input: { url: "https://allowed.example.com/docs" } }, ctx);
+		assert.equal(researchWf?.block, true);
+		assert.ok(!offeredResearch.some((o) => o.startsWith("Save allow")), "research never offers allow saves for web_fetch");
+
+		// Prompt records were written for enforcement actions.
+		assert.ok(h.entries.some((e) => e.customType === "guard-prompt-v2" && (e.data as { tool: string }).tool === "web_fetch"));
+		assert.ok(h.entries.some((e) => e.customType === "guard-prompt-v2" && (e.data as { tool: string }).tool === "mcp__slack__post_message"));
+
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("harness: /guard migrate normalizes existing guard.json even without legacy pi-tool-permissions", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-mig-norm-harness-");
+		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+		fs.writeFileSync(
+			projectConfigPath(cwd),
+			JSON.stringify({
+				hostBash: { allow: ["HostBash(git status *)"] },
+				webFetchAllow: ["https://docs.example.com/*"],
+				toolClasses: { mcp__slack__read_channel: "remote-read" },
+			}),
+			"utf8",
+		);
+		const ctx = harnessCtx(h, cwd, "Write");
+		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
+		assert.ok(h.notifications.some((n) => /"hostBash" is deprecated/.test(n)));
+		assert.ok(h.notifications.some((n) => /"webFetchAllow" is deprecated/.test(n)));
+		await h.commandHandlers.get("guard")!("migrate", ctx);
+		const updated = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as Record<string, unknown>;
+		assert.deepEqual(updated.allow, ["bash(git status *)", "web_fetch(https://docs.example.com/*)", "mcp__slack__read_channel"]);
+		assert.equal("hostBash" in updated, false);
+		assert.equal("webFetchAllow" in updated, false);
+		assert.equal("toolClasses" in updated, false);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });

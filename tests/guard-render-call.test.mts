@@ -133,7 +133,7 @@ test("the guard shell tool is registered with native call and result renderers a
 	// workspace and scratch paths, which the harness suite covers.
 	assert.match(bash.description, /^Host shell: runs on the host/);
 	assert.match(bash.description, /network access and host credentials/);
-	assert.match(bash.description, /Subject to HostBash rules and guard profile/);
+	assert.match(bash.description, /Subject to bash rules and guard profile/);
 });
 
 // ── Header layout ────────────────────────────────────────────────────────────

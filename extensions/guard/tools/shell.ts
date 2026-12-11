@@ -145,13 +145,13 @@ export const SHELL_TOOL_GUIDELINES: readonly string[] = [
 	"Read GitHub and local git state with the dedicated read tools, not the shell: the GitHub read tool is allowed as a read, while a raw `gh api` read may prompt, and a `gh api ... | jq` pipeline or a `gh pr view` loop in a script should be one codemode pass instead. To check the active GitHub login (for example, before switching accounts), use the GitHub read tool's `auth status` with `['--hostname', 'github.com', '--active']`, or `gh auth status --hostname github.com --active` when no GitHub read tool is loaded, instead of `gh api user --jq .login`.",
 ];
 
-export const BASH_PROMPT_SNIPPET = "Run a shell command on the host (gated by guard's HostBash rules and profile)";
+export const BASH_PROMPT_SNIPPET = "Run a shell command on the host (gated by guard's bash rules and profile)";
 /** Why an expanded variable prompts in bash, rendered only where the host shell prompts. */
-export const HOST_SHELL_EXPANSION_NOTE = "In this profile, a command that expands $VAR or $(...) is ineligible for the pre-approved HostBash rules and for the read-only tier, so it prompts: when you already know a single literal value, inline it instead of assigning and expanding it, and keep variables where they do real work (loops, positional parameters, captured output, a GH_TOKEN=$(...) prefix).";
+export const HOST_SHELL_EXPANSION_NOTE = "In this profile, a command that expands $VAR or $(...) is ineligible for the pre-approved bash rules and for the read-only tier, so it prompts: when you already know a single literal value, inline it instead of assigning and expanding it, and keep variables where they do real work (loops, positional parameters, captured output, a GH_TOKEN=$(...) prefix).";
 
 /**
  * The model-facing description of the bash tool. The optional `readToolClause`
- * carries this request's read-tool routing sentence before the HostBash rules
+ * carries this request's read-tool routing sentence before the bash rules
  * sentence; absent or blank, the text is unchanged. The expansion note follows
  * only where the host shell prompts.
  */
@@ -159,5 +159,5 @@ export function bashToolDescription(native: string, hostShellPrompts = false, re
 	const trimmedClause = readToolClause?.trim();
 	const clause = trimmedClause ? ` ${trimmedClause}` : "";
 	const expansion = hostShellPrompts ? ` ${HOST_SHELL_EXPANSION_NOTE}` : "";
-	return `Host shell: runs on the host with network access and host credentials. ${native}${clause} Subject to HostBash rules and guard profile (the research profile runs only read-only-tier commands).${expansion}`;
+	return `Host shell: runs on the host with network access and host credentials. ${native}${clause} Subject to bash rules and guard profile (the research profile runs only read-only-tier commands).${expansion}`;
 }

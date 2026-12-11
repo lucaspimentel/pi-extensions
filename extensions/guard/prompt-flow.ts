@@ -990,3 +990,120 @@ export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<S
 	if (preview.kind === "cancelled") return { kind: "deny" };
 	return { kind: "save", intent, scope, rules: preview.rules, parsed: preview.parsed };
 }
+
+export type RemoteRuleFlowOutcome =
+	| { kind: "allow-once" }
+	| { kind: "deny-once"; explicit: boolean; steering: SteeringText }
+	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[]; steering: SteeringText; previewText: string };
+
+export interface RemoteRulePromptDeps {
+	io: PromptFlowIO;
+	signal: AbortSignal;
+	toolLabel: string;
+	targetLabel: string;
+	targetValue: string;
+	decision: Decision;
+	scopes: readonly ConfigScope[];
+	canSaveAllow: boolean;
+	canSaveDeny: boolean;
+	allowPrefill?: string;
+	denyPrefill: string;
+	parseRules(text: string): { ok: true; rules: string[] } | { ok: false; error: string };
+	validateRules(intent: "allow" | "deny", rules: string[]): { ok: true } | { ok: false; error: string };
+	destination: DestinationFor;
+}
+
+export function remoteRulePromptTitle(input: {
+	toolLabel: string;
+	targetLabel: string;
+	targetValue: string;
+	decision: Decision;
+}): string {
+	return [
+		displayLine(`Allow ${input.toolLabel}?`),
+		"",
+		displayLine(`${input.targetLabel}:`),
+		`  ${displayLine(input.targetValue)}`,
+		"",
+		displayLine(`Why: ${input.decision.reason}`),
+	].join("\n");
+}
+
+/**
+ * Run the approval flow for web_fetch and MCP calls: once actions plus
+ * persistent allow/deny rule saving via editor (on capable TUI hosts) or
+ * direct confirmation fallback, with optional steering on denials.
+ */
+export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<RemoteRuleFlowOutcome> {
+	const { io, signal } = deps;
+	const editorAvailable = typeof io.editor === "function";
+	const title = remoteRulePromptTitle(deps);
+	const options = [
+		"Allow once",
+		...(deps.canSaveAllow && deps.allowPrefill ? deps.scopes.map((scope) => `Save allow for ${scope}`) : []),
+		"Deny once",
+		...(deps.canSaveDeny ? deps.scopes.map((scope) => `Save deny for ${scope}`) : []),
+	];
+	const answer = await io.select(title, options, signal);
+	if (answer === undefined) return { kind: "deny-once", explicit: false, steering: undefined };
+	if (answer === "Allow once") return { kind: "allow-once" };
+	if (answer === "Deny once") {
+		return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
+	}
+	if (!options.includes(answer)) throw new Error(`guard: unexpected approval answer: ${answer}`);
+	const intent: "allow" | "deny" = answer.startsWith("Save allow for ") ? "allow" : "deny";
+	const scope = (intent === "allow" ? answer.slice("Save allow for ".length) : answer.slice("Save deny for ".length)) as ConfigScope;
+	const prefill = intent === "allow" ? deps.allowPrefill! : deps.denyPrefill;
+	const buildPreview = (rules: string[]): string => [
+		`Confirm ${intent} save (${scope})?`,
+		"Rules to save:",
+		...rules.map((rule) => displayLine(rule)),
+		`Destination: ${deps.destination(scope)}`,
+		intent === "allow"
+			? "Effect: matching calls run without prompting in default, allow-edits, auto, and trusted"
+			: "Effect: matching calls are denied in every profile except unrestricted",
+		intent === "allow"
+			? "Cancelling here approves the current call once without saving"
+			: "Cancelling here denies the current call once without saving",
+	].join("\n");
+	if (!editorAvailable) {
+		const validation = deps.validateRules(intent, [prefill]);
+		if (!validation.ok) {
+			io.notify(`guard: ${validation.error}`, "warning");
+			return intent === "allow"
+				? { kind: "allow-once" }
+				: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
+		}
+		const previewText = buildPreview([prefill]);
+		const confirm = await io.select(previewText, ["Confirm", "Cancel save"], signal);
+		if (confirm !== "Confirm") {
+			return intent === "allow"
+				? { kind: "allow-once" }
+				: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
+		}
+		const steering = intent === "deny"
+			? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
+			: undefined;
+		return { kind: "save", intent, scope, rules: [prefill], steering, previewText };
+	}
+	const baseTitle = displayLine(`Edit the ${intent} rules to save (${scope})`)
+		+ `\n${displayLine(deps.targetLabel)}: ${displayLine(deps.targetValue)}\n`
+		+ displayLine(`Why: ${deps.decision.reason}`);
+	const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
+		title: baseTitle,
+		consequence: intent === "allow" ? ALLOW_EDITOR_CONSEQUENCE : DENY_EDITOR_CONSEQUENCE,
+		prefill,
+		parse: deps.parseRules,
+		validate: (rules) => deps.validateRules(intent, rules),
+	});
+	const preview = await previewLoop(io, signal, { runEditor, buildPreview });
+	if (preview.kind === "cancelled") {
+		return intent === "allow"
+			? { kind: "allow-once" }
+			: { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`) };
+	}
+	const steering = intent === "deny"
+		? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
+		: undefined;
+	return { kind: "save", intent, scope, rules: preview.rules, steering, previewText: preview.previewText };
+}

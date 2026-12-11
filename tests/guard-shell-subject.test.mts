@@ -129,7 +129,7 @@ test("suggestions use canonical per-step subjects and refuse multiline saves", a
 			assert.equal(suggestRule(call, p, analysis), null);
 			assert.deepEqual(planDenyRules(call, explanation, [0]), []);
 		} else {
-			const expected = command.includes("&&") ? ["HostBash(custom arg)", "HostBash(custom b)"] : ["HostBash(custom arg)"];
+			const expected = command.includes("&&") ? ["bash(custom arg)", "bash(custom b)"] : ["bash(custom arg)"];
 			assert.deepEqual(suggestRule(call, p, analysis)?.allow, expected);
 			const plan = planAllowSave(call, p, explanation, analysis);
 			assert.equal(plan?.kind, "per-step");
@@ -167,7 +167,7 @@ test("write-root exemptions still strip harmless trailing redirects before plain
 	assert.equal(explanation.steps[0].requiresRedirectAwareAllow, false);
 	assert.equal(explanation.steps[0].allowSubject, "custom > /allowed/out");
 	assert.equal(explanation.decision.matchedRule, "HostBash(custom > /allowed/out)");
-	assert.deepEqual(suggestRule(call, p, analysis)?.allow, ["HostBash(custom > /allowed/out)"]);
+	assert.deepEqual(suggestRule(call, p, analysis)?.allow, ["bash(custom > /allowed/out)"]);
 });
 
 test("tilde commands stay allow-authorizable by their readable rule; dynamic and marker spellings stay ineligible", async () => {

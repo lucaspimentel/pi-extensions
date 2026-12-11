@@ -66,8 +66,47 @@ function compiledToolRegex(body: string): RegExp {
 	return re;
 }
 
+/** Map legacy rule tool prefixes to their canonical tool name for matching. */
+export function canonicalRuleTool(name: string): string {
+	const t = normalizeTool(name);
+	if (t === "hostbash" || t === "bash") return "bash";
+	if (t === "pwsh" || t === "powershell") return "powershell";
+	return t;
+}
+
+/** True when a Pi tool name is an MCP tool (direct `mcp__*` or `mcp` proxy). */
+export function isMcpToolName(toolName: string): boolean {
+	const lower = toolName.toLowerCase();
+	return lower === "mcp" || lower.startsWith("mcp__");
+}
+
+/**
+ * The classification name a `toolClasses` key or MCP rule matches against.
+ * Built-in MCP calls arrive as `mcp__<server>__<tool>` and pass through
+ * unchanged. The `mcp` proxy (pi-mcp-adapter) carries the target in
+ * `input.tool` (and optionally a `server` field).
+ */
+export function classificationName(toolName: string, input: Record<string, unknown> = {}): string {
+	if (toolName.toLowerCase() !== "mcp") return toolName;
+	const inner = typeof input.tool === "string" ? input.tool : "";
+	if (!inner) return toolName;
+	const server = typeof input.server === "string" && input.server ? input.server : undefined;
+	return server ? `mcp__${server}__${inner}` : `mcp:${inner}`;
+}
+
+export interface WebFetchRule {
+	pattern?: string;
+	raw: string;
+}
+
+export type McpRule =
+	| { kind: "bare"; pattern: string; raw: string }
+	| { kind: "proxy"; pattern?: string; raw: string };
+
 export type ParsedTopLevelRule =
-	| { ok: true; kind: "host-shell"; raw: string }
+	| { ok: true; kind: "host-shell"; raw: string; deprecated?: string }
+	| { ok: true; kind: "web-fetch"; raw: string; rule: WebFetchRule; deprecated?: string }
+	| { ok: true; kind: "mcp"; raw: string; rule: McpRule; deprecated?: string }
 	| { ok: true; kind: "structured"; raw: string; rule: ToolRule }
 	| { ok: false; error: string };
 
@@ -85,20 +124,45 @@ export function formatExactToolRule(tool: string, subject: string): string {
 	return `${tool}(${subject})`;
 }
 
-/** Parse one entry from top-level allow/ask/deny into either a host-shell rule or a structured ToolRule. */
+/** Rewrite legacy rule prefixes (HostBash, Bash, Pwsh, WebFetch, Mcp) to canonical lowercase names. */
+export function canonicalizeRuleString(raw: string): { canonical: string; changed: boolean } {
+	const trimmed = raw.trim();
+	const m = trimmed.match(TOP_LEVEL_RULE_RE);
+	if (!m) return { canonical: trimmed, changed: false };
+	const tool = m[1];
+	const pattern = m[2];
+	const normalized = normalizeTool(tool);
+	let target: string | null = null;
+	if (normalized === "hostbash" || normalized === "bash") target = "bash";
+	else if (normalized === "pwsh" || normalized === "powershell") target = "powershell";
+	else if (normalized === "webfetch") target = "web_fetch";
+	else if (normalized === "mcp") target = "mcp";
+	if (!target || tool === target) return { canonical: trimmed, changed: false };
+	const canonical = pattern !== undefined ? `${target}(${pattern})` : target;
+	return { canonical, changed: true };
+}
+
+/** Parse one entry from top-level allow/ask/deny into a host-shell, web_fetch, mcp, or structured rule. */
 export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 	if (typeof value !== "string") return { ok: false, error: "must be a string" };
 	const trimmed = value.trim();
 	if (!trimmed) return { ok: false, error: "empty rule" };
+	if (/^mcp__/i.test(trimmed)) {
+		if (/[()\s]/.test(trimmed)) {
+			return { ok: false, error: "bare mcp__* tool rules cannot take parentheses or whitespace" };
+		}
+		return { ok: true, kind: "mcp", raw: trimmed, rule: { kind: "bare", pattern: trimmed, raw: trimmed } };
+	}
 	const m = trimmed.match(TOP_LEVEL_RULE_RE);
 	if (!m) return { ok: false, error: "expected Tool or Tool(pattern)" };
 	const tool = m[1];
 	const pattern = m[2];
 	const normalized = normalizeTool(tool);
-	if (normalized === "bash") {
-		return { ok: false, error: 'use "HostBash(...)" instead of "Bash(...)"' };
-	}
-	if (normalized === "hostbash" || normalized === "pwsh") {
+	if (normalized === "hostbash" || normalized === "bash" || normalized === "pwsh" || normalized === "powershell") {
+		const canonical = normalized === "pwsh" || normalized === "powershell" ? "powershell" : "bash";
+		if (pattern === "") {
+			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
+		}
 		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
 			return { ok: false, error: "invalid host-shell rule" };
 		}
@@ -109,7 +173,60 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
 			}
 		}
-		return { ok: true, kind: "host-shell", raw: trimmed };
+		const deprecated = tool !== canonical
+			? `rule prefix "${tool}" is deprecated; use "${canonical}" (run /guard migrate)`
+			: undefined;
+		return { ok: true, kind: "host-shell", raw: trimmed, ...(deprecated ? { deprecated } : {}) };
+	}
+	if (normalized === "webfetch") {
+		if (pattern === "") {
+			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
+		}
+		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
+			return { ok: false, error: "invalid web_fetch rule" };
+		}
+		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+			try {
+				new RegExp(pattern.slice(1, -1), "i");
+			} catch (err) {
+				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+			}
+		}
+		const deprecated = tool !== "web_fetch"
+			? `rule prefix "${tool}" is deprecated; use "web_fetch" (run /guard migrate)`
+			: undefined;
+		return {
+			ok: true,
+			kind: "web-fetch",
+			raw: trimmed,
+			rule: { ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
+			...(deprecated ? { deprecated } : {}),
+		};
+	}
+	if (normalized === "mcp") {
+		if (pattern === "") {
+			return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
+		}
+		if (pattern !== undefined && /[\r\n]/.test(pattern)) {
+			return { ok: false, error: "invalid mcp rule" };
+		}
+		if (pattern !== undefined && pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+			try {
+				new RegExp(pattern.slice(1, -1), "i");
+			} catch (err) {
+				return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
+			}
+		}
+		const deprecated = tool !== "mcp"
+			? `rule prefix "${tool}" is deprecated; use "mcp" (run /guard migrate)`
+			: undefined;
+		return {
+			ok: true,
+			kind: "mcp",
+			raw: trimmed,
+			rule: { kind: "proxy", ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
+			...(deprecated ? { deprecated } : {}),
+		};
 	}
 	if (pattern === undefined) {
 		return { ok: true, kind: "structured", raw: trimmed, rule: { tool } };
@@ -129,6 +246,40 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 		return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "glob" } };
 	}
 	return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "exact" } };
+}
+
+/** Match a web_fetch rule against a URL. */
+export function webFetchRuleMatches(rule: WebFetchRule, url: string): boolean {
+	if (rule.pattern === undefined) return true;
+	try {
+		return compilePattern(rule.pattern).test(url);
+	} catch {
+		return false;
+	}
+}
+
+/** Match an MCP rule (bare mcp__* glob or mcp(...) proxy/pattern) against a tool call. */
+export function mcpRuleMatches(rule: McpRule, toolName: string, input: Record<string, unknown> = {}): boolean {
+	if (!isMcpToolName(toolName)) return false;
+	const name = classificationName(toolName, input);
+	if (rule.kind === "bare") {
+		try {
+			return compilePattern(rule.pattern).test(name);
+		} catch {
+			return false;
+		}
+	}
+	if (rule.pattern === undefined) return true;
+	try {
+		const re = compilePattern(rule.pattern);
+		if (re.test(name)) return true;
+		if (toolName.toLowerCase() === "mcp" && typeof input.tool === "string" && input.tool) {
+			return re.test(input.tool);
+		}
+		return false;
+	} catch {
+		return false;
+	}
 }
 
 /** Validate a structured tool rule string without widening malformed rules. */
@@ -202,7 +353,7 @@ export function parseRule(raw: string): ParsedRule | null {
  */
 export function getMatchField(toolName: string, input: Record<string, unknown>): string {
 	const t = normalizeTool(toolName);
-	if (t === "bash" || t === "hostbash" || t === "pwsh") return String(input.command ?? "");
+	if (t === "bash" || t === "hostbash" || t === "pwsh" || t === "powershell") return String(input.command ?? "");
 	if (t === "write" || t === "edit") return String(input.path ?? "");
 	if (t === "webfetch") return String(input.url ?? "");
 	if (t === "mcp") return String(input.tool ?? "");
@@ -219,7 +370,7 @@ function isPathTool(toolName: string): boolean {
 }
 
 export function ruleMatches(rule: ParsedRule, toolName: string, input: Record<string, unknown>, cwd?: string): boolean {
-	if (rule.tool !== normalizeTool(toolName)) return false;
+	if (canonicalRuleTool(rule.tool) !== canonicalRuleTool(toolName)) return false;
 	if (!rule.regex) return true;
 	const field = getMatchField(toolName, input);
 	// For path-based tools, also test the cwd-resolved absolute path so that a

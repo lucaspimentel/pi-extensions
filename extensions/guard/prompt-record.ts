@@ -17,6 +17,7 @@ import { STRUCTURED_ROW_CAP, truncateCommand } from "./prompt-flow.ts";
 import { DialogCancelledError } from "./dialogs.ts";
 import { RuntimeNotReadyError } from "./runtime.ts";
 import type { DecisionAction, GuardCall } from "./policy/decision.ts";
+import { classificationName } from "./policy/rules.ts";
 import type { ShellCommandAnalysis } from "./policy/shellast.ts";
 
 /** Session entry type of one prompt or refusal record. */
@@ -150,10 +151,12 @@ export function promptActionFor(action: DecisionAction): PromptAction {
 	return "prompt";
 }
 
-/** The capped display text for one call: the command for a shell call, else the path. */
+/** The capped display text for one call: the command, path, URL, or remote name. */
 export function promptCallText(call: GuardCall): string {
 	if (call.kind === "host-shell") return promptRecordText(call.command);
 	if (call.kind === "local-read" || call.kind === "local-write") return promptRecordText(call.path ?? "");
+	if (call.kind === "web-fetch") return promptRecordText(call.url);
+	if (call.kind === "remote-read" || call.kind === "remote-write") return promptRecordText(classificationName(call.tool, call.input));
 	return "";
 }
 
@@ -169,11 +172,13 @@ export function hostShellSubjects(analysis: ShellCommandAnalysis | null): string
 }
 
 /**
- * The subjects for one call: guard's canonical shell subjects, or the bare
- * path of a local read/write (a path has no per-step spelling).
+ * The subjects for one call: guard's canonical shell subjects, the bare path
+ * of a local read/write, the URL for web_fetch, or the classification name for remote calls.
  */
 export function promptCallSubjects(call: GuardCall, analysis: ShellCommandAnalysis | null): string[] {
 	if (call.kind === "local-read" || call.kind === "local-write") return call.path ? [call.path] : [];
+	if (call.kind === "web-fetch") return call.url ? [call.url] : [];
+	if (call.kind === "remote-read" || call.kind === "remote-write") return [classificationName(call.tool, call.input)];
 	return hostShellSubjects(analysis);
 }
 

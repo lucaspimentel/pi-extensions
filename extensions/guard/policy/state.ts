@@ -170,7 +170,7 @@ export function mapToolCallToGuardCall(
 	switch (cls) {
 		case "host-shell": {
 			// pi's built-in "powershell" tool shares the pwsh shell tier, so
-			// Pwsh(...) rules and the pwsh host-shell cells govern it too.
+			// powershell(...) rules and the pwsh host-shell cells govern it too.
 			const name = toolName.toLowerCase();
 			const shell = name === "pwsh" || name === "powershell" ? "pwsh" : "host-bash";
 			return { cls, call: { kind: "host-shell", shell, command: String(input.command ?? "") } };
@@ -186,7 +186,7 @@ export function mapToolCallToGuardCall(
 			if (toolName.toLowerCase() === "web_fetch") {
 				return { cls, call: { kind: "web-fetch", url: String(input.url ?? "") } };
 			}
-			return { cls: "remote-read", call: { kind: "remote-read", tool: toolName } };
+			return { cls: "remote-read", call: { kind: "remote-read", tool: toolName, input } };
 		}
 		case "remote-write":
 			return { cls, call: { kind: "remote-write", tool: toolName, input } };

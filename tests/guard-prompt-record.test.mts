@@ -197,7 +197,12 @@ test("promptActionFor, promptCallText, and promptCallSubjects project one call",
 	const write = { kind: "local-write", tool: "write", path: "/tmp/x.txt" } as const;
 	assert.equal(promptCallText(write), "/tmp/x.txt");
 	assert.deepEqual(promptCallSubjects(write, null), ["/tmp/x.txt"]);
-	assert.equal(promptCallText({ kind: "web-fetch", tool: "web_fetch", url: "https://example.com" }), "");
+	const wf = { kind: "web-fetch", url: "https://example.com" } as const;
+	assert.equal(promptCallText(wf), "https://example.com");
+	assert.deepEqual(promptCallSubjects(wf, null), ["https://example.com"]);
+	const mcp = { kind: "remote-write", tool: "mcp", input: { server: "slack", tool: "post_message" } } as const;
+	assert.equal(promptCallText(mcp), "mcp__slack__post_message");
+	assert.deepEqual(promptCallSubjects(mcp, null), ["mcp__slack__post_message"]);
 });
 
 test("writePromptRecord reports failure instead of throwing", () => {
