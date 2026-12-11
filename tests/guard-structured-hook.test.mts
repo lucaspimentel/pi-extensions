@@ -9,7 +9,10 @@ import guard from "../extensions/guard/index.ts";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import { executeStructured, STRUCTURED_AUTHORIZATION } from "../extensions/guard/policy/structured.ts";
 import { ExtensionRunner } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/runner.js";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
+
+initTheme("dark", false);
 
 const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
 
@@ -51,7 +54,7 @@ const writeAdapter = (input: any) => {
 	return { identity: JSON.stringify(input), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write" as const, path: input.path, subject: input.path, label: "write" }] };
 };
 
-async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void) {
+async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void, toolName = "test_copy") {
 	const home = mkdtempSync(join(tmpdir(), "guard-structured-home-"));
 	const cwd = mkdtempSync(join(tmpdir(), "guard-structured-work-"));
 	const old = process.env.HOME;
@@ -60,6 +63,7 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 	if (process.platform === "win32") process.env.USERPROFILE = home;
 	const handlers: Record<string, Function[]> = {};
 	const answers: string[] = [];
+	const notifications: Array<{ message: string; level?: string }> = [];
 	const bus = new Map<string, Function[]>();
 	const entries: any[] = [];
 	const emitted: any[] = [];
@@ -79,18 +83,18 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 		},
 	};
 	if (beforeGuard) api.events.on(STRUCTURED_AUTHORIZATION, beforeGuard);
-	guard(api as any, new Map([["test_copy", selectedAdapter]]));
+	guard(api as any, new Map([[toolName, selectedAdapter]]));
 	const ctx: any = {
 		cwd, hasUI: true, mode: "rpc", modelRegistry: { getAvailable: () => [], hasConfiguredAuth: () => false, find: () => undefined },
-		ui: { notify() {}, setStatus() {}, theme: { fg: (_: string, s: string) => s }, select: async () => answers.shift(), input: async () => undefined },
+		ui: { notify(message: string, level?: string) { notifications.push({ message, level }); }, setStatus() {}, theme: { fg: (_: string, s: string) => s, bold: (s: string) => s }, select: async () => answers.shift(), input: async () => undefined },
 	};
 	try {
 		await handlers.session_start[0]({}, ctx);
 		const call = async (input: unknown) => {
-			try { await executeStructured(api as any, "test_copy", "test", input, ctx, ctx.signal, async (snapshot) => { executed.push(snapshot); }); }
+			try { await executeStructured(api as any, toolName, "test", input, ctx, ctx.signal, async (snapshot) => { executed.push(snapshot); }); }
 			catch (err) { return { block: true, reason: String(err) }; }
 		};
-		await fn({ handlers, ctx, answers, cwd, home, api, call, entries, emitted, commands, executed });
+		await fn({ handlers, ctx, answers, notifications, cwd, home, api, call, entries, emitted, commands, executed });
 	} finally {
 		for (const shutdown of handlers.session_shutdown ?? []) await shutdown({}, ctx);
 		if (old === undefined) delete process.env.HOME; else process.env.HOME = old;
@@ -517,4 +521,117 @@ test("display-only changes never block the call, execution changes never pass", 
 		assert.equal(result.block, true, "a changing subject is an execution change");
 		assert.match(result.reason, /structured call changed during authorization/);
 	}, driftingSubject);
+});
+
+test("unknown structured tool names warn once at session_start and reload without blocking enrolled tools", async () => {
+	await harness(async ({ handlers, ctx, cwd, notifications, commands, call, answers }) => {
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({
+			allow: ["Write(.env*)", "Git_Write(commit:*)", "Write(foo)"],
+		}));
+		notifications.length = 0;
+		await handlers.session_start[0]({}, ctx);
+		const warnings = notifications.filter((n: any) => n.level === "warning" && n.message.includes("matches no structured tool"));
+		assert.equal(warnings.length, 2, "one warning per distinct unknown tool name");
+		assert.ok(warnings.some((n: any) => n.message.includes("'Write'")));
+		assert.ok(warnings.some((n: any) => n.message.includes("'Git_Write'")));
+
+		notifications.length = 0;
+		await commands.get("guard")("reload", ctx);
+		const reloadWarnings = notifications.filter((n: any) => n.level === "warning" && n.message.includes("matches no structured tool"));
+		assert.equal(reloadWarnings.length, 2);
+
+		answers.push("Allow once");
+		assert.equal(await call({ source: join(cwd, "a"), destination: join(cwd, "b") }), undefined);
+	});
+});
+
+test("adapter names outside Tool(...) grammar still work with Allow once and offer no saves", async () => {
+	await harness(async ({ call, ctx, cwd, executed }) => {
+		let seenOptions: string[] = [];
+		ctx.ui.select = async (_title: string, options: string[]) => {
+			seenOptions = options;
+			return "Allow once";
+		};
+		assert.equal(await call({ path: join(cwd, "a") }), undefined);
+		assert.deepEqual(seenOptions, ["Allow once", "Deny"]);
+		assert.equal(executed.length, 1);
+	}, writeAdapter, undefined, "my-tool");
+});
+
+test("TUI editor save flow validates edits, saves a glob to top-level allow, and scopes subsequent matches", async () => {
+	await harness(async ({ call, ctx, cwd, notifications, executed }) => {
+		const stages: Array<{ component: any }> = [];
+		const fakeTui = { terminal: { columns: 120, rows: 40 }, requestRender() {}, hasOverlay: () => false };
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push({ component });
+		});
+		const waitForStages = async (count: number) => {
+			for (let i = 0; i < 200 && stages.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+			if (stages.length < count) throw new Error(`only ${stages.length} of ${count} stages mounted`);
+		};
+		const renderStage = (idx: number) => stages[idx].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
+		const sendText = (component: any, text: string) => {
+			for (const ch of text) component.handleInput(ch);
+		};
+
+		const pending = call({ path: join(cwd, "sub", "one") });
+		await waitForStages(1);
+		// Selector: Down twice -> "Save allow (project)"
+		stages[0].component.handleInput("\u001b[B");
+		stages[0].component.handleInput("\u001b[B");
+		stages[0].component.handleInput("\r");
+
+		// Editor stage 1: submit wrong tool "HostBash(*)", expect warning + preserved text.
+		await waitForStages(2);
+		stages[1].component.handleInput("\x15"); // Ctrl+U clears prefilled line
+		sendText(stages[1].component, "HostBash(*)");
+		stages[1].component.handleInput("\r");
+
+		await waitForStages(3);
+		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
+		assert.match(renderStage(2), /HostBash\(\*\)/, "invalid edit preserved text in reopened editor");
+
+		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
+		stages[2].component.handleInput("\x15");
+		sendText(stages[2].component, `test_copy(${join(cwd, "other/*")})`);
+		stages[2].component.handleInput("\r");
+
+		await waitForStages(4);
+		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("would not allow the complete call")));
+
+		// Editor stage 3: submit valid glob covering sub/* -> preview -> Confirm.
+		const globRule = `test_copy(${join(cwd, "sub/*")})`;
+		stages[3].component.handleInput("\x15");
+		sendText(stages[3].component, globRule);
+		stages[3].component.handleInput("\r");
+
+		await waitForStages(5);
+		assert.match(renderStage(4), /Save allow \(project\) to/);
+		assert.ok(renderStage(4).includes(globRule));
+		assert.match(renderStage(4), /not limited to the exact effect shown/);
+		stages[4].component.handleInput("\r"); // Confirm
+
+		assert.equal(await pending, undefined);
+		assert.equal(executed.length, 1);
+		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
+		assert.deepEqual(stored.allow, [globRule]);
+
+		// Matching sibling path under sub/* runs without mounting another dialog.
+		const beforeSecond = stages.length;
+		assert.equal(await call({ path: join(cwd, "sub", "two") }), undefined);
+		assert.equal(stages.length, beforeSecond);
+		assert.equal(executed.length, 2);
+
+		// Path outside sub/* still prompts.
+		const outside = call({ path: join(cwd, "outside") });
+		await waitForStages(beforeSecond + 1);
+		stages[beforeSecond].component.handleInput("\r"); // Allow once
+		assert.equal(await outside, undefined);
+		assert.equal(executed.length, 3);
+	}, writeAdapter);
 });

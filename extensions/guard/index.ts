@@ -20,7 +20,7 @@ import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandA
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
 import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, structuredEffectSafety, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
-import { formatExactToolRule, parseToolRule, type ToolRule } from "./policy/rules.ts";
+import { formatExactToolRule, isValidRuleToolName, type ToolRule } from "./policy/rules.ts";
 import { computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScopeInTransaction, effectiveAllowSuggestion, readGrantSuggestion } from "./policy/suggest.ts";
@@ -420,6 +420,19 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			pinNotifier.notifyOnce(ignored.ref, () => notify(ctx, describeIgnoredPin("guard: classifier", ignored, resolved.model), "warning"));
 		}
 	}
+	function warnUnknownStructuredTools(ctx: ExtensionContext, cfg: ResolvedGuardConfig): void {
+		const unknown = new Set<string>();
+		for (const slot of ["allow", "ask", "deny"] as const) {
+			for (const rule of cfg.toolRules[slot]) {
+				if (!structuredAdapters.has(rule.tool)) unknown.add(rule.tool);
+			}
+		}
+		if (unknown.size === 0) return;
+		const enrolled = [...structuredAdapters.keys()].sort().join(", ");
+		for (const name of unknown) {
+			notify(ctx, `guard: rule for '${name}' matches no structured tool enrolled in this session (enrolled: ${enrolled || "none"})`, "warning");
+		}
+	}
 	async function startSession(ctx: ExtensionContext, fresh: boolean): Promise<void> {
 		if (fresh) {
 			pinNotifier.reset();
@@ -457,6 +470,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			onWarning: (message) => { updateFooter(ctx); notify(ctx, message, "warning"); },
 		});
 		for (const warning of (config as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
+		warnUnknownStructuredTools(ctx, config);
 		notifyPinIssues(ctx);
 		const shellAst = await preloadShellAst();
 		if (!shellAst.available && !shellAstNotified) {
@@ -594,20 +608,12 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
 		const identity = executionIdentity(original);
 		const subjects = original.effects.map((effect) => effect.subject);
-		const parseForTool = (rawRules: readonly string[]): ToolRule[] => {
-			const parsed: ToolRule[] = [];
-			for (const raw of rawRules) {
-				const rule = parseToolRule(raw);
-				if (!rule || rule.tool !== tool) throw new Error(`invalid structured tool rule: ${raw}`);
-				parsed.push(rule);
-			}
-			return parsed;
-		};
 		const withToolRules = (cfg: ResolvedGuardConfig, intent: "allow" | "deny", added: readonly ToolRule[]): ResolvedGuardConfig => ({
 			...cfg,
 			toolRules: { ...cfg.toolRules, [intent]: [...cfg.toolRules[intent], ...added] },
 		});
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
+		const canSave = !remote && isValidRuleToolName(tool);
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
 			try { return readFileSync(path, "utf8"); }
 			catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
@@ -617,7 +623,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		};
 		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect) => structuredEffectSafety(tool, effect, policy));
 		let defaultRuleStrings: string[] | undefined;
-		let defaultRules: ToolRule[] | undefined;
+		let defaultParsed: ToolRule[] | undefined;
 		for (;;) {
 			const epoch = rt.epoch;
 			assertCallActive(signal);
@@ -666,9 +672,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				throw recordedRefusal("guard: headless structured prompts deny");
 			}
 			const title = structuredPromptTitle(titleInput);
-			defaultRuleStrings ??= dedupe(subjects.map((subject) => formatExactToolRule(tool, subject)));
-			defaultRules ??= parseForTool(defaultRuleStrings);
-			const canSaveAllow = !remote && evaluate({ ...policy, config: withToolRules(policy.config, "allow", defaultRules) }).action === "allow";
+			if (canSave) {
+				if (!defaultRuleStrings) {
+					const uniqueSubjects = dedupe(subjects);
+					defaultRuleStrings = uniqueSubjects.map((subject) => formatExactToolRule(tool, subject));
+					defaultParsed = uniqueSubjects.map((subject) => ({ tool, subject, match: "exact" as const }));
+				}
+			}
+			const canSaveAllow = canSave && evaluate({ ...policy, config: withToolRules(policy.config, "allow", defaultParsed!) }).action === "allow";
 			const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, signal, "guard: structured approval expired", (dialogSignal) =>
 				runStructuredPrompt({
 					io: promptIO(ctx),
@@ -677,13 +688,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					summary: original.summary,
 					title,
 					canSaveAllow,
-					remote,
-					defaultRules: defaultRuleStrings!,
+					canSaveDeny: canSave,
+					defaultRules: defaultRuleStrings ?? [],
+					defaultParsed: defaultParsed ?? [],
 					references: subjects,
 					destination: (scope) => configDestination(ctx, scope),
 					parseRules: (text) => parseStructuredRuleLines(text, tool),
-					validateRules: (intent, candidateRules) => {
-						const checked = evaluate({ ...policy, config: withToolRules(policy.config, intent, parseForTool(candidateRules)) });
+					validateRules: (intent, candidateParsed) => {
+						const checked = evaluate({ ...policy, config: withToolRules(policy.config, intent, candidateParsed) });
 						if (checked.action === intent) return { ok: true };
 						return { ok: false, error: `the edited rules would not ${intent} the complete call (still: ${checked.reason})` };
 					},
@@ -703,8 +715,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				recordPrompt(ctx, () => buildPromptRecord(base(), "deny-once", { dialogMs }));
 				throw recordedRefusal("guard: structured call denied");
 			}
-			const { intent, scope, rules: savedRules } = outcome;
-			const parsedSaved = parseForTool(savedRules);
+			const { intent, scope, rules: savedRules, parsed: parsedSaved } = outcome;
 			const candidate = withToolRules(disk, intent, parsedSaved);
 			if (evaluate(policyWithSessionOverlays(ctx, candidate)).action !== intent) throw new Error("saved rules would not authorize the complete call");
 			await transition({ ...state! }, candidate, ctx, { epoch, beforeCommit: () => {
@@ -1770,6 +1781,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
 				const nextConfig = loadConfig(ctx.cwd);
 				await transition({ ...state! }, nextConfig, ctx);
+				for (const warning of (nextConfig as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
+				warnUnknownStructuredTools(ctx, nextConfig);
 				refreshClassifierLabel(ctx);
 				notify(ctx, "guard: config reloaded."); return;
 			}

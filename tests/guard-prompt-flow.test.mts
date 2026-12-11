@@ -1386,16 +1386,23 @@ test("runStructuredPrompt opens the editor on capable hosts so users can save gl
 		summary: "commit staged changes in .",
 		title: "guard: git_write: requires approval",
 		canSaveAllow: true,
-		remote: false,
+		canSaveDeny: true,
 		defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
+		defaultParsed: [{ tool: "git_write", subject: `commit:${STRUCTURED_CWD}`, match: "exact" }],
 		references: [`commit:${STRUCTURED_CWD}`],
 		destination: (scope) => scope === "user" ? "/home/user/.pi/agent/guard.json" : `${STRUCTURED_CWD}/.pi/guard.local.json`,
 		parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
-		validateRules: (_intent, rules) => rules.includes("git_write(commit:*)")
+		validateRules: (_intent, parsed) => parsed.some((rule) => rule.tool === "git_write" && rule.subject === "commit:*")
 			? { ok: true }
 			: { ok: false, error: "does not match commit" },
 	});
-	assert.deepEqual(outcome, { kind: "save", intent: "allow", scope: "user", rules: ["git_write(commit:*)"] });
+	assert.deepEqual(outcome, {
+		kind: "save",
+		intent: "allow",
+		scope: "user",
+		rules: ["git_write(commit:*)"],
+		parsed: [{ tool: "git_write", subject: "commit:*", match: "glob" }],
+	});
 	assert.equal(prefills[0], `git_write(commit:${STRUCTURED_CWD})`);
 	// Wrong tool and ineffective edit looped with warnings, preserving the submitted text.
 	assert.equal(prefills[1], "HostBash(*)");
@@ -1422,8 +1429,9 @@ test("runStructuredPrompt denies without saving when the editor is cancelled or 
 			summary: "commit",
 			title: "guard: git_write: requires approval",
 			canSaveAllow: true,
-			remote: false,
+			canSaveDeny: true,
 			defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
+			defaultParsed: [{ tool: "git_write", subject: `commit:${STRUCTURED_CWD}`, match: "exact" }],
 			references: [`commit:${STRUCTURED_CWD}`],
 			destination: () => `${STRUCTURED_CWD}/.pi/guard.local.json`,
 			parseRules: (text) => parseStructuredRuleLines(text, "git_write"),

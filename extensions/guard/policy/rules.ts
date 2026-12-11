@@ -49,6 +49,22 @@ export interface ToolRule {
 }
 
 const TOP_LEVEL_RULE_RE = /^([A-Za-z0-9_]+)(?:\(([\s\S]*)\))?$/;
+const compiledToolRegexCache = new Map<string, RegExp>();
+const MAX_COMPILED_TOOL_REGEX_CACHE = 256;
+
+export function isValidRuleToolName(tool: string): boolean {
+	return /^[A-Za-z0-9_]+$/.test(tool);
+}
+
+function compiledToolRegex(body: string): RegExp {
+	let re = compiledToolRegexCache.get(body);
+	if (!re) {
+		re = new RegExp(body);
+		if (compiledToolRegexCache.size >= MAX_COMPILED_TOOL_REGEX_CACHE) compiledToolRegexCache.clear();
+		compiledToolRegexCache.set(body, re);
+	}
+	return re;
+}
 
 export type ParsedTopLevelRule =
 	| { ok: true; kind: "host-shell"; raw: string }
@@ -138,7 +154,7 @@ export function toolRuleMatches(rule: ToolRule, tool: string, subject?: string):
 	if (rule.tool !== tool) return false;
 	if (rule.subject === undefined) return true;
 	if (subject === undefined) return false;
-	if (rule.match === "regex") return new RegExp(rule.subject.slice(1, -1)).test(subject);
+	if (rule.match === "regex") return compiledToolRegex(rule.subject.slice(1, -1)).test(subject);
 	if (rule.match !== "glob") return rule.subject === subject;
 	// Dynamic programming avoids exponential regex backtracking on repeated stars.
 	// Array.from gives ? one Unicode code point, including a newline.

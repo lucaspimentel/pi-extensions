@@ -430,6 +430,10 @@ function evaluateHostShell(
 		return { decision: { action: "deny", reason: "host shell: denied in research (rules are ignored)" }, steps: [], breakdown: { available: false, reason: "research denies host execution regardless of steps" } };
 	}
 
+	if (config.hostShellRulesInvalid) {
+		return { decision: { action: "deny", reason: "invalid host-shell rule configuration" }, steps: [], breakdown: { available: false, reason: "invalid host-shell rule configuration" } };
+	}
+
 	const cmd = stripLineContinuations(call.command);
 	const safetySubjects = [cmd, shell === "host-bash" ? analysis?.canonicalJoin ?? null : null, shell === "host-bash" ? analysis?.previousCanonicalJoin ?? null : null];
 	const rawDeny = matchedHostShellRule(config.hostBash.deny, shell, safetySubjects, config.cwd);

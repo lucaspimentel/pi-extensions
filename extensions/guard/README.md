@@ -58,7 +58,10 @@ the exact subject (for example `git_write(commit:/repo)`), patterns with `*` or
 or `fs_manage(mkdir:/repo/*)`), and `/regex/` uses a case-sensitive JS regex
 (used automatically by exact saves when a subject contains `*`, `?`, newlines,
 or leading/trailing `/`). Empty `Tool()` and `Bash(...)` (use `HostBash(...)`)
-are rejected and fail closed for enrolled tools. Deny takes precedence over ask,
+are rejected and fail closed for enrolled tools; malformed `HostBash`/`Pwsh`
+entries in `deny` or `ask` set `hostShellRulesInvalid` and fail closed for host
+shells without disabling structured tools, and rules naming a structured tool
+not enrolled in the session warn at session start and `/guard reload`. Deny takes precedence over ask,
 then allow across both scopes; every effect also passes its independent safety
 and containment gates (`research` denies writes, secret masks deny reads,
 protected paths and out-of-root `readRoots`/`writeRoots` still gate). Safe

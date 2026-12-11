@@ -25,7 +25,7 @@ import { coerceModelPin, parseModelRef } from "../../shared/model-pin.ts";
 import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
-import { compilePattern, parseTopLevelRule, type ToolRule } from "./rules.ts";
+import { compilePattern, normalizeTool, parseTopLevelRule, type ToolRule } from "./rules.ts";
 
 export const USER_CONFIG_REL = "guard.json";
 export const PROJECT_CONFIG_REL = join(".pi", "guard.local.json");
@@ -92,8 +92,10 @@ export interface ResolvedGuardConfig {
 	maskExceptions: string[];
 	webFetchAllow: string[];
 	hostBash: Required<HostBashRules>;
+	/** Invalid host-shell deny/ask configuration must fail closed for host shells. */
+	hostShellRulesInvalid?: boolean;
 	toolRules: Required<ToolRules>;
-	/** Invalid tool-rule configuration must not weaken enrolled tools. */
+	/** Invalid structured tool-rule configuration must not weaken enrolled tools. */
 	toolRulesInvalid?: boolean;
 	readRoots: string[];
 	writeRoots: string[];
@@ -342,34 +344,52 @@ function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRule
 	};
 }
 
+function isShellRulePrefix(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	const m = value.trim().match(/^([A-Za-z0-9_]+)(?:\(|$)/);
+	if (!m) return false;
+	const normalized = normalizeTool(m[1]);
+	return normalized === "hostbash" || normalized === "pwsh";
+}
+
 function coerceTopLevelRules(
 	raw: GuardConfig,
 	warnings: string[],
 	scope: string,
-): { hostBash: Required<HostBashRules>; toolRules: Required<ToolRules> } {
+): { hostBash: Required<HostBashRules>; toolRules: Required<ToolRules>; invalidStructured: boolean; invalidHostShell: boolean } {
 	const hostBash: Required<HostBashRules> = { allow: [], deny: [], ask: [] };
 	const toolRules: Required<ToolRules> = { allow: [], deny: [], ask: [] };
+	let invalidStructured = false;
+	let invalidHostShell = false;
 	if (Object.prototype.hasOwnProperty.call(raw, "toolRules")) {
 		warnings.push(`guard config: ${scope} "toolRules" was removed; move rules to top-level "allow", "ask", and "deny" arrays (e.g. "git_write(commit:*)")`);
+		invalidStructured = true;
 	}
 	for (const slot of ["allow", "deny", "ask"] as const) {
 		const value = raw[slot];
 		if (value === undefined) continue;
 		if (!Array.isArray(value)) {
 			warnings.push(`guard config: ${scope} ${slot} must be a list; ignoring it`);
+			invalidStructured = true;
+			if (slot === "deny" || slot === "ask") invalidHostShell = true;
 			continue;
 		}
 		for (const [index, item] of value.entries()) {
 			const parsed = parseTopLevelRule(item);
 			if (!parsed.ok) {
 				warnings.push(`guard config: ${scope} ${slot}[${index}] is invalid (${parsed.error}); ignoring it`);
+				if (isShellRulePrefix(item)) {
+					if (slot === "deny" || slot === "ask") invalidHostShell = true;
+				} else {
+					invalidStructured = true;
+				}
 				continue;
 			}
 			if (parsed.kind === "host-shell") hostBash[slot].push(parsed.raw);
 			else toolRules[slot].push(parsed.rule);
 		}
 	}
-	return { hostBash, toolRules };
+	return { hostBash, toolRules, invalidStructured, invalidHostShell };
 }
 
 function coerceValidators(raw: unknown, warnings: string[]): Record<string, string> | undefined {
@@ -434,10 +454,10 @@ export function mergeConfig(
 			: typeof user.cycleShortcut === "string" && user.cycleShortcut
 				? user.cycleShortcut
 				: "ctrl+alt+g";
-	const toolRuleWarnings = warnings.length;
 	const userTop = coerceTopLevelRules(user, warnings, "user");
 	const projectTop = coerceTopLevelRules(project, warnings, "project");
-	const toolRulesInvalid = warnings.length !== toolRuleWarnings;
+	const toolRulesInvalid = userTop.invalidStructured || projectTop.invalidStructured;
+	const hostShellRulesInvalid = userTop.invalidHostShell || projectTop.invalidHostShell;
 	const userHostBash = coerceHostBash(user.hostBash, warnings);
 	const projectHostBash = coerceHostBash(project.hostBash, warnings);
 	const validatorsRaw = { ...coerceValidators(user.bashValidators, warnings), ...coerceValidators(project.bashValidators, warnings) };
@@ -471,6 +491,7 @@ export function mergeConfig(
 			deny: dedupe([...userHostBash.deny, ...projectHostBash.deny, ...userTop.hostBash.deny, ...projectTop.hostBash.deny]),
 			ask: dedupe([...userHostBash.ask, ...projectHostBash.ask, ...userTop.hostBash.ask, ...projectTop.hostBash.ask]),
 		},
+		hostShellRulesInvalid,
 		// Keep scope order and duplicates; this layer does not decide precedence.
 		toolRules: {
 			allow: [...userTop.toolRules.allow, ...projectTop.toolRules.allow],
@@ -506,7 +527,10 @@ export function resolvedClassifierConfig(cfg: ResolvedGuardConfig) {
 export function loadConfig(cwd: string, home: string = homedir()): ResolvedGuardConfig {
 	const { user, project, warnings } = loadConfigRaws(cwd, home);
 	const merged = mergeConfig(user, project, cwd, home);
-	// An unreadable or invalid config could contain a tool deny/ask rule.
-	if (warnings.length > 0) merged.toolRulesInvalid = true;
+	// An unreadable or invalid config could contain a tool or shell deny/ask rule.
+	if (warnings.length > 0) {
+		merged.toolRulesInvalid = true;
+		merged.hostShellRulesInvalid = true;
+	}
 	return merged;
 }

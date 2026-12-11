@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
 import { formatExactToolRule, parseToolRule, parseTopLevelRule, toolRuleMatches, parseRule, ruleMatches } from "../extensions/guard/policy/rules.ts";
 import { adaptStructuredCall, decideStructuredCall, executionIdentity, STRUCTURED_ADAPTERS, structuredEffectSafety, type StructuredCall } from "../extensions/guard/policy/structured.ts";
-import type { PolicyState } from "../extensions/guard/policy/decision.ts";
+import { decideHostShellCommand, type PolicyState } from "../extensions/guard/policy/decision.ts";
 import type { Profile } from "../extensions/guard/policy/profiles.ts";
 
 test("top-level allow/ask/deny merge in scope order, route HostBash/Pwsh, and fail closed on malformed or legacy entries", () => {
@@ -46,6 +46,31 @@ test("top-level allow/ask/deny merge in scope order, route HostBash/Pwsh, and fa
 	assert.ok(legacy.warnings.some((w) => w.includes('"toolRules" was removed')));
 });
 
+test("malformed top-level shell deny/ask fail closed for host shells without tripping toolRulesInvalid, and malformed shell allow leaves structured tools unaffected", () => {
+	const badShellDeny = mergeConfig({ deny: ["HostBash(/[/)", "HostBash("] }, {}, "/work");
+	assert.equal(badShellDeny.hostShellRulesInvalid, true);
+	assert.equal(badShellDeny.toolRulesInvalid, false);
+	const shellDecision = decideHostShellCommand(
+		{ kind: "host-shell", shell: "host-bash", command: "ls" },
+		{ profile: "default", config: badShellDeny, cwd: "/work", interactive: true, inherited: false },
+		null,
+	);
+	assert.equal(shellDecision.action, "deny");
+	assert.match(shellDecision.reason, /invalid host-shell rule configuration/);
+
+	const badShellAsk = mergeConfig({ ask: ["Pwsh(/[/)"] }, {}, "/work");
+	assert.equal(badShellAsk.hostShellRulesInvalid, true);
+	assert.equal(badShellAsk.toolRulesInvalid, false);
+
+	const badShellAllow = mergeConfig({ allow: ["HostBash(/[/)"] }, {}, "/work");
+	assert.equal(badShellAllow.hostShellRulesInvalid, false);
+	assert.equal(badShellAllow.toolRulesInvalid, false);
+
+	const badStructured = mergeConfig({ allow: ["git_write(/[/)"] }, {}, "/work");
+	assert.equal(badStructured.hostShellRulesInvalid, false);
+	assert.equal(badStructured.toolRulesInvalid, true);
+});
+
 test("top-level string rules validate strictly and distinguish bare, exact, glob, and regex forms", () => {
 	for (const invalid of [null, [], {}, "", "   ", "a()", "a(", "a(x) trailing", "a b(x)", "Bash(ls)", "a(/[bad/)", "HostBash(/[bad/)"]) {
 		assert.equal(parseTopLevelRule(invalid).ok, false, `expected invalid: ${JSON.stringify(invalid)}`);
@@ -74,6 +99,13 @@ test("top-level string rules validate strictly and distinguish bare, exact, glob
 	assert.equal(toolRuleMatches(regex, "a", "x.y"), true);
 	assert.equal(toolRuleMatches(regex, "a", "xzy"), false);
 	assert.equal(toolRuleMatches(regex, "a", "X.Y"), false);
+
+	// Cached regexes must not collide with glob or exact rules sharing a similar pattern.
+	const globLike = parseToolRule("a(x*)")!;
+	const regexLike = parseToolRule("a(/^x\\*$/)")!;
+	assert.equal(toolRuleMatches(globLike, "a", "xyz"), true);
+	assert.equal(toolRuleMatches(regexLike, "a", "xyz"), false);
+	assert.equal(toolRuleMatches(regexLike, "a", "x*"), true);
 });
 
 test("glob rules match whole subjects case-sensitively including newlines", () => {

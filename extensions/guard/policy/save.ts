@@ -18,7 +18,7 @@ import type { ShellCommandAnalysis } from "./shellast.ts";
 import type { SuggestedPatch } from "./suggest.ts";
 import { effectiveAllowSuggestion } from "./suggest.ts";
 import { normalizeMatchPath } from "./paths.ts";
-import { isExactStructuredRule, normalizeTool, parseRule, parseTopLevelRule } from "./rules.ts";
+import { isExactStructuredRule, normalizeTool, parseRule, parseTopLevelRule, type ToolRule } from "./rules.ts";
 import { dedupe } from "./config.ts";
 import { homedir } from "node:os";
 import { escapeExactPattern, exactDenyRule, globAllowRule, ruleToolForNamespace } from "./shell-rule-prefill.ts";
@@ -250,16 +250,30 @@ export function planDenyRules(
 
 export type ReadRootParseResult = { ok: true; root: string } | { ok: false; error: string };
 
-/** Parse structured-tool rule editor lines, enforcing the target tool name on every line. */
-export function parseStructuredRuleLines(text: string, expectedTool: string): ParseResult {
-	return parseRuleLines(text, (line) => {
+export type StructuredParseResult = { ok: true; rules: string[]; parsed: ToolRule[] } | { ok: false; error: string };
+
+/** Parse structured-tool rule editor lines once, enforcing the target tool name on every line. */
+export function parseStructuredRuleLines(text: string, expectedTool: string): StructuredParseResult {
+	const lines = nonEmptyLines(text);
+	if (lines.length === 0) return { ok: false, error: "no rules entered" };
+	const rules: string[] = [];
+	const parsedRules: ToolRule[] = [];
+	const seen = new Set<string>();
+	const errors: string[] = [];
+	for (const [index, line] of lines.entries()) {
 		const parsed = parseTopLevelRule(line);
-		if (!parsed.ok) return { ok: false, error: parsed.error };
-		if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
-			return { ok: false, error: `rule tool must be ${expectedTool}` };
+		if (!parsed.ok) {
+			errors.push(`line ${index + 1}: ${parsed.error}`);
+		} else if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
+			errors.push(`line ${index + 1}: rule tool must be ${expectedTool}`);
+		} else if (!seen.has(parsed.raw)) {
+			seen.add(parsed.raw);
+			rules.push(parsed.raw);
+			parsedRules.push(parsed.rule);
 		}
-		return { ok: true, rule: parsed.raw };
-	});
+	}
+	if (errors.length > 0) return { ok: false, error: errors.join("\n") };
+	return { ok: true, rules, parsed: parsedRules };
 }
 
 /** Display-only: structured rule lines that are not provably limited to one of the reference subjects. */

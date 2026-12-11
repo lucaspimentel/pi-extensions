@@ -18,7 +18,8 @@
  */
 
 import type { ConfigScope, SuggestedPatch } from "./policy/suggest.ts";
-import { notExactShellRules, notExactStructuredRules, type AllowSavePlan } from "./policy/save.ts";
+import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult } from "./policy/save.ts";
+import type { ToolRule } from "./policy/rules.ts";
 import type { Decision, GuardCall, HostShellExplanation } from "./policy/decision.ts";
 import type { Profile } from "./policy/profiles.ts";
 import type { StructuredCall } from "./policy/structured.ts";
@@ -66,7 +67,7 @@ export type ReadFlowOutcome =
 export type DestinationFor = (scope: ConfigScope) => string;
 
 /** Editor/validation loop result: either validated rules or an ordinary cancellation. */
-type EditorLoopResult = { kind: "ok"; rules: string[]; text: string } | { kind: "cancelled" };
+type EditorLoopResult<T = undefined> = { kind: "ok"; rules: string[]; text: string; parsed: T } | { kind: "cancelled" };
 
 const ALLOW_EDITOR_CONSEQUENCE = "cancelling or empty submission approves the current call once without saving";
 const SESSION_EDITOR_CONSEQUENCE = "cancelling or empty submission approves the current call once without granting";
@@ -448,7 +449,7 @@ export async function collectSteering(io: PromptFlowIO, signal: AbortSignal, con
  * cancellation (esc) or an empty submission returns "cancelled" with the
  * documented fallback effect chosen by the caller.
  */
-async function editorSaveLoop(
+async function editorSaveLoop<T = undefined>(
 	io: PromptFlowIO,
 	signal: AbortSignal,
 	options: {
@@ -457,28 +458,29 @@ async function editorSaveLoop(
 		prefill: string;
 		/** Optional live advisory for the current editor text (display-only). */
 		noteFor?: (text: string) => string | undefined;
-		parse: (text: string) => { ok: true; rules: string[] } | { ok: false; error: string };
-		validate: (rules: string[]) => { ok: true } | { ok: false; error: string };
+		parse: (text: string) => { ok: true; rules: string[]; parsed?: T } | { ok: false; error: string };
+		validate: (rules: string[], parsed: T) => { ok: true } | { ok: false; error: string };
 	},
-): Promise<EditorLoopResult> {
+): Promise<EditorLoopResult<T>> {
 	if (!io.editor) throw new Error("guard: the editor stage is unavailable; save actions must not be offered");
 	let text = options.prefill;
 	for (;;) {
 		const submitted = await io.editor(`${options.title}\n${options.consequence}`, text, signal, options.noteFor);
 		if (submitted === undefined || submitted.trim() === "") return { kind: "cancelled" };
-		const parsed = options.parse(submitted);
-		if (!parsed.ok) {
-			io.notify(`guard: ${parsed.error}`, "warning");
+		const result = options.parse(submitted);
+		if (!result.ok) {
+			io.notify(`guard: ${result.error}`, "warning");
 			text = submitted;
 			continue;
 		}
-		const validation = options.validate(parsed.rules);
+		const payload = result.parsed as T;
+		const validation = options.validate(result.rules, payload);
 		if (!validation.ok) {
 			io.notify(`guard: ${validation.error}`, "warning");
 			text = submitted;
 			continue;
 		}
-		return { kind: "ok", rules: parsed.rules, text: submitted };
+		return { kind: "ok", rules: result.rules, text: submitted, parsed: payload };
 	}
 }
 
@@ -488,22 +490,22 @@ async function editorSaveLoop(
  * default; a caller whose destination is not a config write (the session
  * grant path) passes its own label through `cancelActionLabel`.
  */
-async function previewLoop(
+async function previewLoop<T = undefined>(
 	io: PromptFlowIO,
 	signal: AbortSignal,
 	options: {
-		runEditor: () => Promise<EditorLoopResult>;
+		runEditor: () => Promise<EditorLoopResult<T>>;
 		buildPreview: (rules: string[]) => string;
 		/** Display label for the cancelling action; defaults to "Cancel save". */
 		cancelActionLabel?: string;
 	},
-): Promise<{ kind: "confirm"; rules: string[]; previewText: string } | { kind: "cancelled" }> {
+): Promise<{ kind: "confirm"; rules: string[]; parsed: T; previewText: string } | { kind: "cancelled" }> {
 	const cancelLabel = options.cancelActionLabel ?? "Cancel save";
 	let loop = await options.runEditor();
 	while (loop.kind === "ok") {
 		const previewText = options.buildPreview(loop.rules);
 		const answer = await io.select(previewText, ["Confirm", "Edit", cancelLabel], signal);
-		if (answer === "Confirm") return { kind: "confirm", rules: loop.rules, previewText };
+		if (answer === "Confirm") return { kind: "confirm", rules: loop.rules, parsed: loop.parsed, previewText };
 		if (answer === "Edit") {
 			loop = await options.runEditor();
 			continue;
@@ -913,7 +915,7 @@ export async function runWriteEditPrompt(deps: WriteEditPromptDeps): Promise<Wri
 export type StructuredFlowOutcome =
 	| { kind: "allow-once" }
 	| { kind: "deny" }
-	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[] };
+	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[]; parsed: ToolRule[] };
 
 export interface StructuredPromptDeps {
 	io: PromptFlowIO;
@@ -922,12 +924,13 @@ export interface StructuredPromptDeps {
 	summary: string;
 	title: string;
 	canSaveAllow: boolean;
-	remote: boolean;
+	canSaveDeny: boolean;
 	defaultRules: readonly string[];
+	defaultParsed: readonly ToolRule[];
 	references: readonly string[];
 	destination: DestinationFor;
-	parseRules(text: string): { ok: true; rules: string[] } | { ok: false; error: string };
-	validateRules(intent: "allow" | "deny", rules: readonly string[]): { ok: true } | { ok: false; error: string };
+	parseRules(text: string): StructuredParseResult;
+	validateRules(intent: "allow" | "deny", parsed: readonly ToolRule[]): { ok: true } | { ok: false; error: string };
 }
 
 function notExactStructuredNoteFor(text: string, references: readonly string[]): string | undefined {
@@ -950,8 +953,8 @@ export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<S
 	const options = [
 		"Allow once",
 		"Deny",
-		...(deps.canSaveAllow && !deps.remote ? ["Save allow (project)", "Save allow (user)"] : []),
-		...(!deps.remote ? ["Save deny (project)", "Save deny (user)"] : []),
+		...(deps.canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []),
+		...(deps.canSaveDeny ? ["Save deny (project)", "Save deny (user)"] : []),
 	];
 	const choice = await io.select(deps.title, options, signal);
 	if (choice === "Allow once") return { kind: "allow-once" };
@@ -962,19 +965,19 @@ export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<S
 	if (!io.editor) {
 		const preview = structuredSavePreview(heading, deps.defaultRules);
 		const confirm = await io.select(preview, ["Confirm", "Cancel"], signal);
-		return confirm === "Confirm" ? { kind: "save", intent, scope, rules: [...deps.defaultRules] } : { kind: "deny" };
+		return confirm === "Confirm" ? { kind: "save", intent, scope, rules: [...deps.defaultRules], parsed: [...deps.defaultParsed] } : { kind: "deny" };
 	}
 	const noteFor = (text: string): string | undefined => notExactStructuredNoteFor(text, deps.references);
 	let currentText = deps.defaultRules.join("\n");
 	const editorTitle = `Edit the ${intent} rules to save (${scope})\n${displayLine(deps.summary)}\nOne rule per line for ${deps.tool} (exact unless * or ? is used, e.g. ${deps.tool}(action:*))`;
-	const runEditor = async (): Promise<EditorLoopResult> => {
+	const runEditor = async (): Promise<EditorLoopResult<ToolRule[]>> => {
 		const result = await editorSaveLoop(io, signal, {
 			title: editorTitle,
 			consequence: "cancelling or empty submission denies the current call without saving",
 			prefill: currentText,
 			noteFor,
 			parse: deps.parseRules,
-			validate: (rules) => deps.validateRules(intent, rules),
+			validate: (_rules, parsed) => deps.validateRules(intent, parsed),
 		});
 		if (result.kind === "ok") currentText = result.text;
 		return result;
@@ -985,5 +988,5 @@ export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<S
 		cancelActionLabel: "Cancel",
 	});
 	if (preview.kind === "cancelled") return { kind: "deny" };
-	return { kind: "save", intent, scope, rules: preview.rules };
+	return { kind: "save", intent, scope, rules: preview.rules, parsed: preview.parsed };
 }
