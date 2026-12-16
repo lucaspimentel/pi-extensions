@@ -2,7 +2,7 @@
 
 Clean-slate redesign of `extensions/guard/` for safety and low-friction automation, pairing Guard with OS-level sandboxes (such as `pi-yolo`) while remaining safe on un-sandboxed hosts.
 
-Status: **Proposed (design settled via audit and design review, 2026-12-15)**. Supersedes `docs/guard-design.md` once implemented.
+Status: **Implemented (2026-12-16)**. Supersedes `docs/guard-design.md`.
 
 ---
 
@@ -43,7 +43,7 @@ Three session-only profiles (down from seven); every session starts in `work` un
 |---|---|---|---|
 | `readonly` | yes | `readonly` | Research and review: reads in roots and AST-proven read-only `bash`; all writes and remote writes denied. |
 | `work` *(default)* | yes | *(blank solo, `work [sandbox]` when sandboxed)* | Daily coding: reversible in-repo work is silent; destructive, out-of-root, protected, unknown `bash`, and remote writes prompt. |
-| `yolo` | yes | `yolo` (`yolo [sandbox]`) | Unattended runs: explicit `deny` rules and `secret-read` masks still block; everything else runs. |
+| `yolo` | yes | `yolo` (`yolo [sandbox]`) | Unattended runs: explicit `deny`/`ask` rules and `secret-read` masks still enforce; everything else runs. |
 
 Cycle order: `readonly` -> `work` -> `yolo` -> `readonly`.
 
@@ -51,7 +51,7 @@ Removed profiles: `default` / `allow-edits` split, `auto` (LLM classifier), `tru
 
 ### Sandbox-Aware Hybrid Mode
 
-- **Detection**: explicit launcher environment marker only (`PI_GUARD_SANDBOX=1`, plus an allowlist of known launcher markers if `pi-yolo` sets a dedicated variable). No heuristic filesystem probing (such as `/.dockerenv`).
+- **Detection**: explicit launcher environment marker only (`PI_GUARD_SANDBOX=1` or `PI_YOLO=1`). No heuristic filesystem probing (such as `/.dockerenv`).
 - **Effect of `[sandbox]`**:
   - Local filesystem writes (`write-reversible` and in-root non-protected `write-destructive`) and non-git-repo writes auto-allow in `work`.
   - Non-remote `bash` calls auto-allow in `work` (still checked against `deny`/`ask` rules and secret-mask file arguments).
@@ -71,10 +71,10 @@ Every tool call projects to one or more typed effects. Multi-effect calls aggreg
 3. **`write-reversible`** — non-protected local writes inside a git repo:
    - `write`, `edit`
    - `fs_manage`: `mkdir`, `copy`, `move` (non-overwrite / within roots), `ln`
-   - `git_write`: `stage`, `commit`, `switch`, `branch` (create/rename), `stash`, `fetch`, `pull` (fast-forward)
+   - `git_write`: `stage`, `commit` (non-amend), `switch`, `branch` (`create`/`rename`), `stash` (`push`/`pop`/`apply`), `fetch`, `pull` (non-rebase)
 4. **`write-destructive`** — local writes that discard state, cross boundaries, or touch protected paths:
    - `fs_manage`: `remove`, `chmod`
-   - `git_write`: `rebase`, `restore`, `rm`, `branch-force`, `worktree_add`, `worktree_remove`, `worktree_remove-force`
+   - `git_write`: `commit --amend`, `pull --rebase`, `stash drop`, `branch` (`delete`, normal or force), `rebase`, `restore`, `rm`, `worktree_add`, `worktree_remove`
    - Any write to a protected path (`.git/hooks`, `.env`, etc.)
    - Any write outside workspace roots and `writeRoots`
    - Any write inside a non-git directory when running solo
@@ -132,7 +132,7 @@ Explicit rules always run first: `deny > ask > allow` (except `secret-read`, whi
 - Pi's built-in `bash` runs directly; Guard enforces decisions in `pi.on("tool_call", ...)`.
 - **Deleted**: `extensions/guard/runtime.ts` (execution queue, epochs, process teardown), `extensions/guard/tools/shell.ts` (custom `BashOperations`, Windows Git Bash discovery), and `extensions/guard/tools/shell-render.ts`.
 - **Tradeoff accepted**: tightening a profile mid-command no longer kills an already-running `bash` child process; policy applies to every subsequent tool call.
-- Routing guidelines (preferring `exec`, `fs_*`, `git_*`, `gh_*`, `read`/`ffgrep`/`fffind`) are injected via `before_agent_start` system-prompt section alongside `guard_state`.
+- Routing guidelines (preferring `exec`, `fs_*`, `git_*`, `gh_*`, `read`/`ffgrep`/`fffind`) are injected via `before_agent_start` in the `guard_guidelines` section alongside `guard_state`.
 
 ### Simplified AST Bash Evaluation
 
@@ -158,7 +158,7 @@ Add a dedicated `exec` tool (enrolled in `STRUCTURED_ADAPTERS`) to handle high-f
 - **Hard escape-hatch rejection** (refused before authorization with guidance to use `bash`):
   - Shells: `bash`, `sh`, `zsh`, `dash`, `fish`, `ksh`, `csh`, `tcsh`, `pwsh`, `powershell`, `cmd`, `cmd.exe`.
   - Wrapper/eval commands: `env`, `eval`, `exec`, `xargs`, `nohup`.
-  - Inline-code flags on interpreters: `node`/`bun`/`deno` with `-e`/`--eval`/`-p`/`--print`; `python`/`python3`/`py` with `-c`; `ruby`/`perl` with `-e`; `php` with `-r`.
+  - Inline-code flags on interpreters: `node`/`bun`/`deno` with `-e`/`--eval`/`-p`/`--print`; `python`/`python3`/`py` with `-c` (`python -m` is allowed); `ruby`/`perl` with `-e`; `php` with `-r`.
 - **Rule subject**: `exec(<command> <args joined>)` (e.g. `exec(node --test *)`, `exec(npx tsc --noEmit)`, `exec(dotnet test *)`).
 - **TUI rendering**: custom `renderCall` and `compact-tool-view` gist support.
 
@@ -206,7 +206,7 @@ When parallel tool calls (e.g. a `codemode` fan-out) enqueue multiple prompts:
 
 ### Clean `guard.json` v2 Schema
 
-User config: `~/.pi/agent/guard.json` (respecting `getAgentDir()` / `PI_CODING_AGENT_DIR`).
+User config: `~/.pi/agent/guard.json` (`userConfigPath` currently uses `homedir()`; respecting `getAgentDir()` / `PI_CODING_AGENT_DIR` is tracked in `TODO.md`).
 Project config: `<cwd>/.pi/guard.local.json`.
 
 ```jsonc
@@ -251,7 +251,7 @@ Project config: `<cwd>/.pi/guard.local.json`.
 
 Preserve the fail-closed synchronous bus handshake (`extensions/guard/policy/handshake.ts`, `inheritance.ts`, and `extensions/subagent/guard-bootstrap.ts`):
 
-- Bump `INHERITANCE_VERSION` from `2` to `3` for the 3-profile set (`readonly`, `work`, `yolo`).
+- `INHERITANCE_VERSION` is bumped from `2` to `3` for the 3-profile set (`readonly`, `work`, `yolo`).
 - Child sessions initialize in the inherited profile and may only stay in it or tighten to `readonly`.
 - Invalid or mismatched `PI_GUARD_INHERIT` still fails closed.
 - Session grants and burst-coalescing state are never serialized into `PI_GUARD_INHERIT`.
