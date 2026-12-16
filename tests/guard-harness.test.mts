@@ -222,7 +222,7 @@ test("harness: session_start initializes state, footer, and the profile event", 
 			profile: string;
 			readRoots: string[];
 		};
-		assert.equal(payload.profile, "default");
+		assert.equal(payload.profile, "work");
 		assert.deepEqual(Object.keys(payload).sort(), ["profile", "readRoots"]);
 		assert.deepEqual(payload.readRoots, []);
 	});
@@ -247,14 +247,14 @@ test("harness: before_agent_start publishes the guard state section on every run
 		for (const start of h.handlers["session_start"] ?? []) await start({}, ctx);
 		const first = stateEvent();
 		await handler(first, ctx);
-		assert.match(first.systemPromptOptions.sections.guard_state, /^guard: profile default; host shell /);
+		assert.match(first.systemPromptOptions.sections.guard_state, /^guard: profile work; host shell /);
 		assert.match(first.systemPromptOptions.sections.guard_state, /host shell .*; writes /);
 		// pi normalizes fresh options for every run, so a profile change is
 		// reflected on the next run and a stale value is never left in place.
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		const second = stateEvent();
 		await handler(second, ctx);
-		assert.match(second.systemPromptOptions.sections.guard_state, /^guard: profile research;/);
+		assert.match(second.systemPromptOptions.sections.guard_state, /^guard: profile readonly;/);
 		const stale = stateEvent();
 		stale.systemPromptOptions.sections.guard_state = "stale";
 		await handler(stale, ctx);
@@ -306,7 +306,7 @@ test("harness: tool_call observer records decisions and never blocks", async () 
 
 		// A host-shell command that would be denied is observed as deny, never blocked.
 		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ hostBash: { deny: ["Pwsh(rm -rf*)"] } }), "utf8");
+		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ deny: ["powershell(rm -rf*)"] }), "utf8");
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
 		h.emitted.length = 0;
 		await observers[0]({ toolName: "pwsh", input: { command: "rm -rf ./build" } }, ctx);
@@ -333,7 +333,7 @@ test("harness: tool_call observer records decisions and never blocks", async () 
 		await observers[0]({ toolName: "frobnicate", input: {} }, ctx);
 		const unknown = h.emitted.filter(([c]) => c === "guard:decision").at(-1)?.[1] as { action: string; class: string };
 		assert.equal(unknown.class, "remote-write");
-		assert.equal(unknown.action, "prompt", "remote writes prompt in default (observe-only)");
+		assert.equal(unknown.action, "prompt", "remote writes prompt in work (observe-only)");
 	});
 });
 
@@ -396,20 +396,14 @@ test("harness: /guard profile and cycle shortcut", async () => {
 		assert.ok(handler, "/guard command registered");
 		h.emitted.length = 0;
 
-		// Direct profile set, including the command-only unrestricted.
-		await handler("profile unrestricted", ctx);
-		assert.ok(h.notifications.some((n) => /Profile: unrestricted/.test(n)));
-		const unrestrictedEvent = h.emitted.filter(([c]) => c === "guard:profile").at(-1)?.[1] as { profile: string };
-		assert.equal(unrestrictedEvent.profile, "unrestricted");
-		assert.match(h.status.get("guard") ?? "", /unrestricted/);
-
-		// The cycle shortcut is registered with the settled key.
+		await handler("profile yolo", ctx);
+		assert.ok(h.notifications.some((n) => /Profile: yolo/.test(n)));
+		const yoloEvent = h.emitted.filter(([c]) => c === "guard:profile").at(-1)?.[1] as { profile: string };
+		assert.equal(yoloEvent.profile, "yolo");
+		assert.match(h.status.get("guard") ?? "", /yolo/);
 		assert.ok(h.shortcuts.some((s) => s.shortcut === "ctrl+alt+g"), "ctrl+alt+g is the default cycle hotkey");
-		// Cycling from unrestricted goes to research.
-		h.emitted.length = 0;
-		h.notifications.length = 0;
-		await h.shortcuts[0].handler(ctx);
-		assert.ok(h.notifications.some((n) => /Profile: research/.test(n)), "cycling from unrestricted goes to research");
+		await h.shortcuts[0]!.handler(ctx);
+		assert.ok(h.notifications.some((n) => /Profile: readonly/.test(n)), "cycling from yolo goes to readonly");
 
 		// The retired ack subcommand is no longer recognized.
 		h.notifications.length = 0;
@@ -537,7 +531,7 @@ test("harness: /guard list and reload report the effective policy", async () => 
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
 		const list = h.notifications.join("\n");
-		assert.match(list, /profile \(this session\): default/);
+		assert.match(list, /profile \(this session\): work/);
 		assert.doesNotMatch(list, /sandbox:|workspace:|discovery|shared scratch/);
 		assert.match(list, /persistent host-shell rules: 0 deny, 0 ask, 0 allow/);
 		assert.match(list, /toolClasses overrides: 0/);
@@ -549,8 +543,7 @@ test("harness: /guard list and reload report the effective policy", async () => 
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("help", ctx);
 		assert.match(h.notifications.join("\n"), /ENFORCES bash, write\/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools remain observe-only/);
-		assert.match(h.notifications.join("\n"), /unrestricted is command-only/);
-		assert.doesNotMatch(h.notifications.join("\n"), /\/guard ack/);
+				assert.doesNotMatch(h.notifications.join("\n"), /\/guard ack/);
 	});
 });
 
@@ -562,7 +555,7 @@ test("harness: a user gondolin key warns once at session start and discovery key
 		const h = makeHarness();
 		const ctx = harnessCtx(h, makeTempDir("guard-harness-gondolin-"));
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
-		assert.equal(h.notifications.filter((n) => /"gondolin" key is no longer read/.test(n)).length, 1);
+		assert.equal(h.notifications.filter((n) => /"gondolin" is a legacy v1 key/.test(n)).length, 1);
 		assert.ok(!h.notifications.some((n) => /discovery/.test(n)), "retired discovery keys are silent");
 	});
 });
@@ -599,11 +592,11 @@ test("the registered bash tool has the host-shell snippet, the routing guideline
 
 		// Profile gating: prepareLoadout reads the live profile, including the expansion note when hostShellCell(profile) === "prompt".
 		const guardCmd = h.commandHandlers.get("guard")!;
-		await guardCmd("profile trusted", ctx);
+		await guardCmd("profile yolo", ctx);
 		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR/);
-		await guardCmd("profile allow-edits", ctx);
+		await guardCmd("profile work", ctx);
 		assert.match(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR or \$\(\.\.\.\) is ineligible for the pre-approved bash rules/);
-		await guardCmd("profile research", ctx);
+		await guardCmd("profile readonly", ctx);
 		assert.doesNotMatch(bash.prepareLoadout!().descriptions!.bash, /expands \$VAR/);
 
 		await h.handlers.session_shutdown[0]({}, ctx);
@@ -625,7 +618,7 @@ test("bash honors HostBash rules and fixed identities", async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-raw-rules-");
 		fs.mkdirSync(path.join(cwd, ".pi"));
-		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ hostBash: { deny: ["HostBash(echo blocked)"], ask: ["HostBash(echo asked)"] }, toolClasses: { "*": "meta", bash: "remote-read" } }));
+		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ deny: ["bash(echo blocked)"], ask: ["bash(echo asked)"] }));
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		await h.commandHandlers.get("guard")!("profile yolo", ctx);
@@ -634,12 +627,7 @@ test("bash honors HostBash rules and fixed identities", async () => {
 		const blocked = await h.handlers.tool_call[0]({ toolName: "bash", input: { command: "echo blocked" } }, ctx) as { block: boolean };
 		assert.equal(blocked.block, true);
 		await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx), /denied/);
-		// unrestricted skips the rules for the host shell.
-		await h.commandHandlers.get("guard")!("profile unrestricted", ctx);
-		const result = await h.registeredTools.get("bash")!.execute("id", { command: "echo blocked" }, undefined, undefined, ctx);
-		assert.equal(result.isError, undefined);
-		assert.equal(result.structuredContent.exit_code, 0);
-		assert.match(result.structuredContent.output, /blocked/);
+		
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -649,7 +637,7 @@ test("explicit asks offer once/deny only; fallback saves exact effective rules",
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialog-");
 		fs.mkdirSync(path.join(cwd, ".pi"));
-		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ hostBash: { ask: ["HostBash(echo asked)"] } }));
+		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ ask: ["bash(echo asked)"] }));
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		let offered: string[] = [];
@@ -670,7 +658,7 @@ test("explicit asks offer once/deny only; fallback saves exact effective rules",
 		assert.equal(saveOverlays[0].kind, "selector");
 		assert.equal(result.structuredContent.exit_code, 0);
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8"));
-		assert.deepEqual(saved.hostBash.ask, ["HostBash(echo asked)"]);
+		assert.deepEqual(saved.ask, ["bash(echo asked)"]);
 		assert.deepEqual(saved.allow, ["bash(touch guard-harness-probe)"]);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -687,40 +675,16 @@ test("compound suggestions are hidden unless the complete call is authorized", a
 		await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe; touch guard-harness-probe-2" }, undefined, undefined, ctx), /denied/);
 		// Saves stay hidden on a capability-limited host, but the computed
 		// profile switch is not a save, so it is still offered (D1).
-		assert.deepEqual(offered, ["Allow once", "Deny once", "Switch to trusted (this session only)"]);
+		assert.deepEqual(offered, ["Allow once", "Deny once"]);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
 
-test("the computed switch lands the rung, runs the call, and writes no config", async () => {
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-switch-profile-");
-		const ctx = harnessCtx(h, cwd);
-		await h.handlers.session_start[0]({}, ctx);
-		let offered: string[] = [];
-		let selectCalls = 0;
-		ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; selectCalls++; return "Switch to trusted (this session only)"; };
-		const result = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx);
-		assert.equal(result.structuredContent.exit_code, 0, "a stale epoch would reject with 'execution denied'");
-		assert.deepEqual(offered, ["Allow once", "Deny once", "Switch to trusted (this session only)"]);
-		assert.equal(h.notifications.filter((n) => /^Profile: trusted \(this session only\)$/.test(n)).length, 1);
-		const profileEvents = h.emitted.filter(([name]) => name === "guard:profile");
-		assert.equal((profileEvents.at(-1)![1] as { profile: string }).profile, "trusted", "the last profile emission reports the landed rung");
-		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "the switch is session-only");
-		assert.equal(fs.existsSync(userConfigPath(process.env.HOME!)), false, "the switch is session-only");
-		// The rung persists for the session: the same call no longer prompts.
-		const again = await h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx);
-		assert.equal(again.structuredContent.exit_code, 0);
-		assert.equal(selectCalls, 1, "the second call needed no dialog");
-		await h.handlers.session_shutdown[0]({}, ctx);
-	});
-});
 
 test("an inherited session is never offered the computed switch", async () => {
 	await withTempHome(async () => {
 		// The factory parses PI_GUARD_INHERIT once, so it must be set before makeHarness.
-		await withInheritanceEnv(serializeInheritance("default", "nonce-1"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "nonce-1"), async () => {
 			const h = makeHarness();
 			const cwd = makeTempDir("guard-inherited-switch-");
 			const ctx = harnessCtx(h, cwd);
@@ -781,10 +745,10 @@ test("stale approvals save nothing and headless dialogs fail closed", async () =
 		void pending.catch(() => {});
 		await shown;
 		// Cancellation settles automatically; no manual answer is needed.
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		await assert.rejects(pending, /expired/);
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false);
-		await h.commandHandlers.get("guard")!("profile default", ctx);
+		await h.commandHandlers.get("guard")!("profile work", ctx);
 		ctx.hasUI = false;
 		await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "touch guard-harness-probe" }, undefined, undefined, ctx), /non-interactive|headless/);
 		await h.handlers.session_shutdown[0]({}, ctx);
@@ -798,44 +762,24 @@ test("enforced write/edit: allow once runs, deny once blocks with steering, esc 
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-harness-enforce-");
 		const observers = h.handlers["tool_call"] ?? [];
-		// Allow once on an in-root default write.
+		// Allow once on an out-of-root write.
 		const allowCtx = harnessCtx(h, cwd, "Allow once");
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, allowCtx);
-		const result = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "a.ts") } }, allowCtx);
+		const result = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, allowCtx);
 		assert.equal(result, undefined, "allow once lets the call run");
 		// Deny once with a steering instruction.
 		const denyCtx = harnessCtx(h, cwd, "Deny once", "write the test first instead");
-		const denied = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "a.ts") } }, denyCtx);
+		const denied = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, denyCtx);
 		assert.deepEqual(denied, { block: true, reason: "guard: write/edit denied" });
 		assert.deepEqual(h.steering, [{ text: "write the test first instead", deliverAs: "steer" }]);
 		// esc (selector cancellation): non-explicit deny, no steering.
 		const escCtx = harnessCtx(h, cwd);
-		const esc = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "a.ts") } }, escCtx);
+		const esc = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, escCtx);
 		assert.deepEqual(esc, { block: true, reason: "guard: write/edit denied" });
 		assert.equal(h.steering.length, 1, "selector cancellation skips steering");
 	});
 });
 
-test("enforced write/edit: the switch lands allow-edits and later in-root writes run silently", async () => {
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-harness-switch-");
-		const observers = h.handlers["tool_call"] ?? [];
-		const switchCtx = harnessCtx(h, cwd, "Switch to allow-edits");
-		for (const handler of h.handlers["session_start"] ?? []) await handler({}, switchCtx);
-		const result = await observers[0]({ toolName: "write", input: { path: path.join(cwd, "a.ts"), content: "x" } }, switchCtx);
-		assert.equal(result, undefined, "the switch authorizes the current call");
-		assert.ok(h.notifications.some((n) => /Profile: allow-edits/.test(n)), "the rung transition is announced");
-		// A later in-root write runs with no dialog: the scripted select would
-		// return "Switch to allow-edits" again, which in allow-edits would never
-		// be consulted; an out-of-root write still prompts.
-		const silentCtx = harnessCtx(h, cwd);
-		const second = await observers[0]({ toolName: "write", input: { path: path.join(cwd, "b.ts"), content: "y" } }, silentCtx);
-		assert.equal(second, undefined, "in-root writes run without a dialog on the rung");
-		const outOfRoot = await observers[0]({ toolName: "write", input: { path: "/etc/hosts" } }, silentCtx);
-		assert.deepEqual(outOfRoot, { block: true, reason: "guard: write/edit denied" }, "out-of-root writes still prompt (scripted undefined = deny)");
-	});
-});
 
 test("enforced write/edit: out-of-root and protected prompts never offer the switch; headless denies", async () => {
 	await withTempHome(async () => {
@@ -853,14 +797,14 @@ test("enforced write/edit: out-of-root and protected prompts never offer the swi
 		const outOfRoot = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, ctx);
 		assert.deepEqual(outOfRoot, { block: true, reason: "guard: write/edit denied" });
 		assert.ok(seen[0].includes("Deny once"));
-		assert.ok(!seen[0].includes("Switch to allow-edits"), "out-of-root prompts never offer the switch");
+		
 		const protectedWrite = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "AGENTS.md") } }, ctx);
 		assert.deepEqual(protectedWrite, { block: true, reason: "guard: write/edit denied" });
-		assert.ok(!seen[1].includes("Switch to allow-edits"), "protected-path prompts never offer the switch");
+		
 		// Headless contexts deny without a dialog: resolveDecision collapses
 		// non-interactive prompts to deny before enforcement sees them.
 		const headless = { ...ctx, hasUI: false, mode: "rpc" };
-		const headlessResult = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "a.ts") } }, headless);
+		const headlessResult = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, headless);
 		assert.equal(headlessResult?.block, true);
 		assert.match((headlessResult as { reason: string }).reason, /non-interactive prompt collapses to deny/);
 		assert.equal(seen.length, 2, "headless denial opens no dialog");
@@ -878,10 +822,10 @@ test("enforced write/edit: nested calls label the dialog title with the codemode
 		const titles: string[] = [];
 		(ctx.ui as Record<string, unknown>).select = async (title: string) => { titles.push(title); return undefined; };
 		// A top-level write: no suffix in the title.
-		await observers[0]({ toolName: "write", input: { path: path.join(cwd, "a.ts"), content: "x" }, toolCallId: "call-1" }, ctx);
+		await observers[0]({ toolName: "write", input: { path: "/etc/hosts", content: "x" }, toolCallId: "call-1" }, ctx);
 		assert.doesNotMatch(titles[0], /codemode/);
 		// A nested write: the title's Why line carries the suffix.
-		await observers[0]({ toolName: "write", input: { path: path.join(cwd, "b.ts"), content: "y" }, toolCallId: "parent/1", parentToolCallId: "parent" }, ctx);
+		await observers[0]({ toolName: "write", input: { path: "/etc/hosts", content: "y" }, toolCallId: "parent/1", parentToolCallId: "parent" }, ctx);
 		assert.equal(titles.length, 2, "exactly one dialog per call; a skipped selector would misindex the titles array");
 		assert.match(titles[1], /Why: .*\(from codemode script\)$/);
 	});
@@ -894,14 +838,14 @@ test("enforced write/edit: research denies without a dialog; a default child can
 		const observers = h.handlers["tool_call"] ?? [];
 		const ctx = harnessCtx(h, cwd);
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		const seen: string[][] = [];
 		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
 			seen.push(options);
 			return undefined;
 		};
 		const result = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "a.ts") } }, ctx);
-		assert.deepEqual(result, { block: true, reason: "guard: local write: denied in research" });
+		assert.deepEqual(result, { block: true, reason: "guard: local write: denied in readonly" });
 		assert.equal(seen.length, 0, "research denies with no dialog");
 	});
 });
@@ -1041,12 +985,12 @@ test("per-step allow save: an external policy change between iterations expires 
 				}
 				secondSelector = true;
 				// Out-of-band policy change while the fresh dialog is open.
-				void h.commandHandlers.get("guard")!("profile research", ctx);
+				void h.commandHandlers.get("guard")!("profile readonly", ctx);
 			},
 		});
 		await assert.rejects(
 			h.registeredTools.get("bash")!.execute("id", { command: COMPOUND }, undefined, undefined, ctx),
-			/expired|research/,
+			/expired|readonly/,
 		);
 		assert.equal(secondSelector, true, "the fresh dialog opened before the external change");
 		assert.deepEqual(savedRules(cwd), ["bash(touch guard-harness-probe-2)"], "the first save persists");
@@ -1148,7 +1092,7 @@ test("session allow survives tree navigation, reloads, and profile changes, and 
 		await h.commandHandlers.get("guard")!("reload", ctx);
 		await runSilently("after a config reload");
 		await h.commandHandlers.get("guard")!("profile auto", ctx);
-		await h.commandHandlers.get("guard")!("profile default", ctx);
+		await h.commandHandlers.get("guard")!("profile work", ctx);
 		await runSilently("after profile changes");
 		// A fresh session start clears the grants: the command prompts again and the
 		// session action is gone from the menu.
@@ -1412,7 +1356,7 @@ test("enforced web_fetch and MCP: allow/deny/prompt, interactive saves, headless
 		assert.match(headlessMcp?.reason ?? "", /non-interactive prompt collapses to deny/);
 
 		// Strict research: ignores allow rules for web_fetch and MCP, never offers Save allow.
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		let offeredResearch: string[] = [];
 		ctx.ui = harnessCtx(h, cwd).ui;
 		ctx.ui.select = async (_title?: string, options?: string[]) => { offeredResearch = options ?? []; return "Deny once"; };
@@ -1444,8 +1388,8 @@ test("harness: /guard migrate normalizes existing guard.json even without legacy
 		);
 		const ctx = harnessCtx(h, cwd, "Write");
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
-		assert.ok(h.notifications.some((n) => /"hostBash" is deprecated/.test(n)));
-		assert.ok(h.notifications.some((n) => /"webFetchAllow" is deprecated/.test(n)));
+		assert.ok(h.notifications.some((n) => /"hostBash" is a legacy v1 key/.test(n)));
+		assert.ok(h.notifications.some((n) => /"webFetchAllow" is a legacy v1 key/.test(n)));
 		await h.commandHandlers.get("guard")!("migrate", ctx);
 		const updated = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as Record<string, unknown>;
 		assert.deepEqual(updated.allow, ["bash(git status *)", "web_fetch(https://docs.example.com/*)", "mcp__slack__read_channel"]);

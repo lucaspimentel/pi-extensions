@@ -46,7 +46,7 @@ function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj
 }
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
-	return { profile: "default", config: makeConfig({}, cwd), cwd, inherited: false, interactive: true, ...overrides };
+	return { profile: "work", config: makeConfig({}, cwd), cwd, inherited: false, interactive: true, ...overrides };
 }
 
 /** Scripted IO: select answers and editor texts are consumed in order. */
@@ -482,23 +482,23 @@ test("Allow once skips steering entirely", async () => {
 // ── Computed profile switch ───────────────────────────────────────────────
 
 test("the computed profile switch is the last action and returns the chosen rung", async () => {
-	const { io, calls } = makeIO({ select: ["Switch to trusted (this session only)"] });
-	const outcome: ExecutionFlowOutcome = await runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["trusted"] }));
-	assert.deepEqual(outcome, { kind: "switch-profile", profile: "trusted" });
+	const { io, calls } = makeIO({ select: ["Switch to work (this session only)"] });
+	const outcome: ExecutionFlowOutcome = await runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["work"] }));
+	assert.deepEqual(outcome, { kind: "switch-profile", profile: "work" });
 	const options = calls.select[0].split("\n@@")[1].split("|");
-	assert.equal(options.at(-1), "Switch to trusted (this session only)", "the switch is appended last");
+	assert.equal(options.at(-1), "Switch to work (this session only)", "the switch is appended last");
 	for (const label of ["Allow once", "Save allow for project", "Save allow for user", "Deny once", "Save deny for project", "Save deny for user"]) {
 		assert.ok(options.includes(label), `${label} is still offered`);
 	}
-	assert.equal(switchProfileLabel("trusted"), "Switch to trusted (this session only)");
+	assert.equal(switchProfileLabel("work"), "Switch to work (this session only)");
 });
 
 test("each qualifying rung gets its own action in list order", async () => {
-	const { io, calls } = makeIO({ select: ["Switch to trusted (this session only)"] });
-	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["allow-edits", "trusted"] }));
-	assert.deepEqual(outcome, { kind: "switch-profile", profile: "trusted" });
+	const { io, calls } = makeIO({ select: ["Switch to work (this session only)"] });
+	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["work", "yolo"] }));
+	assert.deepEqual(outcome, { kind: "switch-profile", profile: "work" });
 	const options = calls.select[0].split("\n@@")[1];
-	assert.ok(options.indexOf("Switch to allow-edits (this session only)") < options.indexOf("Switch to trusted (this session only)"), options);
+	assert.ok(options.indexOf("Switch to work (this session only)") < options.indexOf("Switch to yolo (this session only)"), options);
 });
 
 test("an unoffered switch label is rejected", async () => {
@@ -508,7 +508,7 @@ test("an unoffered switch label is rejected", async () => {
 	}
 	{
 		const { io } = makeIO({ select: ["Switch to trusted (this session only)"] });
-		await assert.rejects(runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["allow-edits"] })), /unexpected approval answer/);
+		await assert.rejects(runExecutionPrompt(baseExecutionDeps({ io, switchProfileRungs: ["work"] })), /unexpected approval answer/);
 	}
 });
 

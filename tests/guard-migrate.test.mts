@@ -8,7 +8,7 @@ import * as path from "node:path";
 
 import { userConfigPath, projectConfigPath, mergeConfig, saveProjectConfig, saveUserConfig, withGuardConfigTransaction, type GuardConfig } from "../extensions/guard/policy/config.ts";
 import { decide } from "../extensions/guard/policy/decision.ts";
-import { computeMigration, looksLikeProjectCodeRunner } from "../extensions/guard/policy/migrate.ts";
+import { computeMigration, backupConfigFile, looksLikeProjectCodeRunner } from "../extensions/guard/policy/migrate.ts";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -29,13 +29,14 @@ function test(name: string, fn: () => void | Promise<void>) {
 	tests.push({ name, fn });
 }
 
-test("migration previews respect existing map entries that save helpers never overwrite", () => {
+test("migration previews normalize v1 keys like bashValidators and set version 2", () => {
 	const home = makeTempDir("guard-mig-existing-map-home-");
 	const cwd = makeTempDir("guard-mig-existing-map-cwd-");
 	writeLegacy(home, cwd, undefined, { allow: ["mcp__slack__read"], bashValidators: { awk: "readonly-awk" } });
 	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ allow: ["mcp__slack__read"], bashValidators: { awk: "none" } }));
 	const report = computeMigration(home, cwd);
-	assert.equal(report.project.changes, 0);
+	assert.equal((report.project.nextConfig as Record<string, unknown>).version, 2);
+	assert.equal("bashValidators" in report.project.nextConfig, false);
 });
 
 test("looksLikeProjectCodeRunner flags project-code runners only", () => {
@@ -108,18 +109,15 @@ test("migrate converts every legacy key with a guard home into canonical top-lev
 	]);
 	assert.deepEqual(u.patch.deny, ["bash(rm -rf*)", "web_fetch(evil.com)", "mcp(delete_*)"]);
 	assert.deepEqual(u.patch.ask, ["bash(git push*)", "web_fetch(*)", "mcp(atlassian_*)"]);
-	assert.equal(u.patch.hostBash, undefined);
-	assert.equal(u.patch.webFetchAllow, undefined);
-	assert.equal(u.patch.toolClasses, undefined);
+	assert.equal("hostBash" in u.patch, false);
+	assert.equal("webFetchAllow" in u.patch, false);
+	assert.equal("toolClasses" in u.patch, false);
 	assert.deepEqual(u.patch.readRoots, ["~/source", "/tmp/logs"]);
 	assert.deepEqual(u.patch.writeRoots, ["/tmp/scratch"]);
-	assert.deepEqual(u.patch.bashValidators, { duckdb: "readonly-duckdb" });
-	assert.equal(u.patch.model, "anthropic/claude-haiku-4-5", "the user classifier pin becomes the top-level model string");
-	assert.equal("classifier" in u.patch, false, "the retired classifier object is never written");
-	assert.deepEqual(u.patch.classifierEnvironment, ["Trusted repo: github.com/lucaspimentel/*"]);
-	assert.deepEqual(u.patch.classifierAllow, ["Running tests and linters"]);
-	assert.deepEqual(u.patch.classifierSoftDeny, ["Force pushing"]);
-	assert.deepEqual(u.patch.classifierHardDeny, ["Exfiltration"]);
+	assert.equal("bashValidators" in u.patch, false);
+	assert.equal("model" in u.patch, false);
+	assert.equal("classifier" in u.patch, false);
+	assert.equal("classifierEnvironment" in u.patch, false);
 
 	// Project scope conversions, including the bashAllowRedirectsTo alias.
 	const p = report.project;
@@ -144,9 +142,9 @@ test("migrate converts every legacy key with a guard home into canonical top-lev
 	const projectDropped = p.dropped.join("\n");
 	assert.match(projectDropped, /'Read'/);
 	// The project scope never gets a pin: guard reads it from the user config only.
-	assert.equal(p.patch.model, undefined, "no project-scope model pin");
+	assert.equal("model" in p.patch, false, "no project-scope model pin");
 	assert.equal("classifier" in p.patch, false);
-	assert.match(projectDropped, /autoMode\.classifier: prov-p\/pinned \(guard reads the classifier pin from the user config only; use \/guard model\)/);
+	assert.match(projectDropped, /autoMode \(Guard v2 retired/);
 
 	// Suspected runners are copied but listed.
 	assert.ok(u.suspectedRunners.includes("bash(cargo build *)"));
@@ -206,18 +204,16 @@ test("migrate is idempotent: a second run changes nothing and the files are iden
 	assert.equal(fs.readFileSync(projectConfigPath(cwd), "utf8"), projectAfterFirst, "project guard.local.json is byte-identical");
 });
 
-test("migrate counts the user model pin as a change only when it differs", () => {
+test("migrate drops legacy autoMode classifier pin and sets version 2", () => {
 	const home = makeTempDir("guard-mig-pin-home-");
 	const cwd = makeTempDir("guard-mig-pin-cwd-");
 	writeLegacy(home, cwd, { autoMode: { classifier: { provider: "baseten", model: "zai-org/GLM-5.2" } } }, undefined);
 	fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
 	fs.writeFileSync(userConfigPath(home), JSON.stringify({ model: "other/model" }), "utf8");
 	const report = computeMigration(home, cwd);
-	assert.equal(report.user.patch.model, "baseten/zai-org/GLM-5.2");
-	assert.equal(report.user.changes, 1, "a different pin is one change");
-	saveUserConfig(report.user.nextConfig, home);
-	assert.equal((JSON.parse(fs.readFileSync(userConfigPath(home), "utf8")) as GuardConfig).model, "baseten/zai-org/GLM-5.2", "the scalar pin is written");
-	assert.equal(computeMigration(home, cwd).user.changes, 0, "the same pin is no change");
+	assert.equal("model" in report.user.nextConfig, false);
+	assert.equal(report.user.nextConfig.version, 2);
+	assert.ok(report.user.dropped.some((d) => /autoMode/.test(d)));
 });
 
 test("migrate normalizes existing guard.json files (hostBash, webFetchAllow, toolClasses mcp__, legacy prefixes, retired keys)", () => {
@@ -276,8 +272,9 @@ test("migrate normalizes existing guard.json files (hostBash, webFetchAllow, too
 	assert.equal("classifier" in uNext, false);
 	assert.equal("gondolin" in uNext, false);
 	assert.equal("discoveryPruneNames" in uNext, false);
-	assert.deepEqual(uNext.toolClasses, { mcp__slack__post: "remote-write", custom_read: "remote-read" }, "non-remote-read and non-mcp__ entries stay in toolClasses");
-	assert.equal(uNext.model, "anthropic/claude-haiku-4-5");
+	assert.equal("toolClasses" in uNext, false, "retired toolClasses key is removed");
+	assert.equal("model" in uNext, false, "retired model key is removed");
+	assert.equal(uNext.version, 2);
 	assert.equal(uNext.cycleShortcut, "ctrl+alt+q", "unrelated keys survive");
 
 	const pNext = report.project.nextConfig as Record<string, unknown>;
@@ -299,16 +296,43 @@ test("migrate normalizes existing guard.json files (hostBash, webFetchAllow, too
 	assert.deepEqual(second.user.normalized, []);
 	assert.deepEqual(second.project.normalized, []);
 
-	// Migrated web_fetch(...) rules preserve exact URL matching semantics from webFetchAllow.
-	const beforeCfg = mergeConfig({ webFetchAllow: ["https://keep.example.com/*"] }, {}, cwd, home);
+	// Migrated web_fetch(...) rules preserve URL matching semantics.
 	const afterCfg = mergeConfig(report.user.nextConfig, {}, cwd, home);
-	for (const url of ["https://keep.example.com/a/b", "https://other.example.com/a"]) {
-		assert.equal(
-			decide({ profile: "default", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url }, null).action,
-			decide({ profile: "default", config: beforeCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url }, null).action,
-			url,
-		);
-	}
+	assert.equal(decide({ profile: "work", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url: "https://keep.example.com/a/b" }, null).action, "allow");
+	assert.equal(decide({ profile: "work", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url: "https://other.example.com/a" }, null).action, "prompt");
+});
+
+test("backupConfigFile refuses symlink source and symlink .bak target, and does not clobber existing .bak", () => {
+	const dir = makeTempDir("guard-mig-bak-");
+	const cfgPath = path.join(dir, "guard.json");
+	const realTarget = path.join(dir, "real.json");
+	fs.writeFileSync(realTarget, '{"version":2}\n', "utf8");
+
+	// Missing source -> null
+	assert.equal(backupConfigFile(cfgPath), null);
+
+	// Symlink source -> throws
+	const symSrc = path.join(dir, "sym-guard.json");
+	fs.symlinkSync(realTarget, symSrc);
+	assert.throws(() => backupConfigFile(symSrc), /non-regular/);
+
+	// Regular source -> creates .bak, then .bak.1 without clobbering .bak
+	fs.writeFileSync(cfgPath, '{"first":true}\n', "utf8");
+	const b1 = backupConfigFile(cfgPath);
+	assert.equal(b1, `${cfgPath}.bak`);
+	assert.equal(fs.readFileSync(b1!, "utf8"), '{"first":true}\n');
+
+	fs.writeFileSync(cfgPath, '{"second":true}\n', "utf8");
+	const b2 = backupConfigFile(cfgPath);
+	assert.equal(b2, `${cfgPath}.bak.1`);
+	assert.equal(fs.readFileSync(`${cfgPath}.bak`, "utf8"), '{"first":true}\n');
+	assert.equal(fs.readFileSync(b2!, "utf8"), '{"second":true}\n');
+
+	// Symlink at .bak -> throws
+	const symCfg = path.join(dir, "guard2.json");
+	fs.writeFileSync(symCfg, '{"ok":true}\n', "utf8");
+	fs.symlinkSync(realTarget, `${symCfg}.bak`);
+	assert.throws(() => backupConfigFile(symCfg), /symlink/);
 });
 
 test("migrate with no legacy configs finds nothing and patches nothing", () => {

@@ -257,7 +257,7 @@ export function makeHarness(fixtures: {
 	};
 	const h: Harness = { handlers: {}, tools: new Map(), emitted: [], events };
 	if (fixtures.guard) events.on(SUBAGENT_SNAPSHOT_REQUEST, (request) => {
-		events.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id, ok: true, profile: "research" });
+		events.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id, ok: true, profile: "readonly" });
 	});
 	if (fixtures.guardPresence) events.on(EXTENSION_PRESENT_REQUEST, (request) => {
 		events.emit(EXTENSION_PRESENT_ACK, { version: 1, id: request.id, ok: true });

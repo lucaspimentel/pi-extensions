@@ -1,9 +1,8 @@
 /**
  * Protected-path predicate, shared by the decision core, index.ts, and the
- * tests (previously duplicated between index.ts and the test helper, which
- * disagreed). A path is protected when either holds:
- *   - its first component relative to cwd is in PROTECTED_TOP_LEVEL (from
- *     policy/names.ts) or in guard.json `protectedPaths`, or
+ * tests. A path is protected when either holds relative to any workspace root:
+ *   - its first component relative to a workspace root is in PROTECTED_TOP_LEVEL
+ *     (from policy/names.ts) or in guard.json `protectedPaths`, or
  *   - any deeper component is in PROTECTED_NESTED_NAMES (nested repos,
  *     submodules, instruction files, direnv scripts).
  * The whole .git tree is protected: ".git" is both a top-level name and a
@@ -28,33 +27,51 @@ export interface ProtectedPathPredicate {
 }
 
 /**
- * Build the predicate for a resolved config. Relative paths resolve against
- * the config's cwd; absolute paths are used as-is (a path outside cwd is only
- * protected when a component still matches, e.g. an absolute path into
- * <cwd>/.git or a config extra like an absolute root).
+ * Build the predicate for a resolved config and optional workspace roots
+ * (defaults to `[config.cwd]`). Relative paths resolve against `config.cwd`;
+ * absolute paths are checked against every workspace root.
  */
-export function makeIsProtectedPath(config: ResolvedGuardConfig): ProtectedPathPredicate {
+export function makeIsProtectedPath(
+	config: ResolvedGuardConfig,
+	workspaceRoots: readonly string[] = [config.cwd],
+): ProtectedPathPredicate {
 	const topLevel = new Set<string>([...PROTECTED_TOP_LEVEL, ...config.protectedPaths]);
 	const nested = new Set<string>(PROTECTED_NESTED_NAMES);
+	const normalizedRoots = workspaceRoots.map((r) => normalizeMatchPath(r, config.cwd));
+	if (normalizedRoots.length === 0) normalizedRoots.push(normalizeMatchPath(config.cwd, config.cwd));
+
+	const isRelProtected = (rel: string): boolean => {
+		const trimmedRel = rel.replace(/\/+$/, "");
+		if (!trimmedRel) return false;
+		const parts = trimmedRel.split("/").filter((p) => p.length > 0);
+		if (parts.length === 0) return false;
+		if (topLevel.has(parts[0])) return true;
+		for (let i = 1; i < parts.length; i++) {
+			if (nested.has(parts[i])) return true;
+		}
+		return false;
+	};
+
+	const isWinPath = (p: string): boolean => /^[A-Za-z]:\//.test(p) || p.startsWith("//");
+
 	const predicate = (path: string): boolean => {
 		const raw = (path ?? "").trim();
 		if (!raw) return false;
-		let rel: string;
-		if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith("/")) {
-			const abs = normalizeMatchPath(raw, config.cwd);
-			const cwdNorm = normalizeMatchPath(config.cwd, config.cwd);
-			rel = abs === cwdNorm || abs.startsWith(`${cwdNorm}/`) ? abs.slice(cwdNorm.length + 1) : abs.replace(/^\/+/, "");
-		} else {
-			rel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
+		const abs = normalizeMatchPath(raw, config.cwd);
+		const caseInsensitive = isWinPath(abs);
+		const absComp = caseInsensitive ? abs.toLowerCase() : abs;
+		let matchedRoot = false;
+		for (const rootNorm of normalizedRoots) {
+			const rootComp = (caseInsensitive || isWinPath(rootNorm)) ? rootNorm.toLowerCase() : rootNorm;
+			const prefix = rootComp.endsWith("/") ? rootComp : `${rootComp}/`;
+			if (absComp === rootComp || absComp.startsWith(prefix)) {
+				matchedRoot = true;
+				const rel = absComp === rootComp ? "" : abs.slice(prefix.length);
+				if (isRelProtected(rel)) return true;
+			}
 		}
-		rel = rel.replace(/\/+$/, "");
-		if (!rel) return false;
-		const parts = rel.split("/").filter((p) => p.length > 0);
-		if (parts.length === 0) return false;
-		if (topLevel.has(parts[0])) return true;
-		// Nested protected names at any depth below the top level.
-		for (let i = 1; i < parts.length; i++) {
-			if (nested.has(parts[i])) return true;
+		if (!matchedRoot) {
+			return isRelProtected(abs.replace(/^[A-Za-z]:\/+/, "").replace(/^\/+/, ""));
 		}
 		return false;
 	};

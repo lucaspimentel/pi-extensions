@@ -42,6 +42,8 @@ export interface GuardStateSectionInput {
 	inheritedProfile: Profile | null;
 	/** False in print/JSON mode and in subagent children: prompts collapse to deny. */
 	interactive: boolean;
+	/** True when an OS sandbox marker (PI_GUARD_SANDBOX=1 / PI_YOLO=1) is active. */
+	sandbox?: boolean;
 	/** The bash parser's load diagnostic, or null/undefined while it is available. */
 	shellAstDiagnostic?: string | null;
 }
@@ -69,30 +71,27 @@ export function renderGuardStateSection(input: GuardStateSectionInput): string |
 
 function profileClause(input: GuardStateSectionInput): string | null {
 	if (!isProfile(input.profile)) return null;
+	const sb = input.sandbox ? " [sandbox]" : "";
 	return input.inheritedProfile === null
-		? `profile ${input.profile}`
+		? `profile ${input.profile}${sb}`
 		// Always shown while a valid constraint exists, including after the
-		// child itself moved to research: the restriction stands either way.
-		: `profile ${input.profile} (inherited, cannot be loosened)`;
+		// child itself moved to readonly: the restriction stands either way.
+		: `profile ${input.profile}${sb} (inherited, cannot be loosened)`;
 }
 
 /**
- * The host-shell clause, following decideHostShellCommand() precedence:
- * research (read-only tier only), then the profile cell behind the deny/ask rules and the tightened read-only
- * tier. Only the clause text is rendered here; the rules themselves are
- * session state and stay out of one line.
+ * The host-shell clause, following Guard v2 precedence:
+ * readonly (read-only tier only), work (rules -> tier -> prompt solo, or
+ * rules -> allow in sandbox), yolo (deny/ask rules, else allow).
  */
 function hostShellClause(input: GuardStateSectionInput): string | null {
-	if (input.profile === "research") return "host shell read-only tier only";
-	// The raw profiles bypass tier and rules differently from the cell alone:
-	// yolo still honors deny/ask rules, unrestricted ignores everything.
+	if (input.profile === "readonly") return "host shell read-only tier only";
 	if (input.profile === "yolo") return "host shell deny/ask rules, else allow";
-	if (input.profile === "unrestricted") return "host shell allow";
+	if (input.profile === "work" && input.sandbox) return "host shell deny/ask rules, else allow (sandbox)";
 	switch (hostShellCell(input.profile)) {
 		case "prompt": return input.interactive
 			? "host shell rules, then read-only tier, then prompt"
 			: "host shell rules, then read-only tier, then denied (no UI, so prompts collapse)";
-		case "classify": return "host shell rules, then read-only tier, then classifier";
 		case "allow": return "host shell rules, then read-only tier, then allow";
 		case "deny": return "host shell denied";
 	}
@@ -100,18 +99,25 @@ function hostShellClause(input: GuardStateSectionInput): string | null {
 }
 
 /**
- * The writes clause, following decideLocalWrite(): research denies first,
- * then the write/edit cell (auto's classifier is gated by write-root containment).
+ * The writes clause: readonly denies all writes, work allows reversible
+ * in-root writes (and destructive in-root writes in sandbox), yolo allows.
  */
 function writesClause(input: GuardStateSectionInput): string | null {
-	if (input.profile === "research") return "writes denied";
+	if (input.profile === "readonly") return "writes denied";
+	if (input.profile === "work" && input.sandbox) {
+		return input.interactive
+			? "writes in-root allowed (sandbox), protected/out-of-root prompt"
+			: "writes in-root allowed (sandbox), protected/out-of-root denied (no UI, so prompts collapse)";
+	}
 	switch (writeEditCell(input.profile)) {
 		case "prompt":
 			return input.interactive
 				? "writes prompted (in-root or not)"
 				: "writes denied (no UI, so prompts collapse)";
-		case "roots": return "writes in-root allowed, out-of-root prompt";
-		case "classify": return "writes in-root classified, out-of-root prompt";
+		case "roots":
+			return input.interactive
+				? "writes in-root allowed, out-of-root prompt"
+				: "writes in-root allowed, out-of-root denied (no UI, so prompts collapse)";
 		case "allow": return "writes allowed";
 		case "deny": return "writes denied";
 	}

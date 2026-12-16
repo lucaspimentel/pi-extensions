@@ -16,7 +16,7 @@ function deferred<T = void>() {
 }
 function setup(t: TestContext) {
 	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "guard-runtime-test-")));
-	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), profile: "default", interactive: true, inherited: false };
+	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), profile: "work", interactive: true, inherited: false };
 	const runtime = new GuardRuntime({ policy });
 	t.after(async () => { await runtime.dispose().catch(() => {}); rmSync(cwd, { recursive: true, force: true }); });
 	return { cwd, policy, runtime };
@@ -29,7 +29,7 @@ test("permission dialogs never hold the execution queue and stale tokens do not 
 	let ran = false;
 	const waiting = runtime.run(async () => dialog.promise, async () => { ran = true; });
 	await runtime.run(allow, async () => {});
-	await runtime.transition({ ...policy, profile: "research" });
+	await runtime.transition({ ...policy, profile: "readonly" });
 	dialog.resolve(true);
 	await assert.rejects(waiting, /expired|changed/);
 	assert.equal(ran, false);
@@ -45,7 +45,7 @@ test("queued calls revalidate when policy changes", async (t) => {
 	let ran = false;
 	const waiting = runtime.run(allow, async () => { ran = true; });
 	const denial = assert.rejects(waiting, /transition|expired/);
-	const transition = runtime.transition({ ...policy, profile: "research" });
+	const transition = runtime.transition({ ...policy, profile: "readonly" });
 	finish.resolve();
 	await active;
 	await transition;
@@ -66,15 +66,15 @@ test("tightening waits for actual teardown before publishing", async (t) => {
 		await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
 	});
 	await started.promise;
-	const transition = runtime.transition({ ...policy, profile: "research" }, () => { published = true; });
+	const transition = runtime.transition({ ...policy, profile: "readonly" }, () => { published = true; });
 	await stopped.promise;
 	assert.equal(published, false);
-	assert.equal(runtime.policy.profile, "default");
+	assert.equal(runtime.policy.profile, "work");
 	exit.resolve();
 	await active;
 	await transition;
 	assert.equal(published, true);
-	assert.equal(runtime.policy.profile, "research");
+	assert.equal(runtime.policy.profile, "readonly");
 });
 
 
@@ -95,13 +95,13 @@ test("persistence waits for teardown and cancels without saving if a later trans
 	void saving.catch(() => {});
 	await stopped.promise;
 	assert.equal(saved, false);
-	const research = runtime.transition({ ...policy, profile: "research" });
+	const readonly = runtime.transition({ ...policy, profile: "readonly" });
 	exited.resolve();
 	await active;
 	await assert.rejects(saving, /approval expired/);
-	await research;
+	await readonly;
 	assert.equal(saved, false);
-	assert.equal(runtime.policy.profile, "research");
+	assert.equal(runtime.policy.profile, "readonly");
 });
 
 
@@ -115,7 +115,7 @@ test("host-rule tightening preempts active host execution", async (t) => {
 		await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
 	});
 	await started.promise;
-	const tightened = runtime.transition({ ...policy, config: mergeConfig({ hostBash: { deny: ["HostBash(*)"] } }, {}, policy.cwd) });
+	const tightened = runtime.transition({ ...policy, config: mergeConfig({ deny: ["bash(*)"] }, {}, policy.cwd) });
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		await Promise.race([stopped.promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("host execution was not preempted")), 200); })]);
@@ -135,7 +135,7 @@ test("known failed teardown is sticky and later transitions cannot override it",
 	});
 	await started.promise;
 	const rejectedActive = assert.rejects(active, /unresolved teardown/);
-	await assert.rejects(runtime.transition({ ...policy, profile: "research" }), /unresolved teardown/);
+	await assert.rejects(runtime.transition({ ...policy, profile: "readonly" }), /unresolved teardown/);
 	await rejectedActive;
 	await assert.rejects(runtime.transition({ ...policy }), /unresolved teardown/);
 	await assert.rejects(runtime.run(allow, async () => {}), /unresolved teardown/);
@@ -151,9 +151,9 @@ test("known kill failure rejects the transition even if execution never settles"
 		await new Promise<void>(() => {});
 	}).catch(() => {});
 	await started.promise;
-	await assert.rejects(runtime.transition({ ...policy, profile: "research" }), /unresolved teardown/);
+	await assert.rejects(runtime.transition({ ...policy, profile: "readonly" }), /unresolved teardown/);
 	await assert.rejects(runtime.run(allow, async () => {}), /unresolved teardown/);
-	assert.equal(runtime.policy.profile, "default");
+	assert.equal(runtime.policy.profile, "work");
 });
 
 
@@ -202,7 +202,7 @@ test("a command cancellation guard runs after teardown and before policy assignm
 	let published = false;
 	// Same shape guard's picker passes for picker-originated transitions:
 	// expectedEpoch plus a command-only beforeCommit guard.
-	const saving = runtime.transition({ ...policy, profile: "research" }, () => { published = true; }, undefined, {
+	const saving = runtime.transition({ ...policy, profile: "readonly" }, () => { published = true; }, undefined, {
 		expectedEpoch: runtime.epoch,
 		beforeCommit: () => { if (owner.signal.aborted) throw cancelled; },
 	});
@@ -214,10 +214,10 @@ test("a command cancellation guard runs after teardown and before policy assignm
 	const failure = await saving.catch((err: unknown) => err);
 	assert.equal(failure, cancelled, "the owner's cancellation marker surfaces only after teardown finished");
 	assert.equal(published, false, "the commit callback never ran");
-	assert.equal(runtime.policy.profile, "default", "policy was never assigned");
+	assert.equal(runtime.policy.profile, "work", "policy was never assigned");
 	// Started teardown finished; the runtime is usable and nothing was resurrected.
 	await runtime.run(allow, async () => {});
-	assert.equal(runtime.policy.profile, "default");
+	assert.equal(runtime.policy.profile, "work");
 });
 
 test("a teardown failure stays sticky even when the command owner is cancelled", async (t) => {
@@ -233,7 +233,7 @@ test("a teardown failure stays sticky even when the command owner is cancelled",
 	try {
 		const owner = new AbortController();
 		const cancelled = new Error("guard: command cancelled; nothing was changed.");
-		const saving = runtime.transition({ ...policy, profile: "research" }, undefined, undefined, {
+		const saving = runtime.transition({ ...policy, profile: "readonly" }, undefined, undefined, {
 			expectedEpoch: runtime.epoch,
 			beforeCommit: () => { if (owner.signal.aborted) throw cancelled; },
 		});
@@ -241,7 +241,7 @@ test("a teardown failure stays sticky even when the command owner is cancelled",
 		const failure = await saving.catch((err: unknown) => err);
 		assert.notEqual(failure, cancelled, "cancellation must not swallow a genuine teardown failure");
 		assert.match(String(failure), /unresolved teardown/, "the sticky teardown diagnostic is preserved");
-		assert.equal(runtime.policy.profile, "default");
+		assert.equal(runtime.policy.profile, "work");
 		} finally {
 		released.resolve();
 		await active;
@@ -251,9 +251,9 @@ test("a teardown failure stays sticky even when the command owner is cancelled",
 test("aborting the owner after a completed commit leaves the committed policy in place", async (t) => {
 	const { runtime, policy } = setup(t);
 	const owner = new AbortController();
-	await runtime.transition({ ...policy, profile: "research" });
+	await runtime.transition({ ...policy, profile: "readonly" });
 	owner.abort();
-	assert.equal(runtime.policy.profile, "research", "the completed synchronous commit is not rolled back");
+	assert.equal(runtime.policy.profile, "readonly", "the completed synchronous commit is not rolled back");
 	// The runtime stays usable.
 	await runtime.run(allow, async () => {});
 });

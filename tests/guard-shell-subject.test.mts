@@ -11,16 +11,16 @@ function marker(source: string): string {
 	return `@guard:exp:${Buffer.from(source, "utf8").toString("hex")}`;
 }
 
-function policy(rules: { allow?: string[]; deny?: string[]; ask?: string[] } = {}, profile: PolicyState["profile"] = "default"): PolicyState {
-	return { profile, config: mergeConfig({ hostBash: rules }, {}, "/work"), cwd: "/work", inherited: false, interactive: true };
+function policy(rules: { allow?: string[]; deny?: string[]; ask?: string[] } = {}, profile: PolicyState["profile"] = "work"): PolicyState {
+	return { profile, config: mergeConfig(rules, {}, "/work"), cwd: "/work", inherited: false, interactive: true };
 }
 
 test("allow rules match canonical subjects only, not literal source quoting", async () => {
 	const call = { kind: "host-shell", shell: "host-bash", command: 'custom "arg"' } as const;
 	const analysis = await analyzeHostCommand(call.command);
-	const canonical = explainHostShellCommand(call, policy({ allow: ["HostBash(custom arg)"] }), analysis);
-	assert.equal(canonical.decision.matchedRule, "HostBash(custom arg)");
-	const raw = explainHostShellCommand(call, policy({ allow: ['HostBash(custom "arg")'] }), analysis);
+	const canonical = explainHostShellCommand(call, policy({ allow: ["bash(custom arg)"] }), analysis);
+	assert.equal(canonical.decision.matchedRule, "bash(custom arg)");
+	const raw = explainHostShellCommand(call, policy({ allow: ['bash(custom "arg")'] }), analysis);
 	assert.equal(raw.decision.action, "prompt");
 	assert.equal(canonical.steps[0].display, 'custom "arg"');
 });
@@ -93,15 +93,15 @@ test("deny and ask consider both spellings with rule-first identity", async () =
 	for (const slot of ["deny", "ask"] as const) {
 		const call = { kind: "host-shell", shell: "host-bash", command: 'custom "arg" && custom b' } as const;
 		const analysis = await analyzeHostCommand(call.command);
-		const raw = 'HostBash(custom "arg")';
-		const canonical = "HostBash(custom arg)";
+		const raw = 'bash(custom "arg")';
+		const canonical = "bash(custom arg)";
 		for (const rules of [[raw, canonical], [canonical, raw]]) {
 			const explanation = explainHostShellCommand(call, policy({ [slot]: rules }), analysis);
 			assert.equal(explanation.decision.matchedRule, rules[0]);
 			assert.equal(explanation.failingSub, 'custom "arg"');
 			assert.equal(explanation.steps[0].rawSubject, 'custom "arg"');
 		}
-		const joined = "HostBash(custom arg && custom b)";
+		const joined = "bash(custom arg && custom b)";
 		assert.equal(explainHostShellCommand(call, policy({ [slot]: [joined] }), analysis).decision.matchedRule, joined);
 	}
 });
@@ -111,11 +111,11 @@ test("incomplete calls retain raw safety matching and permissive-profile precede
 	const analysis = await analyzeHostCommand(call.command);
 	assert.equal(analysis.calls[0].subject, null);
 	assert.equal(analysis.calls[0].allowSubject, null);
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(*)"] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(*)"] }), analysis).decision.action, "prompt");
 	assert.equal(explainHostShellCommand(call, policy({}, "yolo"), analysis).decision.action, "allow");
-	assert.equal(explainHostShellCommand(call, policy({ ask: ["HostBash(custom *)"] }, "yolo"), analysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(call, policy({ deny: ["HostBash(custom *)"] }, "yolo"), analysis).decision.action, "deny");
-	assert.equal(explainHostShellCommand(call, policy({ deny: ["HostBash(*)"] }, "unrestricted"), analysis).decision.action, "allow");
+	assert.equal(explainHostShellCommand(call, policy({ ask: ["bash(custom *)"] }, "yolo"), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ deny: ["bash(custom *)"] }, "yolo"), analysis).decision.action, "deny");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(*)"] }, "yolo"), analysis).decision.action, "allow");
 });
 
 test("suggestions use canonical per-step subjects and refuse multiline saves", async () => {
@@ -139,8 +139,8 @@ test("suggestions use canonical per-step subjects and refuse multiline saves", a
 	const command = 'custom "a\nb"';
 	const call = { kind: "host-shell", shell: "host-bash", command } as const;
 	const analysis = await analyzeHostCommand(command);
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(custom *)"] }), analysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(/^custom [\\s\\S]*$/)"] }), analysis).decision.action, "allow");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(custom *)"] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(/^custom [\\s\\S]*$/)"] }), analysis).decision.action, "allow");
 });
 
 test("locale and ANSI-C quoting retain source identity rather than claiming static decoding", async () => {
@@ -151,8 +151,8 @@ test("locale and ANSI-C quoting retain source identity rather than claiming stat
 	}
 	const call = { kind: "host-shell", shell: "host-bash", command: 'custom $"arg"' } as const;
 	const analysis = await analyzeHostCommand(call.command);
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(custom arg)"] }), analysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(call, policy({ allow: ['HostBash(custom $"arg")'] }), analysis).decision.action, "allow");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(custom arg)"] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ['bash(custom $"arg")'] }), analysis).decision.action, "allow");
 	const escaped = await analyzeHostCommand(String.raw`custom $'\cA'`);
 	const inert = await analyzeHostCommand(String.raw`custom '\cA'`);
 	assert.notEqual(escaped.calls[0].subject, inert.calls[0].subject);
@@ -161,12 +161,12 @@ test("locale and ANSI-C quoting retain source identity rather than claiming stat
 test("write-root exemptions still strip harmless trailing redirects before plain allows", async () => {
 	const call = { kind: "host-shell", shell: "host-bash", command: 'custom >/allowed/out 2>&1' } as const;
 	const analysis = await analyzeHostCommand(call.command);
-	const p = policy({ allow: ["HostBash(custom > /allowed/out)"] });
+	const p = policy({ allow: ["bash(custom > /allowed/out)"] });
 	p.config = { ...p.config, writeRoots: ["/allowed"] };
 	const explanation = explainHostShellCommand(call, p, analysis);
 	assert.equal(explanation.steps[0].requiresRedirectAwareAllow, false);
 	assert.equal(explanation.steps[0].allowSubject, "custom > /allowed/out");
-	assert.equal(explanation.decision.matchedRule, "HostBash(custom > /allowed/out)");
+	assert.equal(explanation.decision.matchedRule, "bash(custom > /allowed/out)");
 	assert.deepEqual(suggestRule(call, p, analysis)?.allow, ["bash(custom > /allowed/out)"]);
 });
 
@@ -177,15 +177,15 @@ test("tilde commands stay allow-authorizable by their readable rule; dynamic and
 	assert.equal(tildeAnalysis.calls[0].hasActiveExpansion, false);
 	assert.equal(tildeAnalysis.calls[0].subject, "source ~/.nvm/nvm.sh");
 	// The readable rule the save flow now produces authorizes it.
-	assert.equal(explainHostShellCommand(tilde, policy({ allow: ["HostBash(source ~/.nvm/nvm.sh)"] }), tildeAnalysis).decision.action, "allow");
+	assert.equal(explainHostShellCommand(tilde, policy({ allow: ["bash(source ~/.nvm/nvm.sh)"] }), tildeAnalysis).decision.action, "allow");
 	// A rule textually spelling the old marker cannot reach it, and deny still wins.
-	assert.equal(explainHostShellCommand(tilde, policy({ allow: [`HostBash(source ${marker("~/.nvm/nvm.sh")})`] }), tildeAnalysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(tilde, policy({ deny: ["HostBash(source ~/.nvm/nvm.sh)"] }), tildeAnalysis).decision.action, "deny");
+	assert.equal(explainHostShellCommand(tilde, policy({ allow: [`bash(source ${marker("~/.nvm/nvm.sh")})`] }), tildeAnalysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(tilde, policy({ deny: ["bash(source ~/.nvm/nvm.sh)"] }), tildeAnalysis).decision.action, "deny");
 	// Quoted parameter expansion stays dynamic: never allow-authorizable.
 	const dynamic = { kind: "host-shell", shell: "host-bash", command: 'source "$HOME/.nvm/nvm.sh"' } as const;
 	const dynamicAnalysis = await analyzeHostCommand(dynamic.command);
 	assert.equal(dynamicAnalysis.calls[0].hasActiveExpansion, true);
-	for (const rule of ['HostBash(source "$HOME/.nvm/nvm.sh")', "HostBash(source *)"]) {
+	for (const rule of ['bash(source "$HOME/.nvm/nvm.sh")', "bash(source *)"]) {
 		assert.equal(explainHostShellCommand(dynamic, policy({ allow: [rule] }), dynamicAnalysis).decision.action, "prompt", rule);
 		assert.equal(explainHostShellCommand(dynamic, policy({ deny: [rule] }), dynamicAnalysis).decision.action, "deny", rule);
 	}
@@ -207,7 +207,7 @@ test("unquoted expansion syntax cannot collide with quoted or escaped literals",
 			const analysis = await analyzeHostCommand(call.command);
 			assert.equal(analysis.calls[0].chainArgv[1].kind, "literal", literal);
 			assert.notEqual(analysis.calls[0].subject, expanded.calls[0].subject, literal);
-			const literalRule = `HostBash(${analysis.calls[0].subject})`;
+			const literalRule = `bash(${analysis.calls[0].subject})`;
 			assert.equal(explainHostShellCommand(call, policy({ allow: [literalRule] }), analysis).decision.action, "allow", literal);
 			const expandedCall = { ...call, command: `custom ${expanding}` };
 			assert.equal(explainHostShellCommand(expandedCall, policy({ allow: [literalRule] }), expanded).decision.action, "prompt", expanding);
@@ -225,9 +225,9 @@ test("unquoted expansion syntax cannot collide with quoted or escaped literals",
 		assert.equal(analysis.calls[0].subject, "custom '~/x'", literal);
 		assert.notEqual(analysis.calls[0].subject, tilde.calls[0].subject, literal);
 		// A rule anchored to the literal spelling cannot reach the tilde word...
-		assert.equal(explainHostShellCommand({ ...call, command: "custom ~/x" }, policy({ allow: [`HostBash(${analysis.calls[0].subject})`] }), tilde).decision.action, "prompt", literal);
+		assert.equal(explainHostShellCommand({ ...call, command: "custom ~/x" }, policy({ allow: [`bash(${analysis.calls[0].subject})`] }), tilde).decision.action, "prompt", literal);
 		// ...and the tilde word's readable rule cannot reach the literal.
-		assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(custom ~/x)"] }), analysis).decision.action, "prompt", literal);
+		assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(custom ~/x)"] }), analysis).decision.action, "prompt", literal);
 	}
 });
 
@@ -258,7 +258,7 @@ test("expansion marker is source-exact, UTF-8 encoded and reserved against forge
 			assert.equal(literal.calls[0].subject, `custom '${literalSource.replace(/^['"]|['"]$/g, "")}'`);
 			assert.notEqual(literal.calls[0].subject, analysis.calls[0].subject);
 			const call = { kind: "host-shell", shell: "host-bash", command: `custom ${source}` } as const;
-			assert.equal(explainHostShellCommand(call, policy({ allow: [`HostBash(${literal.calls[0].subject})`] }), analysis).decision.action, "prompt");
+			assert.equal(explainHostShellCommand(call, policy({ allow: [`bash(${literal.calls[0].subject})`] }), analysis).decision.action, "prompt");
 		}
 	}
 	assert.notEqual(marker("a*"), marker("a'*'*."));
@@ -269,9 +269,9 @@ test("legacy broad and marker-shaped allow patterns no longer authorize expansio
 	// active-expansion eligibility revokes allow authority for expansion-bearing
 	// commands regardless of the pattern; deny and ask keep deciding.
 	for (const [command, rule] of [
-		["custom *", "HostBash(custom @guard:exp:2a)"],
-		["custom {a,b}", "HostBash(custom @*)"],
-		["custom 'a b' * 'c d'", "HostBash(custom '*')"],
+		["custom *", "bash(custom @guard:exp:2a)"],
+		["custom {a,b}", "bash(custom @*)"],
+		["custom 'a b' * 'c d'", "bash(custom '*')"],
 	] as const) {
 		const call = { kind: "host-shell", shell: "host-bash", command } as const;
 		const analysis = await analyzeHostCommand(command);
@@ -288,9 +288,9 @@ test("inert literal spellings stay allow-authorizable while expanding counterpar
 	// Broad rules keep authorizing literal words; quoted/escaped glob
 	// metacharacters and quoted marker-bearing literals are inert.
 	for (const [command, rule] of [
-		["custom a b", "HostBash(custom *)"],
-		["custom 'a b'", "HostBash(custom '*')"],
-		["custom '@guard:exp:2a'", "HostBash(custom '@guard:exp:2a')"],
+		["custom a b", "bash(custom *)"],
+		["custom 'a b'", "bash(custom '*')"],
+		["custom '@guard:exp:2a'", "bash(custom '@guard:exp:2a')"],
 	] as const) {
 		const call = { kind: "host-shell", shell: "host-bash", command } as const;
 		const analysis = await analyzeHostCommand(command);
@@ -299,10 +299,10 @@ test("inert literal spellings stay allow-authorizable while expanding counterpar
 	}
 });
 
-test("trusted still allows expansion-bearing commands through the profile cell", async () => {
+test("yolo still allows expansion-bearing commands through the profile cell", async () => {
 	const call = { kind: "host-shell", shell: "host-bash", command: "echo $HOME" } as const;
 	const analysis = await analyzeHostCommand(call.command);
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(echo nope)"] }, "trusted"), analysis).decision.action, "allow");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(echo nope)"] }, "yolo"), analysis).decision.action, "allow");
 });
 
 test("previous canonical safety subjects survive expansion changes, with rule-first precedence", async () => {
@@ -313,9 +313,9 @@ test("previous canonical safety subjects survive expansion changes, with rule-fi
 	assert.equal(analysis.previousCanonicalJoin, "custom x '/tmp/*' && custom y");
 	assert.equal(analysis.canonicalJoin, `custom x ${marker("/tmp/*")} && custom y`);
 	for (const slot of ["deny", "ask"] as const) {
-		const oldStep = "HostBash(custom x '/tmp/*')";
-		const currentStep = `HostBash(custom x ${marker("/tmp/*")})`;
-		const oldWhole = "HostBash(custom x '/tmp/*' && custom y)";
+		const oldStep = "bash(custom x '/tmp/*')";
+		const currentStep = `bash(custom x ${marker("/tmp/*")})`;
+		const oldWhole = "bash(custom x '/tmp/*' && custom y)";
 		for (const rules of [[oldStep, currentStep], [currentStep, oldStep]]) {
 			const result = explainHostShellCommand(call, policy({ [slot]: rules }), analysis);
 			assert.equal(result.decision.matchedRule, rules[0]);
@@ -324,7 +324,7 @@ test("previous canonical safety subjects survive expansion changes, with rule-fi
 		assert.equal(explainHostShellCommand(call, policy({ [slot]: [oldWhole] }), analysis).decision.matchedRule, oldWhole);
 		assert.equal(explainHostShellCommand(call, policy({ [slot]: [oldStep] }, "yolo"), analysis).decision.matchedRule, oldStep);
 	}
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(custom x '/tmp/*')", "HostBash(custom y)"] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(custom x '/tmp/*')", "bash(custom y)"] }), analysis).decision.action, "prompt");
 });
 
 test("expansion-aware subjects cover assignments and redirects without weakening redirect gating", async () => {
@@ -336,13 +336,13 @@ test("expansion-aware subjects cover assignments and redirects without weakening
 	assert.equal(analysis.calls[0].subject, current);
 	assert.equal(analysis.calls[0].previousSubject, old);
 	assert.equal(analysis.calls[0].requiresRedirectAwareAllow, true);
-	assert.equal(explainHostShellCommand(call, policy({ allow: ["HostBash(*)"] }), analysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(call, policy({ allow: [`HostBash(${old})`] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: ["bash(*)"] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ allow: [`bash(${old})`] }), analysis).decision.action, "prompt");
 	// Even a rule textually spelling the current marker subject cannot
 	// authorize the step: active expansion is never allow-authorizable.
-	assert.equal(explainHostShellCommand(call, policy({ allow: [`HostBash(${current})`] }), analysis).decision.action, "prompt");
-	assert.equal(explainHostShellCommand(call, policy({ deny: [`HostBash(${current})`] }), analysis).decision.action, "deny");
-	assert.equal(explainHostShellCommand(call, policy({ deny: [`HostBash(${old})`] }), analysis).decision.action, "deny");
+	assert.equal(explainHostShellCommand(call, policy({ allow: [`bash(${current})`] }), analysis).decision.action, "prompt");
+	assert.equal(explainHostShellCommand(call, policy({ deny: [`bash(${current})`] }), analysis).decision.action, "deny");
+	assert.equal(explainHostShellCommand(call, policy({ deny: [`bash(${old})`] }), analysis).decision.action, "deny");
 	const harmless = await analyzeHostCommand('custom /tmp/* 2>&1');
 	assert.equal(harmless.calls[0].allowSubject, `custom ${marker("/tmp/*")}`);
 });
@@ -353,7 +353,7 @@ test("expanding redirects are unresolved even under a write root", async () => {
 		const call = { kind: "host-shell", shell: "host-bash", command } as const;
 		const analysis = await analyzeHostCommand(command);
 		assert.equal(analysis.calls[0].redirects[0].target, null, target);
-		const p = policy({ allow: ["HostBash(custom *)"] });
+		const p = policy({ allow: ["bash(custom *)"] });
 		p.config = { ...p.config, writeRoots: ["/allowed", "/dev"] };
 		assert.equal(explainHostShellCommand(call, p, analysis).decision.action, "prompt", target);
 		assert.equal(explainHostShellCommand(call, p, analysis).steps[0].requiresRedirectAwareAllow, true, target);
@@ -396,7 +396,7 @@ test("previous safety projection retains old marker literals and incomplete anal
 	assert.equal(analysis.calls[0].subject, "custom '@guard:exp:2a'");
 	assert.equal(analysis.calls[0].previousSubject, "custom @guard:exp:2a");
 	assert.equal(analysis.previousCanonicalJoin, "custom @guard:exp:2a && custom x");
-	assert.equal(explainHostShellCommand(call, policy({ deny: ["HostBash(custom @guard:exp:2a)"] }), analysis).decision.action, "deny");
+	assert.equal(explainHostShellCommand(call, policy({ deny: ["bash(custom @guard:exp:2a)"] }), analysis).decision.action, "deny");
 	const incomplete = await analyzeHostCommand('custom $(date) && custom /tmp/*');
 	assert.equal(incomplete.calls[0].previousSubject, null);
 	assert.equal(incomplete.canonicalJoin, null);

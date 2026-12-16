@@ -2143,7 +2143,7 @@ test("harness event unsubscription works and snapshot acknowledgements are corre
 	const acks: unknown[] = [];
 	h.events.on("guard:subagent-snapshot-ack", (ack) => acks.push(ack));
 	h.events.emit("guard:subagent-snapshot-request", { version: 1, id: "correlated" });
-	assert.deepEqual(acks, [{ version: 1, id: "correlated", ok: true, profile: "research" }]);
+	assert.deepEqual(acks, [{ version: 1, id: "correlated", ok: true, profile: "readonly" }]);
 });
 
 test("panel validation names the config file when no preset is usable", async () => {

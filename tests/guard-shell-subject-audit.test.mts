@@ -71,7 +71,7 @@ test("rule probes preserve source spelling and label exact frozen rule origins",
 
 test("audit exposes per-rule losses hidden by tier authorization", async () => {
 	const command = 'echo "arg"';
-	const config = mergeConfig({ hostBash: { allow: ['HostBash(echo "arg")', 'HostBash(echo arg)'] } }, {}, "/work");
+	const config = mergeConfig({ allow: ['bash(echo "arg")', 'bash(echo arg)'] }, {}, "/work");
 	const analysis = await analyzeHostCommand(command);
 	const raw = { cause: analysis.cause, calls: analysis.calls.map((call) => ({ ...call, subject: call.rawSubject })) };
 	const compiled = compileRules(config, api);
@@ -80,14 +80,14 @@ test("audit exposes per-rule losses hidden by tier authorization", async () => {
 	assert.deepEqual(coverageDelta(before, after), { lost: ["allow:0"], gained: ["allow:1"] });
 	assert.deepEqual(before, [{ key: "allow:0", subjects: ['echo "arg"'] }]);
 	assert.deepEqual(after, [{ key: "allow:1", subjects: ["echo arg"] }]);
-	const policy = { profile: "default", config, cwd: "/work", inherited: false, interactive: true } as const;
+	const policy = { profile: "work", config, cwd: "/work", inherited: false, interactive: true } as const;
 	assert.equal(explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis).decision.action, "allow");
 	assert.equal(explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis).decision.matchedRule, undefined);
 });
 
 test("audit counts shadowed safety matches across raw and canonical spellings", async () => {
 	const command = 'custom "arg"';
-	const config = mergeConfig({ hostBash: { deny: ["HostBash(*)", 'HostBash(custom "arg")', "HostBash(custom arg)"], ask: ["HostBash(custom arg)"] } }, {}, "/work");
+	const config = mergeConfig({ deny: ["bash(*)", 'bash(custom "arg")', "bash(custom arg)"], ask: ["bash(custom arg)"] }, {}, "/work");
 	const analysis = await analyzeHostCommand(command);
 	const matches = ruleCoverage(command, analysis, config, compileRules(config, api), api, true);
 	assert.deepEqual(matches.map((r) => r.key), ["deny:0", "deny:1", "deny:2", "ask:0"]);
@@ -95,7 +95,7 @@ test("audit counts shadowed safety matches across raw and canonical spellings", 
 
 test("canonical baseline is detected independently of its side label", async () => {
 	const command = 'custom "arg"';
-	const config = mergeConfig({ hostBash: { allow: ['HostBash(custom "arg")', 'HostBash(custom arg)'] } }, {}, "/work");
+	const config = mergeConfig({ allow: ['bash(custom "arg")', 'bash(custom arg)'] }, {}, "/work");
 	const analysis = await analyzeHostCommand(command);
 	const compiled = compileRules(config, api);
 	assert.deepEqual(ruleCoverage(command, analysis, config, compiled, api, false), ruleCoverage(command, analysis, config, compiled, api, true));
@@ -104,10 +104,10 @@ test("canonical baseline is detected independently of its side label", async () 
 
 test("previous safety spellings are counted without authorizing allows", () => {
 	const command = "raw whole";
-	const config = mergeConfig({ hostBash: {
-		deny: ["HostBash(raw whole)", "HostBash(new whole)", "HostBash(old whole)", "HostBash(raw step)", "HostBash(new step)", "HostBash(old step)"],
-		allow: ["HostBash(old step)", "HostBash(raw step)", "HostBash(new step)"],
-	} }, {}, "/work");
+	const config = mergeConfig({
+		deny: ["bash(raw whole)", "bash(new whole)", "bash(old whole)", "bash(raw step)", "bash(new step)", "bash(old step)"],
+		allow: ["bash(old step)", "bash(raw step)", "bash(new step)"],
+	}, {}, "/work");
 	const analysis = { cause: null, canonicalJoin: "new whole", previousCanonicalJoin: "old whole", calls: [
 		{ complete: true, subject: "new step", previousSubject: "old step", rawSubject: "raw step", redirects: [] },
 	] };
@@ -118,8 +118,8 @@ test("previous safety spellings are counted without authorizing allows", () => {
 });
 
 test("expanding path no longer shares literal allow coverage but keeps prior safety coverage", async () => {
-	const rule = "HostBash(custom '/tmp/*')";
-	const config = mergeConfig({ hostBash: { allow: [rule], deny: [rule], ask: [rule] } }, {}, "/work");
+	const rule = "bash(custom '/tmp/*')";
+	const config = mergeConfig({ allow: [rule], deny: [rule], ask: [rule] }, {}, "/work");
 	for (const [command, allowed] of [["custom '/tmp/*'", true], ["custom /tmp/*", false]] as const) {
 		const analysis = await analyzeHostCommand(command);
 		const matches = ruleCoverage(command, analysis, config, compileRules(config, api), api, true);
@@ -131,10 +131,10 @@ test("expanding path no longer shares literal allow coverage but keeps prior saf
 test("marker-matching allow rules are reported and exclude non-allow slots", async () => {
 	const command = "custom /tmp/*";
 	const analysis = await analyzeHostCommand(command);
-	const config = mergeConfig({ hostBash: {
-		allow: ["HostBash(custom @*)", `HostBash(/^custom ${analysis.calls[0].subject!.split(" ")[1].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$/)`, "HostBash(custom arg)"],
-		deny: ["HostBash(custom @*)"],
-	} }, {}, "/work");
+	const config = mergeConfig({
+		allow: ["bash(custom @*)", `bash(/^custom ${analysis.calls[0].subject!.split(" ")[1].replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$/)`, "bash(custom arg)"],
+		deny: ["bash(custom @*)"],
+	}, {}, "/work");
 	const compiled = compileRules(config, api);
 	const matches = markerMatchingRules(analysis, config, compiled, api, true);
 	assert.deepEqual(matches.map((r) => r.key), ["allow:0", "allow:1"]);
@@ -157,19 +157,19 @@ test("per-rule coverage agrees with isolated evaluator across redirects and safe
 		"custom $(date)", 'custom "arg" && other arg', "for x in a; do custom arg; done",
 	];
 	const patterns = [
-		"HostBash(*)", "HostBash(custom *)", 'HostBash(custom "arg")', "HostBash(custom arg)",
-		"HostBash(custom '/tmp/*')", "HostBash(custom * > *)", "HostBash(custom arg > /dev/null)",
-		"HostBash(custom $(date))", "HostBash(other arg)",
+		"bash(*)", "bash(custom *)", 'bash(custom "arg")', "bash(custom arg)",
+		"bash(custom '/tmp/*')", "bash(custom * > *)", "bash(custom arg > /dev/null)",
+		"bash(custom $(date))", "bash(other arg)",
 	];
 	for (const command of commands) {
 		const analysis = await analyzeHostCommand(command);
 		const dynamicPatterns = [analysis.canonicalJoin, analysis.previousCanonicalJoin, analysis.calls[0]?.subject, analysis.calls[0]?.previousSubject]
 			.filter((s): s is string => s != null)
-			.map((s) => `HostBash(/^${s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$/)`);
+			.map((s) => `bash(/^${s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$/)`);
 		for (const slot of ["deny", "ask", "allow"] as const) for (const rule of [...patterns, ...dynamicPatterns]) {
-			const config = mergeConfig({ hostBash: { [slot]: [rule] }, writeRoots: ["/work"] }, {}, "/work");
+			const config = mergeConfig({ [slot]: [rule], writeRoots: ["/work"] }, {}, "/work");
 			const coverage = ruleCoverage(command, analysis, config, compileRules(config, api), api, true);
-			const policy = { profile: "default", config, cwd: "/work", inherited: false, interactive: true } as const;
+			const policy = { profile: "work", config, cwd: "/work", inherited: false, interactive: true } as const;
 			const explanation = explainHostShellCommand({ kind: "host-shell", shell: "host-bash", command }, policy, analysis);
 			// A multi-step allow can be shadowed by an earlier prompting step in
 			// the aggregate. Inspect each evaluated step as well as the aggregate.
@@ -204,7 +204,7 @@ test("incremental eligibility classifies tilde gains and flags anything else", (
 });
 
 test("audit does not count incomplete or non-redirect-aware allows", async () => {
-	const config = mergeConfig({ hostBash: { allow: ["HostBash(*)", "HostBash(custom * > *)"], deny: ["HostBash(custom *)"] } }, {}, "/work");
+	const config = mergeConfig({ allow: ["bash(*)", "bash(custom * > *)"], deny: ["bash(custom *)"] }, {}, "/work");
 	for (const [command, expected] of [
 		["custom $(date)", ["deny:0"]],
 		["custom arg > /outside/out", ["deny:0", "allow:1"]],

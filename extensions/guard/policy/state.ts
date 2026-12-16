@@ -3,27 +3,26 @@
  * Runtime teardown precedes every mutation and publication in index.ts.
  * The footer, profile event and observation hook consume the derived views.
  *
- * Session-only: every session starts at "default"; nothing is persisted.
- * Step 5 adds the subagent
- * inheritance constraint: a child session starts in its inherited profile
- * and may only keep it or move to research; an invalid ambient contract
- * blocks the session entirely.
+ * Session-only: every session starts at "work"; nothing is persisted.
+ * Subagent inheritance constraint: a child session starts in its inherited
+ * profile and may only keep it or move to readonly; an invalid ambient
+ * contract blocks the session entirely.
  */
 
 import type { ResolvedGuardConfig } from "./config.ts";
 import { classifyToolCall, type ToolClass } from "./classes.ts";
 import type { GuardCall, PolicyState } from "./decision.ts";
-import { nextProfile, profileFooterLabel, type Profile } from "./profiles.ts";
+import { DEFAULT_PROFILE, detectSandbox, nextProfile, profileFooterLabel, type Profile } from "./profiles.ts";
 import type { InheritanceConstraint } from "./inheritance.ts";
 
 export interface GuardSessionState {
 	profile: Profile;
-	/** Resolved classifier model id for the auto footer label, when known. */
-	classifierLabel: string | null;
+	/** True when an OS sandbox marker (PI_GUARD_SANDBOX=1 / PI_YOLO=1) is active. */
+	sandbox: boolean;
 	/**
-	 * Step-5 subagent inheritance. null in ordinary sessions. A valid
+	 * Subagent inheritance. null in ordinary sessions. A valid
 	 * constraint pins the profile the child starts in; the child may only keep
-	 * it or switch to research. An error constraint blocks the session: no
+	 * it or switch to readonly. An error constraint blocks the session: no
 	 * executable runtime, every owned executor fails closed. Never persisted;
 	 * the extension entry point re-derives it from the process environment.
 	 */
@@ -34,7 +33,9 @@ export interface CreateStateOptions {
 	config: ResolvedGuardConfig;
 	cwd: string;
 	interactive: boolean;
-	/** Step-5 inheritance constraint captured once by the extension factory. */
+	/** Optional override for sandbox detection (defaults to detectSandbox()). */
+	sandbox?: boolean;
+	/** Inheritance constraint captured once by the extension factory. */
 	inherited?: InheritanceConstraint | null;
 }
 
@@ -43,14 +44,14 @@ export function createSessionState(options: CreateStateOptions): GuardSessionSta
 	void options.cwd;
 	void options.interactive;
 	return {
-		profile: options.inherited && "profile" in options.inherited ? options.inherited.profile : "default",
-		classifierLabel: null,
+		profile: options.inherited && "profile" in options.inherited ? options.inherited.profile : DEFAULT_PROFILE,
+		sandbox: options.sandbox ?? detectSandbox(),
 		inherited: options.inherited ?? null,
 	};
 }
 
 /**
- * Central profile-change validation for the step-5 inherited restriction.
+ * Central profile-change validation for the inherited restriction.
  * Every mutation path (set, cycle, commands, picker, reload, recovery) must
  * route through setProfile or cycleProfile, which both call this; nothing
  * may assign state.profile directly from a handler.
@@ -62,19 +63,16 @@ export function profileChangeAllowed(
 	if (state.inherited && "error" in state.inherited) {
 		return { ok: false, notice: `guard inheritance is invalid (${state.inherited.error}); profile changes are disabled` };
 	}
-	if (state.inherited && profile !== state.inherited.profile && profile !== "research") {
+	if (state.inherited && profile !== state.inherited.profile && profile !== "readonly") {
 		return {
 			ok: false,
-			// The ladder is not a permission ordering: default can allow what
-			// auto denies through classification, so there is no ceiling to
-			// clamp to. Refuse instead of silently choosing another profile.
-			notice: `inherited profile ${state.inherited.profile}: only "${state.inherited.profile}" and "research" are allowed in this subagent`,
+			notice: `inherited profile ${state.inherited.profile}: only "${state.inherited.profile}" and "readonly" are allowed in this subagent`,
 		};
 	}
 	return { ok: true };
 }
 
-/** Cycle to the next profile (unrestricted cycles to research). */
+/** Cycle to the next profile. */
 export function cycleProfile(
 	state: GuardSessionState,
 ): { ok: true; profile: Profile } | { ok: false; notice: string } {
@@ -86,7 +84,7 @@ export function cycleProfile(
 }
 
 /**
- * Set a profile directly. unrestricted is command-only (never in the cycle).
+ * Set a profile directly.
  */
 export function setProfile(
 	state: GuardSessionState,
@@ -111,6 +109,7 @@ export function toPolicyState(
 		cwd,
 		interactive,
 		inherited: state.inherited !== null,
+		sandbox: state.sandbox,
 	};
 }
 
@@ -124,14 +123,14 @@ export function profileEventPayload(state: GuardSessionState, config: ResolvedGu
 	return { profile: state.profile, readRoots: config.readRoots };
 }
 
-/** Footer label for the current state (blank in default). */
+/** Footer label for the current state (blank in solo work). */
 export function footerLabel(state: GuardSessionState): string {
 	const parts: string[] = [];
 	if (state.inherited) {
 		if ("error" in state.inherited) parts.push("inheritance invalid");
 		else parts.push(`inherited ${state.inherited.profile}`);
 	}
-	const label = profileFooterLabel(state.profile, state.classifierLabel ?? undefined);
+	const label = profileFooterLabel(state.profile, state.sandbox);
 	if (label) parts.push(label);
 	return parts.join(" | ");
 }

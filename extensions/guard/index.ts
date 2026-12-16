@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createGuardAskSelect } from "./ask-overlay.ts";
 import { homedir } from "node:os";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { GuardRuntime } from "./runtime.ts";
 import { validateReadGrant, validateReadRootSave } from "./policy/read-grants.ts";
@@ -14,14 +14,15 @@ import { BASH_PROMPT_SNIPPET, SHELL_TOOL_GUIDELINES, bashToolDescription, create
 import { createShellRenderCall, nativeBashRenderResult } from "./tools/shell-render.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
-import { clearUserModelPin, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type GuardConfigTransaction, type ResolvedGuardConfig } from "./policy/config.ts";
+import { clearUserModelPin, createConfigReloader, leftoverUserOnlyProjectKeys, loadConfig, loadUserConfigRaw, mergeConfig, userConfigPath, projectConfigPath, PROJECT_CONFIG_REL, resolvedClassifierConfig, saveToolRulesInTransaction, withGuardConfigTransaction, setUserModelPin, dedupe, type ConfigReloader, type GuardConfigTransaction, type ResolvedGuardConfig } from "./policy/config.ts";
 import { decide, explainHostShellCommand, pathInsideWriteRoots, qualifyingSwitchRungs, resolveDecision, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "./policy/decision.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
+import { clearWorkspaceRootsCache } from "./policy/paths.ts";
 import { makeIsProtectedPath } from "./policy/protected.ts";
 import { isOwnedExecutor, type OwnedExecutor } from "./policy/classes.ts";
 import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, structuredEffectSafety, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
 import { classificationName, formatExactToolRule, isMcpToolName, isValidRuleToolName, type ToolRule } from "./policy/rules.ts";
-import { computeMigration } from "./policy/migrate.ts";
+import { backupConfigFile, computeMigration } from "./policy/migrate.ts";
 import { classifyAction } from "./policy/classifier.ts";
 import { addToConfigScopeInTransaction, effectiveAllowSuggestion, mcpPrefillRule, readGrantSuggestion, webFetchAllowPrefill, webFetchDenyPrefill } from "./policy/suggest.ts";
 import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, parseWebFetchRuleLines, planAllowSave, planDenyRules, ruleToolForNamespace, validateMcpSave, validateShellAllowSave, validateShellSave, validateWebFetchSave } from "./policy/save.ts";
@@ -32,7 +33,7 @@ import { createSessionState, footerLabel, mapToolCallToGuardCall, profileEventPa
 import { constraintFromParse, INHERIT_ENV, INHERITANCE_VERSION, parseInheritance, type InheritanceConstraint, type InheritanceContract } from "./policy/inheritance.ts";
 import { CHILD_CONTRACT_ACK, CHILD_CONTRACT_REQUEST, EXTENSION_PRESENT_ACK, EXTENSION_PRESENT_REQUEST, SUBAGENT_SNAPSHOT_ACK, SUBAGENT_SNAPSHOT_REQUEST, type SubagentAckBase } from "./policy/handshake.ts";
 import { resolveWorkspaceScope, scopeContains, SessionShellRuleStore, type SessionShellScope } from "./session-shell-rules.ts";
-import { isProfile, ALL_PROFILES, PROFILE_LADDER, nextProfile, hostShellCell, type Profile } from "./policy/profiles.ts";
+import { DEFAULT_PROFILE, isProfile, ALL_PROFILES, PROFILE_LADDER, nextProfile, hostShellCell, type Profile } from "./policy/profiles.ts";
 import { GUARD_STATE_FALLBACK, GUARD_STATE_SECTION, renderGuardStateSection } from "./policy/mode-line.ts";
 import { modelLabel, pickableModels } from "../shared/model-selection.ts";
 import { createIgnoredPinNotifier, describeIgnoredPin, ignoredPinReasonText, resolveModel, type ResolvedModel } from "../shared/model-pin.ts";
@@ -104,6 +105,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	const inheritedContract: InheritanceContract | null = parsedInheritance.ok ? parsedInheritance.contract : null;
 	let state: GuardSessionState | null = null;
 	let config: ResolvedGuardConfig | null = null;
+	let reloader: ConfigReloader | null = null;
 	let runtime: GuardRuntime | null = null;
 	// One gate per factory serializes every guard-owned dialog. It is never
 	// replaced: a stale selector may still own the TUI's single dialog slot
@@ -130,6 +132,27 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	let shellAstNotified = false;
 	// Once-per-session notice for a failed prompt record (see recordPrompt).
 	let promptRecordWarned = false;
+	// Deduplicated warning key for config auto-reload failures/warnings.
+	let lastReloadWarningKey: string | null = null;
+
+	async function refreshConfigFromReloader(ctx: ExtensionContext): Promise<void> {
+		if (!reloader || !state || !runtime) return;
+		const reloaded = reloader.check();
+		if (!reloaded.changed) return;
+		if (reloaded.corrupt || reloaded.warnings.length > 0) {
+			const key = JSON.stringify({ corrupt: reloaded.corrupt, warnings: reloaded.warnings });
+			if (key !== lastReloadWarningKey) {
+				lastReloadWarningKey = key;
+				const msg = reloaded.warnings.length > 0
+					? reloaded.warnings.join("\n")
+					: "guard: config reload failed closed; allow rules disabled";
+				notify(ctx, msg, "warning");
+			}
+		} else {
+			lastReloadWarningKey = null;
+		}
+		await transition({ ...state }, reloaded.config, ctx);
+	}
 
 	function getAnnotations(name: string): ToolAnnotations | undefined {
 		if (annotationSnapshot === null) annotationSnapshot = pi.getAllTools().map((t) => ({ name: t.name, annotations: t.annotations }));
@@ -152,7 +175,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	function updateFooter(ctx: ExtensionContext): void {
 		try {
 			const label = [state ? footerLabel(state) : "", runtime?.teardownFailure ? "execution blocked (unresolved teardown)" : ""].filter(Boolean).join(" | ");
-			ctx.ui.setStatus("guard", label ? ctx.ui.theme.fg(state?.profile === "unrestricted" ? "error" : "warning", `guard: ${label}`) : undefined);
+			ctx.ui.setStatus("guard", label ? ctx.ui.theme.fg(state?.profile === "yolo" ? "error" : "warning", `guard: ${label}`) : undefined);
 		} catch { /* best effort */ }
 	}
 	function emitProfile(ctx: ExtensionContext): void {
@@ -288,17 +311,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	 * classifier model available" path applies.
 	 */
 	function resolveClassifier(ctx: ExtensionContext): ResolvedModel {
-		const resolved = resolveModel(config?.model, ctx.model, ctx.modelRegistry);
+		const resolved = resolveModel(undefined, ctx.model, ctx.modelRegistry);
 		if (!resolved.pinned && resolved.model && !ctx.modelRegistry.hasConfiguredAuth(resolved.model)) return { ...resolved, model: undefined };
 		return resolved;
 	}
 	function classifierModel(ctx: ExtensionContext): Model<Api> | undefined {
 		return resolveClassifier(ctx).model;
 	}
-	/** Recompute the session's classifier label after a config change, then publish: startSession only computes it once, so a /guard reload or a /guard model write would otherwise leave a stale label in the footer. */
 	function refreshClassifierLabel(ctx: ExtensionContext): void {
 		if (!state) return;
-		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		publish(ctx);
 	}
 	async function classify(call: GuardCall, ctx: ExtensionContext) {
@@ -487,11 +508,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 	}
 	async function startSession(ctx: ExtensionContext, fresh: boolean): Promise<void> {
+		clearWorkspaceRootsCache();
 		if (fresh) {
 			pinNotifier.reset();
 			projectPinKeysNotified = false;
 			shellAstNotified = false;
 			promptRecordWarned = false;
+			lastReloadWarningKey = null;
 		}
 		if (runtime) {
 			dialogs.invalidate("approval expired after a session replacement");
@@ -499,25 +522,25 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 		lastCtx = ctx;
 		if (fresh || !state || !config) {
-			config = loadConfig(ctx.cwd);
+			reloader = createConfigReloader(ctx.cwd);
+			config = reloader.get();
 			sessionReadRoots = [];
 			sessionShellRules.reset();
 			state = createSessionState({ config, cwd: ctx.cwd, interactive: ctx.hasUI, inherited: inheritedConstraint });
 		} else if (config.cwd !== ctx.cwd) {
-			config = loadConfig(ctx.cwd);
+			reloader = createConfigReloader(ctx.cwd);
+			config = reloader.get();
 		}
 		annotationSnapshot = null;
 		classifierCache.clear();
 		if (inheritedConstraint && "error" in inheritedConstraint) {
 			// Invalid inheritance: keep the explicit blocked state, never an
-			// executable default-profile runtime. Owned executors fail closed
+			// executable work-profile runtime. Owned executors fail closed
 			// because policyFor() and authorize() require a runtime.
-			state.classifierLabel = null;
 			notify(ctx, `guard: subagent inheritance is invalid; guard is blocked for this session: ${inheritedConstraint.error}`, "warning");
 			publish(ctx);
 			return;
 		}
-		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		runtime = new GuardRuntime({
 			policy: toPolicyState(state, effectiveConfig(), ctx.cwd, ctx.hasUI),
 			onWarning: (message) => { updateFooter(ctx); notify(ctx, message, "warning"); },
@@ -547,9 +570,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				initialized: state !== null,
 				inheritanceError: inherited !== null && "error" in inherited ? inherited.error : null,
 				teardownFailure: runtime?.teardownFailure ?? null,
-				profile: state?.profile ?? "default",
+				profile: state?.profile ?? DEFAULT_PROFILE,
 				inheritedProfile: inherited !== null && "profile" in inherited ? inherited.profile : null,
 				interactive: ctx.hasUI,
+				sandbox: state?.sandbox,
 				shellAstDiagnostic: shellAstStatus().available ? null : shellAstStatus().diagnostic,
 			});
 		} catch {
@@ -573,7 +597,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	// the profile event payload carries no classifier field.
 	pi.on("model_select", async (_event, ctx) => {
 		if (!state || !runtime) return;
-		try { state.classifierLabel = classifierModel(ctx)?.id ?? null; } catch { state.classifierLabel = null; }
 		updateFooter(ctx);
 	});
 	pi.on("session_shutdown", async () => {
@@ -616,6 +639,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const nested = callIsNested(event.toolCallId, event.parentToolCallId);
 		let decided: (() => PromptRecordBase) | null = null;
 		try {
+			await refreshConfigFromReloader(ctx);
 			const input = (event.input ?? {}) as Record<string, unknown>;
 			const policy = policyFor(ctx);
 			const mapped = mappedCall(event.toolName, input);
@@ -677,7 +701,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
 		const canSave = !remote && isValidRuleToolName(tool);
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
-			try { return readFileSync(path, "utf8"); }
+			try {
+				const stat = lstatSync(path);
+				if (stat.isSymbolicLink() || !stat.isFile()) {
+					throw new Error(`guard config is a symlink or non-regular file: ${path}`);
+				}
+				return readFileSync(path, "utf8");
+			}
 			catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; }
 		});
 		const sameCall = () => {
@@ -687,6 +717,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		let defaultRuleStrings: string[] | undefined;
 		let defaultParsed: ToolRule[] | undefined;
 		for (;;) {
+			await refreshConfigFromReloader(ctx);
 			const epoch = rt.epoch;
 			assertCallActive(signal);
 			assertDialogCurrent(rt, epoch, ctx, cwd, "guard: structured authorization expired");
@@ -694,7 +725,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const rawDisk = JSON.stringify(diskContents());
 			const disk = loadConfig(cwd);
 			if (JSON.stringify(diskContents()) !== rawDisk) throw new Error("guard config changed during read");
-			if (configSignature(disk) !== configSignature(config!)) throw new Error("guard config changed; reload before authorizing structured calls");
 			let used = false;
 			const handoff = () => {
 				if (used) throw new Error("guard: structured authorization already used");
@@ -801,7 +831,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	}
 	pi.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "grep" && event.toolName !== "ffgrep") return;
-		try { return filterSearchResult(event as unknown as SearchResultEvent, { profile: state?.profile ?? "default", cwd: ctx.cwd, config: effectiveConfig() }); }
+		try { return filterSearchResult(event as unknown as SearchResultEvent, { profile: state?.profile ?? DEFAULT_PROFILE, cwd: ctx.cwd, config: effectiveConfig() }); }
 		catch { return { content: [{ type: "text" as const, text: "Search result suppressed by guard: unable to safely filter masked files." }], details: undefined, isError: true }; }
 	});
 
@@ -896,13 +926,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 		const mapped = mapping.call;
 		if (mapped.kind !== "local-write" || mapped.path === undefined) return undefined;
-		const policy = policyFor(ctx);
-		const offerSwitch = state?.profile === "default"
-			&& pathInsideWriteRoots(mapped.path, policy.config)
-			&& !makeIsProtectedPath(policy.config)(mapped.path);
-		// The lease has been released: the switch transition below can no longer
-		// cancel its own dialog. Every answer is one record; the dialog time
-		// covers the whole lease and never the classifier that preceded it.
+		const offerSwitch = false;
+		// The lease has been released. Every answer is one record; the dialog time
+		// covers the whole lease.
 		const { outcome, dialogMs } = await runPromptLease(rt, ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", (dialogSignal) => runWriteEditPrompt({
 			io: promptIO(ctx),
 			signal: dialogSignal,
@@ -915,26 +941,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
 			return undefined;
 		}
-		if (outcome.kind === "deny-once") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
-			deliverSteering(outcome.steering, undefined, rt, epoch, cwd);
-			return { block: true, reason: "guard: write/edit denied" };
-		}
-		// switch-to-allow-edits: land the rung through the same transition path
-		// as the profile commands (inherited restrictions are honored), then
-		// approve the current call. A refused or failed transition denies the call.
-		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "switch-profile", { dialogMs, switchedTo: "allow-edits" }));
-		if (rt !== runtime || epoch !== rt.epoch || !state || !config || rt.teardownFailure) throw promptRefusal("expired", "guard: approval expired after a policy change", () => base(decision.reason));
-		const next = { ...state };
-		const applied = setProfile(next, "allow-edits");
-		if (!applied.ok) return blockWithRecord(ctx, () => base(decision.reason), `guard: ${applied.notice}`, dialogMs);
-		try {
-			await transition(next, config, ctx);
-			notify(ctx, "Profile: allow-edits (this session only)");
-			return undefined;
-		} catch (err) {
-			return blockWithRecord(ctx, () => base(decision.reason), `guard: profile transition failed; write/edit denied: ${String(err)}`, dialogMs);
-		}
+		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
+		deliverSteering(outcome.kind === "deny-once" ? outcome.steering : undefined, undefined, rt, epoch, cwd);
+		return { block: true, reason: "guard: write/edit denied" };
 	}
 	/** Enforce web_fetch and MCP calls in tool_call with interactive rule saving. */
 	async function enforceRemoteRule(
@@ -1133,6 +1142,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			throw promptRefusal(decision.nonInteractive ? "headless-deny" : "deny", `guard: ${labeled.reason}`, () => base("deny", labeled.reason));
 		}
 		for (;;) {
+			rt.assertAvailable();
+			assertCallActive(signal);
+			await refreshConfigFromReloader(ctx);
 			rt.assertAvailable();
 			assertCallActive(signal);
 			const epoch = rt.epoch;
@@ -1475,6 +1487,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			// so the entry enforces isAbsolute itself: no dialog, no policy
 			// evaluation, and the request is judged only on the resolved location.
 			if (!isAbsolute(requestPath)) return errorResult("request_read_access requires an absolute path; resolve the path first.");
+			await refreshConfigFromReloader(ctx);
+			rt.assertAvailable();
 			const cwd = rt.policy.cwd;
 			// Captured before the decisionFor self-check: the classifier call can
 			// take seconds, and an epoch advance that keeps the same runtime
@@ -1677,7 +1691,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		if (inheritedContract.profile !== request.profile) { refuse("child contract profile mismatch"); return; }
 		if (!state || !runtime) { refuse("guard session state not initialized"); return; }
 		if (!state.inherited || !("profile" in state.inherited) || state.inherited.profile !== inheritedContract.profile) { refuse("the inherited restriction is not installed"); return; }
-		if (state.profile !== inheritedContract.profile && state.profile !== "research") { refuse(`current profile ${state.profile} is outside the inherited restriction`); return; }
+		if (state.profile !== inheritedContract.profile && state.profile !== "readonly") { refuse(`current profile ${state.profile} is outside the inherited restriction`); return; }
 		try { runtime.assertAvailable(); } catch (err) { refuse(String(err instanceof Error ? err.message : err)); return; }
 		pi.events.emit(CHILD_CONTRACT_ACK, { version: 1, ok: true, nonce: request.nonce as string, inherited: inheritedContract.profile, profile: state.profile });
 	});
@@ -1706,9 +1720,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 	}
 	async function pickProfile(ctx: ExtensionContext): Promise<void> {
-		const current = state?.profile ?? "default";
+		const current = state?.profile ?? DEFAULT_PROFILE;
 		if (!ctx.hasUI || !state) { notify(ctx, `Profile (this session): ${current}`); return; }
-		// Step 5: children may only pick their inherited profile or research.
+		// Children may only pick their inherited profile or readonly.
 		// The current profile stays in the list, marked "(current)"; picking it
 		// re-applies it exactly like any other selection.
 		const allowed = ALL_PROFILES.filter((p) => profileChangeAllowed(state!, p).ok);
@@ -1771,7 +1785,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	async function pickClassifierPin(ctx: ExtensionContext): Promise<void> {
 		if (!ctx.hasUI) {
 			const resolved = resolveClassifier(ctx);
-			let status = `guard: classifier: ${config?.model ?? "(session model)"}`;
+			let status = `guard: classifier: (session model)`;
 			if (resolved.ignoredPin) status += ` (ignored: ${ignoredPinReasonText(resolved.ignoredPin.reason)}; using ${resolved.model ? modelLabel(resolved.model) : "no model"})`;
 			notify(ctx, `${status}\n/guard model  Pick the classifier model (saved to user config) | /guard model clear  Remove the pin (use the session model)`);
 			return;
@@ -1826,13 +1840,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	/** Danger notices emitted at warning level whenever a host-powered profile
 	 *  is applied, regardless of entry path (picker, command, cycle shortcut). */
 	const PROFILE_DANGER_NOTICES: Partial<Record<Profile, string>> = {
-		yolo: "guard: yolo allows every bash command except deny/ask rule matches",
-		unrestricted: "guard: unrestricted ignores all rules",
+		yolo: "guard: yolo allows every non-secret tool call except explicit deny/ask rule matches",
 	};
 	/** Picker label for one profile: the danger annotation, then "(current)". */
 	function profilePickerLabel(profile: Profile, current: Profile): string {
 		const base = profile === "yolo" ? "⚠️ yolo (dangerous: host access)"
-			: profile === "unrestricted" ? "⚠️ unrestricted (rules ignored)"
 			: profile;
 		return profile === current ? `${base} (current)` : base;
 	}
@@ -1896,9 +1908,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				const fresh = computeMigration(homedir(), ctx.cwd);
 				if (JSON.stringify([fresh.user.nextConfig, fresh.project.nextConfig]) !== JSON.stringify([report.user.nextConfig, report.project.nextConfig])) throw new Error("guard: migration sources changed; preview again before saving");
 				for (const scope of scopes) {
+					const targetPath = scope === "user" ? userConfigPath() : projectConfigPath(ctx.cwd);
+					backupConfigFile(targetPath);
 					tx.write(scope, report[scope].nextConfig);
 					added += report[scope].changes;
-					written.push(`${scope === "user" ? userConfigPath() : projectConfigPath(ctx.cwd)} (${report[scope].changes} change(s))`);
+					written.push(`${targetPath} (${report[scope].changes} change(s))`);
 				}
 				return mergeConfig(tx.user, tx.project, ctx.cwd, homedir());
 			}) }, { epoch, check: () => assertOwnerLive(ownership) });
@@ -1918,23 +1932,23 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		let resolved: ResolvedModel;
 		try { resolved = resolveClassifier(ctx); } catch { resolved = { pinned: false }; }
 		const effective = resolved.model ? modelLabel(resolved.model) : "none (no model with configured auth)";
-		const pin = config?.model ? `pin ${config.model}${resolved.ignoredPin ? ` (ignored: ${ignoredPinReasonText(resolved.ignoredPin.reason)})` : ""}` : "no pin (session model)";
-		return `classifier: ${pin}; effective: ${effective}`;
+		return `classifier: no pin (session model); effective: ${effective}`;
 	}
 	function showList(ctx: ExtensionContext): void {
 		if (!state || !config) { notify(ctx, "guard: no active session state yet."); return; }
 		const cfg = effectiveConfig();
 		const inheritedLine = !state.inherited ? null
 			: "error" in state.inherited ? `inherited (subagent): INVALID (${state.inherited.error}); guard is blocked`
-			: `inherited (subagent): ${state.inherited.profile} (only "${state.inherited.profile}" and "research" are allowed)`;
+			: `inherited (subagent): ${state.inherited.profile} (only "${state.inherited.profile}" and "readonly" are allowed)`;
 		notify(ctx, [
-			`profile (this session): ${state.profile}`,
+			`profile (this session): ${state.profile}${state.sandbox ? " [sandbox]" : ""}`,
 			...(inheritedLine ? [inheritedLine] : []),
 			`unresolved teardown: ${runtime?.teardownFailure ?? "none"}`,
 			`protected paths (top level): ${[...PROTECTED_TOP_LEVEL, ...cfg.protectedPaths].join(", ")}`,
-			`mask exceptions: ${cfg.maskExceptions.join(", ") || "(none)"}`,
+			`secret mask exceptions: ${cfg.secretMaskExceptions.join(", ") || "(none)"}`,
 			`web_fetch allowlist: ${cfg.webFetchAllow.length} pattern(s)`,
 			`persistent host-shell rules: ${config.hostBash.deny.length} deny, ${config.hostBash.ask.length} ask, ${config.hostBash.allow.length} allow`,
+			`persistent exec rules: ${config.execRules.deny.length} deny, ${config.execRules.ask.length} ask, ${config.execRules.allow.length} allow`,
 			`persistent web_fetch rules: ${config.webFetchRules.deny.length} deny, ${config.webFetchRules.ask.length} ask, ${config.webFetchRules.allow.length} allow`,
 			`persistent MCP rules: ${config.mcpRules.deny.length} deny, ${config.mcpRules.ask.length} ask, ${config.mcpRules.allow.length} allow`,
 			`persistent tool rules: ${config.toolRules.deny.length} deny, ${config.toolRules.ask.length} ask, ${config.toolRules.allow.length} allow`,
@@ -1953,17 +1967,17 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		getArgumentCompletions: (prefix) => {
 			const inheritedProfile = state?.inherited && "profile" in state.inherited ? state.inherited.profile : null;
 			const selectable = inheritedProfile
-				? ALL_PROFILES.filter((p) => p === inheritedProfile || p === "research")
+				? ALL_PROFILES.filter((p) => p === inheritedProfile || p === "readonly")
 				: ALL_PROFILES;
-			const filtered = ["help", "list", "reload", "profile", "model", "model clear", ...selectable.map((p) => `profile ${p}`), "migrate", "migrate dry", "debug on", "debug off"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
+			const filtered = ["help", "list", "reload", "profile", ...selectable.map((p) => `profile ${p}`), "migrate", "migrate dry", "debug on", "debug off"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
 			return filtered.length ? filtered : null;
 		},
 		handler: async (args, ctx) => {
 			const command = args.trim();
 			if (!command || command === "profile") { await pickProfile(ctx); return; }
 			if (command === "help") {
-				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy", "/guard reload            Reload guard.json", "/guard model             Pick the classifier model (saved to user config)", "/guard model clear       Remove the classifier pin (use the session model)", "/guard migrate [dry]     Preview before confirming migration & normalization", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}; unrestricted is command-only.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash, write/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools remain observe-only (grep results are secret-filtered).",
-				"Approval prompts: Allow once, Allow for this session (memory-only rules for this workspace and its subdirectories, never written to config), and project/user saves. /guard list shows the session records.", "Headless prompts deny. Raw descendants may escape tracking; tightening cannot undo previous host effects.", "Subagent children inherit this session's effective profile at each spawn and cannot leave it except for research (guard:subagent-snapshot-request)."].join("\n"));
+				notify(ctx, ["guard: usage", "/guard [profile <name>]  Pick or set the session profile", "/guard list              Inspect effective policy", "/guard reload            Reload guard.json", "/guard migrate [dry]     Preview before confirming migration & normalization", "/guard debug on|off      Live enforcement/observation decisions", `Profiles: ${PROFILE_LADDER.join(" -> ")}.`, `Cycle shortcut: ${config?.cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT}`, "Guard ENFORCES bash, write/edit, web_fetch, MCP, and enrolled structured tools; other non-owned tools remain observe-only (grep results are secret-filtered).",
+				"Approval prompts: Allow once, Allow for this session (memory-only rules for this workspace and its subdirectories, never written to config), and project/user saves. /guard list shows the session records.", "Headless prompts deny. Raw descendants may escape tracking; tightening cannot undo previous host effects.", "Subagent children inherit this session's effective profile at each spawn and cannot leave it except for readonly (guard:subagent-snapshot-request)."].join("\n"));
 				return;
 			}
 			if (command === "list") { showList(ctx); return; }
@@ -1986,7 +2000,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			if (command === "reload") {
 				if (!state || !runtime) { notify(ctx, "guard: no active runtime (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
-				const nextConfig = loadConfig(ctx.cwd);
+				clearWorkspaceRootsCache();
+				lastReloadWarningKey = null;
+				reloader = createConfigReloader(ctx.cwd);
+				const nextConfig = reloader.get();
 				await transition({ ...state! }, nextConfig, ctx);
 				for (const warning of (nextConfig as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
 				warnUnknownStructuredTools(ctx, nextConfig);
@@ -2003,7 +2020,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		},
 	});
 	pi.registerShortcut((loadUserConfigRaw().cycleShortcut ?? DEFAULT_CYCLE_SHORTCUT) as Parameters<ExtensionAPI["registerShortcut"]>[0], {
-		description: "Cycle guard profile (research -> default -> allow-edits -> auto -> trusted -> yolo; this session only)",
+		description: "Cycle guard profile (readonly -> work -> yolo; this session only)",
 		handler: async (ctx) => {
 			if (!state) return;
 			await applyProfile(nextProfile(state.profile), ctx);

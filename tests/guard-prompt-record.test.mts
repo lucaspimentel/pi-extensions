@@ -301,8 +301,8 @@ test("a hook-level policy deny records one refusal with the decision fields", ()
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
 	await startSession(h, ctx);
-	// The research profile denies host shell execution outright.
-	await setProfile(h, ctx, "research");
+	// The readonly profile denies host shell execution outright.
+	await setProfile(h, ctx, "readonly");
 	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_deny_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
 	assert.equal(blocked?.block, true);
 	assert.equal(typeof blocked?.reason, "string");
@@ -314,7 +314,7 @@ test("a hook-level policy deny records one refusal with the decision fields", ()
 	assert.equal(data.kind, "host-shell");
 	assert.equal(data.action, "deny");
 	assert.equal(data.outcome, "deny");
-	assert.equal(data.profile, "research");
+	assert.equal(data.profile, "readonly");
 	assert.equal(data.fromCodemode, false);
 	assert.equal(data.toolCallId, "call_deny_1");
 	assert.equal(data.reason, blocked?.reason, "the recorded reason is the block the model saw");
@@ -330,7 +330,7 @@ test("a nested call records fromCodemode, still exactly once", () => withTempHom
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
 	await startSession(h, ctx);
-	await setProfile(h, ctx, "research");
+	await setProfile(h, ctx, "readonly");
 	const blocked = await toolCall(h, {
 		toolName: "bash", toolCallId: "call_nested_2/1", parentToolCallId: "call_nested_2",
 		input: { command: "touch /var/tmp/guard-record-probe" },
@@ -477,7 +477,7 @@ test("a failed write warns once per session and never changes enforcement", () =
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
 	await startSession(h, ctx);
-	await setProfile(h, ctx, "research");
+	await setProfile(h, ctx, "readonly");
 	h.appendEntryThrows = true;
 	const first = await toolCall(h, { toolName: "bash", toolCallId: "call_warn_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
 	const second = await toolCall(h, { toolName: "bash", toolCallId: "call_warn_2", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);

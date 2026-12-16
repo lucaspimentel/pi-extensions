@@ -734,21 +734,21 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 						return "Allow once";
 					};
 					const params = { action: "pr_comment", repo: "o/r", pr: 5, body: "hi" };
-					if (profile === "research") {
-						await assert.rejects(ghWrite.execute("call-1", params, undefined, undefined, ctx), /denied in research/i);
+					if (profile === "readonly") {
+						await assert.rejects(ghWrite.execute("call-1", params, undefined, undefined, ctx), /denied in readonly/i);
 					} else {
 						const res = await ghWrite.execute("call-1", params, undefined, undefined, ctx);
 						assert.equal(res.details.outcome, "applied", profile);
 					}
 					assert.deepEqual(seenOptions, [], profile);
-					if (profile !== "research") {
+					if (profile !== "readonly") {
 						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 						assert.equal(unruled.details.outcome, "applied", profile);
 						assert.deepEqual(seenOptions, ["Allow once", "Deny"], profile);
 					}
 				}
-				// An un-allowlisted subject still prompts once in trusted; ask rule prompts in trusted; deny rule blocks without prompting even in trusted/yolo.
-				await commands.get("guard")("profile trusted", ctx);
+				// An un-allowlisted subject still prompts once in work; ask rule prompts in work; deny rule blocks without prompting even in work/yolo.
+				await commands.get("guard")("profile work", ctx);
 				let otherOptions: string[] = [];
 				ctx.ui.select = async (_title: string, options: string[]) => {
 					otherOptions = options;
@@ -775,8 +775,8 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 					/tool rule denies/i,
 				);
 
-				// Headless contexts (such as subagents) allow allowlisted calls and deny unruled prompts in default.
-				await commands.get("guard")("profile default", ctx);
+				// Headless contexts (such as subagents) allow allowlisted calls and deny unruled prompts in work.
+				await commands.get("guard")("profile work", ctx);
 				ctx.hasUI = false;
 				const headlessAllowed = await ghWrite.execute("call-3a", { action: "pr_comment", repo: "o/r", pr: 5, body: "hi" }, undefined, undefined, ctx);
 				assert.equal(headlessAllowed.details.outcome, "applied");

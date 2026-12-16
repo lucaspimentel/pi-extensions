@@ -15,7 +15,7 @@ import { CHILD_CONTRACT_ACK, CHILD_CONTRACT_REQUEST } from "../../../extensions/
 import { INHERIT_ENV, serializeInheritance } from "../../../extensions/guard/policy/inheritance.ts";
 
 const scenario = process.argv[2] ?? "ok";
-const PROFILE = "auto";
+const PROFILE = "work";
 const NONCE = "driver-nonce-0123456789abcdef";
 
 if (scenario === "no-env") {
@@ -53,7 +53,7 @@ bus.on(CHILD_CONTRACT_REQUEST, (raw) => {
 		case "wrong-nonce":
 			return ack({ version: 1, ok: true, nonce: "different-nonce", inherited: PROFILE, profile: PROFILE });
 		case "wrong-profile":
-			return ack({ version: 1, ok: true, nonce: request.nonce, inherited: "default", profile: "default" });
+			return ack({ version: 1, ok: true, nonce: request.nonce, inherited: "yolo", profile: "yolo" });
 		case "wrong-version":
 			return ack({ version: 2, ok: true, nonce: request.nonce, inherited: PROFILE, profile: PROFILE });
 		case "refuse":

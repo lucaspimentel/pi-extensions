@@ -1,175 +1,110 @@
 /**
- * Guard's seven-profile ladder and the per-profile decision cells.
+ * Guard v2's profile ladder and sandbox detection.
  *
- * Session-only: every session starts at "default", nothing is persisted.
- * The ladder is the ctrl+alt+g cycle order: research -> default ->
- * allow-edits -> auto -> trusted -> yolo -> research. "unrestricted" is NEVER
- * in the cycle: it is reachable only with `/guard profile unrestricted`, so
- * one keypress cannot drop the deny rules; cycling from unrestricted goes to
- * research.
- *
- * Cell semantics (docs/guard-design.md, Profiles):
- *
- |                          | research | default | allow-edits | auto      | trusted | yolo   | unrestricted |
- | bash / pwsh               | read-only tier (bash), deny (pwsh) | rules->tier->prompt | as default | rules->tier->classify | rules->tier->allow | deny/ask rules, else allow | allow |
- | write/edit (non-protected)| deny     | prompt*  | roots*      | roots+    | allow   | allow  | allow        |
- | protected-path write      | deny     | prompt  | prompt      | prompt    | prompt  | allow  | allow        |
- | local reads               | as default | roots** | as default | as default | as default | allow | allow      |
- | secret-mask read          | deny     | deny    | deny        | deny      | deny    | allow  | allow        |
- | web_fetch outside allow   | prompt   | prompt  | prompt      | classify  | allow   | allow  | allow        |
- | other remote reads        | allow    | allow   | allow       | allow     | allow   | allow  | allow        |
- | remote writes             | deny     | prompt  | prompt      | classify  | allow   | allow  | allow        |
- | meta                      | allow    | allow   | allow       | allow     | allow   | allow  | allow        |
- *
- *   *  default prompts every non-protected write/edit (in-root or not); the
- *      dialog offers the one-time approval and, for in-root targets, the
- *      switch to allow-edits (docs/guard-design.md, Write/edit enforcement).
- *   *  allow-edits: allowed inside cwd and configured write roots, prompt
- *      outside (the rung's purpose).
- *   +  auto gates the classifier behind write-root containment: out-of-root
- *      writes always prompt; in-root writes are classified.
- *   ** allowed inside cwd and configured read roots, prompt outside.
- *
- * "classify" cells resolve through the LLM classifier (an injected strategy,
- * see decision.ts). The classifier never runs for any other cell.
+ * Session-only: every session starts at "work" unless constrained by
+ * PI_GUARD_INHERIT; nothing is persisted.
+ * The ladder is the ctrl+alt+g cycle order: readonly -> work -> yolo -> readonly.
  */
 
-export type Profile = "research" | "default" | "allow-edits" | "auto" | "trusted" | "yolo" | "unrestricted";
+export type Profile = "readonly" | "work" | "yolo";
 
-/** Cycle order for ctrl+alt+g and the /guard picker; unrestricted is excluded. */
-export const PROFILE_LADDER: readonly Profile[] = ["research", "default", "allow-edits", "auto", "trusted", "yolo"];
+export const DEFAULT_PROFILE: Profile = "work";
 
-/** Every valid profile: the ladder plus the command-only unrestricted. */
-export const ALL_PROFILES: readonly Profile[] = [...PROFILE_LADDER, "unrestricted"];
+/** Cycle order for ctrl+alt+g and the /guard picker. */
+export const PROFILE_LADDER: readonly Profile[] = ["readonly", "work", "yolo"];
+
+/** Every valid profile. */
+export const ALL_PROFILES: readonly Profile[] = PROFILE_LADDER;
 
 export function isProfile(value: unknown): value is Profile {
 	return typeof value === "string" && (ALL_PROFILES as readonly string[]).includes(value);
 }
 
-/**
- * The next profile in the cycle, wrapping around. Cycling from unrestricted
- * goes to research (unrestricted itself is never in the cycle).
- */
+/** The next profile in the cycle, wrapping around. */
 export function nextProfile(current: Profile): Profile {
-	if (current === "unrestricted") return "research";
 	const i = PROFILE_LADDER.indexOf(current);
 	return PROFILE_LADDER[(i + 1) % PROFILE_LADDER.length];
 }
 
 /**
- * Static (non-classifier) action for a tool-class cell. "classify" means the
- * auto profile's LLM classifier screens the call; it never appears outside
- * the auto column.
+ * Explicit OS-sandbox detection from launcher environment markers.
+ * Never probes the filesystem heuristically.
  */
-export type CellAction = "allow" | "prompt" | "deny" | "classify";
+export function detectSandbox(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+	return env.PI_GUARD_SANDBOX === "1" || env.PI_YOLO === "1";
+}
 
 /**
- * The bash / pwsh cell per profile (pwsh is Windows-only, same tier).
- * Research is handled before the cell in decision.ts (read-only tier for
- * bash, deny for pwsh); the "deny" here is the pwsh result.
+ * Static action for a tool-class cell.
+ */
+export type CellAction = "allow" | "prompt" | "deny";
+
+/**
+ * Legacy compat cell: bash / pwsh per profile.
  */
 export function hostShellCell(profile: Profile): CellAction {
 	switch (profile) {
-		case "research": return "deny";
-		case "default":
-		case "allow-edits": return "prompt";
-		case "auto": return "classify";
-		case "trusted":
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly": return "deny";
+		case "work": return "prompt";
+		case "yolo": return "allow";
 	}
 }
 
 /**
- * The write/edit cell per profile. "roots" means: allowed inside cwd and the
- * configured write roots, prompt outside (default and allow-edits profiles).
+ * Legacy compat cell: write/edit per profile. "roots" means allowed inside
+ * workspace roots and configured write roots, prompt outside.
  */
 export function writeEditCell(profile: Profile): CellAction | "roots" {
 	switch (profile) {
-		case "research": return "deny";
-		case "default": return "prompt";
-		case "allow-edits": return "roots";
-		case "auto": return "classify";
-		case "trusted":
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly": return "deny";
+		case "work": return "roots";
+		case "yolo": return "allow";
 	}
 }
 
-/** The protected-path write cell per profile. */
+/** Legacy compat cell: protected-path write per profile. */
 export function protectedPathCell(profile: Profile): CellAction {
 	switch (profile) {
-		case "research": return "deny";
-		case "default":
-		case "allow-edits":
-		case "auto":
-		case "trusted": return "prompt";
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly": return "deny";
+		case "work": return "prompt";
+		case "yolo": return "allow";
 	}
 }
 
-/**
- * The local-read cell per profile. "roots" means: allowed inside cwd and the
- * configured read roots, prompt outside. research/auto/trusted read "as
- * default" per the design table, which is the same roots cell.
- */
+/** Legacy compat cell: local-read per profile. */
 export function localReadCell(profile: Profile): "roots" | "allow" {
 	switch (profile) {
-		case "research":
-		case "default":
-		case "allow-edits":
-		case "auto":
-		case "trusted": return "roots";
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly":
+		case "work": return "roots";
+		case "yolo": return "allow";
 	}
 }
 
-/** The secret-mask read cell (path-level only in step 2; see decision.ts). */
-export function maskReadCell(profile: Profile): CellAction {
-	switch (profile) {
-		case "research":
-		case "default":
-		case "allow-edits":
-		case "auto":
-		case "trusted": return "deny";
-		case "yolo":
-		case "unrestricted": return "allow";
-	}
+/** Legacy compat cell: secret-mask read is denied in all profiles. */
+export function maskReadCell(_profile: Profile): CellAction {
+	return "deny";
 }
 
-/**
- * The exfil-capable remote read cell (web_fetch to a domain outside the
- * allowlist; data rides in the URL) per profile.
- */
+/** Legacy compat cell: exfil-capable remote read (unallowlisted web_fetch). */
 export function exfilRemoteReadCell(profile: Profile): CellAction {
 	switch (profile) {
-		case "research":
-		case "default":
-		case "allow-edits": return "prompt";
-		case "auto": return "classify";
-		case "trusted":
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly":
+		case "work": return "prompt";
+		case "yolo": return "allow";
 	}
 }
 
-/** Other remote reads (web_search, pup, Jira/Slack reads) are always allowed. */
+/** Other remote reads (web_search, gh_read, gitlab_read, jira_read) are always allowed. */
 export function otherRemoteReadCell(_profile: Profile): CellAction {
 	return "allow";
 }
 
-/** The remote write cell (Slack posts, MCP writes, pup writes) per profile. */
+/** Legacy compat cell: remote write per profile. */
 export function remoteWriteCell(profile: Profile): CellAction {
 	switch (profile) {
-		case "research": return "deny";
-		case "default":
-		case "allow-edits": return "prompt";
-		case "auto": return "classify";
-		case "trusted":
-		case "yolo":
-		case "unrestricted": return "allow";
+		case "readonly": return "deny";
+		case "work": return "prompt";
+		case "yolo": return "allow";
 	}
 }
 
@@ -179,16 +114,13 @@ export function metaCell(_profile: Profile): CellAction {
 }
 
 /**
- * Footer label for a profile. Default is blank: no footer noise.
+ * Footer label for a profile and sandbox state.
+ * Solo "work" is blank: no footer noise.
  */
-export function profileFooterLabel(profile: Profile, classifierModelId: string | undefined): string {
+export function profileFooterLabel(profile: Profile, sandbox = false): string {
 	switch (profile) {
-		case "research": return "research";
-		case "default": return "";
-		case "allow-edits": return "allow-edits";
-		case "auto": return classifierModelId ? `auto: ${classifierModelId}` : "auto (no classifier)";
-		case "trusted": return "trusted";
-		case "yolo": return "yolo";
-		case "unrestricted": return "unrestricted";
+		case "readonly": return "readonly";
+		case "work": return sandbox ? "work [sandbox]" : "";
+		case "yolo": return sandbox ? "yolo [sandbox]" : "yolo";
 	}
 }

@@ -111,14 +111,20 @@ export interface WebFetchRule {
 	raw: string;
 }
 
+export interface ExecRule {
+	pattern?: string;
+	raw: string;
+}
+
 export type McpRule =
 	| { kind: "bare"; pattern: string; raw: string }
 	| { kind: "proxy"; pattern?: string; raw: string };
 
 export type ParsedTopLevelRule =
-	| { ok: true; kind: "host-shell"; raw: string; deprecated?: string }
-	| { ok: true; kind: "web-fetch"; raw: string; rule: WebFetchRule; deprecated?: string }
-	| { ok: true; kind: "mcp"; raw: string; rule: McpRule; deprecated?: string }
+	| { ok: true; kind: "host-shell"; raw: string }
+	| { ok: true; kind: "exec"; raw: string; rule: ExecRule }
+	| { ok: true; kind: "web-fetch"; raw: string; rule: WebFetchRule }
+	| { ok: true; kind: "mcp"; raw: string; rule: McpRule }
 	| { ok: true; kind: "structured"; raw: string; rule: ToolRule }
 	| { ok: false; error: string };
 
@@ -137,7 +143,7 @@ export function formatExactToolRule(tool: string, subject: string): string {
 }
 
 const SPECIAL_RULE_TOOLS: Readonly<Record<string, {
-	kind: "host-shell" | "web-fetch" | "mcp";
+	kind: "host-shell" | "exec" | "web-fetch" | "mcp";
 	canonical: string;
 	label: string;
 }>> = {
@@ -145,6 +151,7 @@ const SPECIAL_RULE_TOOLS: Readonly<Record<string, {
 	bash: { kind: "host-shell", canonical: "bash", label: "host-shell" },
 	pwsh: { kind: "host-shell", canonical: "powershell", label: "host-shell" },
 	powershell: { kind: "host-shell", canonical: "powershell", label: "host-shell" },
+	exec: { kind: "exec", canonical: "exec", label: "exec" },
 	webfetch: { kind: "web-fetch", canonical: "web_fetch", label: "web_fetch" },
 	mcp: { kind: "mcp", canonical: "mcp", label: "mcp" },
 };
@@ -154,7 +161,10 @@ function validateDomainPattern(
 	pattern: string | undefined,
 	canonical: string,
 	label: string,
-): { ok: true; deprecated?: string } | { ok: false; error: string } {
+): { ok: true } | { ok: false; error: string } {
+	if (tool !== canonical) {
+		return { ok: false, error: `legacy rule prefix "${tool}" is no longer supported; use "${canonical}" (run /guard migrate)` };
+	}
 	if (pattern === "") {
 		return { ok: false, error: `empty pattern in ${tool}(); omit parentheses for a tool-wide rule` };
 	}
@@ -168,10 +178,7 @@ function validateDomainPattern(
 			return { ok: false, error: `invalid regex: ${err instanceof Error ? err.message : String(err)}` };
 		}
 	}
-	const deprecated = tool !== canonical
-		? `rule prefix "${tool}" is deprecated; use "${canonical}" (run /guard migrate)`
-		: undefined;
-	return { ok: true, ...(deprecated ? { deprecated } : {}) };
+	return { ok: true };
 }
 
 /** Rewrite legacy rule prefixes (HostBash, Bash, Pwsh, WebFetch, Mcp) to canonical lowercase names. */
@@ -206,9 +213,16 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 	if (special) {
 		const check = validateDomainPattern(tool, pattern, special.canonical, special.label);
 		if (!check.ok) return check;
-		const dep = check.deprecated ? { deprecated: check.deprecated } : {};
 		if (special.kind === "host-shell") {
-			return { ok: true, kind: "host-shell", raw: trimmed, ...dep };
+			return { ok: true, kind: "host-shell", raw: trimmed };
+		}
+		if (special.kind === "exec") {
+			return {
+				ok: true,
+				kind: "exec",
+				raw: trimmed,
+				rule: { ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
+			};
 		}
 		if (special.kind === "web-fetch") {
 			return {
@@ -216,7 +230,6 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 				kind: "web-fetch",
 				raw: trimmed,
 				rule: { ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
-				...dep,
 			};
 		}
 		return {
@@ -224,7 +237,6 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 			kind: "mcp",
 			raw: trimmed,
 			rule: { kind: "proxy", ...(pattern !== undefined ? { pattern } : {}), raw: trimmed },
-			...dep,
 		};
 	}
 	if (pattern === undefined) {
@@ -245,6 +257,16 @@ export function parseTopLevelRule(value: unknown): ParsedTopLevelRule {
 		return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "glob" } };
 	}
 	return { ok: true, kind: "structured", raw: trimmed, rule: { tool, subject: pattern, match: "exact" } };
+}
+
+/** Match an exec rule against a command line (`<command> <args joined>`). */
+export function execRuleMatches(rule: ExecRule, commandLine: string): boolean {
+	if (rule.pattern === undefined) return true;
+	try {
+		return compiledPatternCached(rule.pattern).test(commandLine);
+	} catch {
+		return false;
+	}
 }
 
 /** Match a web_fetch rule against a URL. */

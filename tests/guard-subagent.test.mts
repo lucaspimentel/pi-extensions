@@ -380,7 +380,7 @@ function test(name: string, fn: () => void | Promise<void>) {
 	tests.push({ name, fn });
 }
 
-const AUTO_CONTRACT: InheritanceContract = { version: INHERITANCE_VERSION, profile: "auto", nonce: "nonce-auto-1234" };
+const AUTO_CONTRACT: InheritanceContract = { version: INHERITANCE_VERSION, profile: "work", nonce: "nonce-auto-1234" };
 
 // ── A. Inheritance contract ───────────────────────────────────────────────────
 
@@ -395,14 +395,14 @@ test("inheritance contract round-trips every profile", () => {
 });
 
 test("the inheritance contract carries the profile only, never session grants", () => {
-	const raw = serializeInheritance("trusted", "nonce-2");
+	const raw = serializeInheritance("yolo", "nonce-2");
 	const parsed = parseInheritance(raw);
 	assert.equal(parsed.ok, true);
 	if (!parsed.ok) return;
 	assert.deepEqual(Object.keys(parsed.contract).sort(), ["nonce", "profile", "version"], "no rule or root field can be smuggled into the child contract");
 	// Exact serialized bytes: a new field cannot be added to the child payload
 	// without failing this assertion.
-	assert.equal(raw, JSON.stringify({ version: INHERITANCE_VERSION, profile: "trusted", nonce: "nonce-2" }));
+	assert.equal(raw, JSON.stringify({ version: INHERITANCE_VERSION, profile: "yolo", nonce: "nonce-2" }));
 });
 
 test("inheritance contract distinguishes an absent variable from an invalid one", () => {
@@ -423,17 +423,17 @@ test("inheritance contract rejects malformed payloads without defaulting", () =>
 		"[]",
 		"null",
 		"42",
-		'{"version":3,"profile":"auto","nonce":"n"}',
-		'{"version":"2","profile":"auto","nonce":"n"}',
-		'{"version":1,"profile":"auto","nonce":"n"}',
-		'{"profile":"auto","nonce":"n"}',
-		'{"version":2,"nonce":"n"}',
-		'{"version":2,"profile":"bogus","nonce":"n"}',
-		'{"version":2,"profile":"default"}',
-		'{"version":2,"profile":"auto","nonce":""}',
-		'{"version":2,"profile":"auto","nonce":"has space"}',
-		'{"version":2,"profile":"auto","nonce":"' + "a".repeat(129) + '"}',
-		'{"version":2,"profile":"auto","nonce":"n","extra":true}',
+		'{"version":4,"profile":"work","nonce":"n"}',
+		'{"version":"2","profile":"work","nonce":"n"}',
+		'{"version":1,"profile":"work","nonce":"n"}',
+		'{"profile":"work","nonce":"n"}',
+		'{"version":3,"nonce":"n"}',
+		'{"version":3,"profile":"bogus","nonce":"n"}',
+		'{"version":3,"profile":"work"}',
+		'{"version":3,"profile":"work","nonce":""}',
+		'{"version":3,"profile":"work","nonce":"has space"}',
+		'{"version":3,"profile":"work","nonce":"' + "a".repeat(129) + '"}',
+		'{"version":3,"profile":"work","nonce":"n","extra":true}',
 		"x".repeat(2000),
 	];
 	for (const raw of bad) {
@@ -443,17 +443,17 @@ test("inheritance contract rejects malformed payloads without defaulting", () =>
 		const constraint = constraintFromParse(parsed);
 		assert.ok(constraint !== null && "error" in constraint, "invalid payloads never become an ordinary session");
 	}
-	const okNonce = parseInheritance(serializeInheritance("auto", "a".repeat(128)));
+	const okNonce = parseInheritance(serializeInheritance("work", "a".repeat(128)));
 	assert.equal(okNonce.ok, true, "a 128-character nonce is valid");
 });
 
 test("version 2 carries the allow-edits rung; version 1 payloads fail closed", () => {
-	assert.equal(INHERITANCE_VERSION, 2, "the contract version bump ships with the allow-edits rung");
-	const ok = parseInheritance(serializeInheritance("allow-edits", "nonce-ae"));
+	assert.equal(INHERITANCE_VERSION, 3, "the contract version bump ships with the allow-edits rung");
+	const ok = parseInheritance(serializeInheritance("work", "nonce-ae"));
 	assert.equal(ok.ok, true);
-	if (ok.ok) assert.deepEqual(ok.contract, { version: 2, profile: "allow-edits", nonce: "nonce-ae" });
+	if (ok.ok) assert.deepEqual(ok.contract, { version: 3, profile: "work", nonce: "nonce-ae" });
 	// An old parent (version 1) paired with a new child fails closed.
-	const v1 = parseInheritance('{"version":1,"profile":"auto","nonce":"n"}');
+	const v1 = parseInheritance('{"version":1,"profile":"work","nonce":"n"}');
 	assert.equal(v1.ok, false);
 	assert.match(v1.ok ? "" : v1.reason, /unsupported contract version/);
 });
@@ -471,7 +471,7 @@ test("every inherited profile initializes the child and restricts changes to its
 		for (const requested of ALL_PROFILES) {
 			const fresh = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: inherited } });
 			const result = setProfile(fresh, requested);
-			const expectOk = requested === inherited || requested === "research";
+			const expectOk = requested === inherited || requested === "readonly";
 			assert.equal(result.ok, expectOk, `${inherited} -> ${requested}: ${result.ok ? "allowed" : result.notice}`);
 			if (result.ok) assert.equal(fresh.profile, requested);
 			else assert.equal(fresh.profile, inherited, "a refused change leaves the inherited profile");
@@ -486,7 +486,7 @@ test("cycling inside a child only proceeds when the next profile is allowed", ()
 		const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: inherited } });
 		const next = nextProfile(inherited);
 		const result = cycleProfile(state);
-		const expectOk = next === inherited || next === "research";
+		const expectOk = next === inherited || next === "readonly";
 		assert.equal(result.ok, expectOk, `${inherited} cycle -> ${next}`);
 		if (result.ok) assert.equal(state.profile, next);
 		else {
@@ -495,12 +495,12 @@ test("cycling inside a child only proceeds when the next profile is allowed", ()
 		}
 	}
 	// yolo is the only inherited profile whose cycle successor is research.
-	assert.equal(nextProfile("yolo"), "research");
+	assert.equal(nextProfile("yolo"), "readonly");
 });
 
 test("an invalid inheritance blocks the session instead of initializing a default runtime", () => {
 	const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { error: "invalid JSON" } });
-	assert.equal(state.profile, "default", "blocked state keeps an inert profile value");
+	assert.equal(state.profile, "work", "blocked state keeps an inert profile value");
 	for (const requested of ALL_PROFILES) {
 		const result = setProfile(state, requested);
 		assert.equal(result.ok, false, `${requested} refused in a blocked session`);
@@ -513,8 +513,8 @@ test("an invalid inheritance blocks the session instead of initializing a defaul
 test("footer and list surface inheritance without changing ordinary sessions", () => {
 	const ordinary = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
 	assert.equal(footerLabel(ordinary), "", "ordinary default session is blank");
-	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: "trusted" } });
-	assert.match(footerLabel(child), /inherited trusted/);
+	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: "yolo" } });
+	assert.match(footerLabel(child), /inherited yolo/);
 });
 
 test("the child flag rides toPolicyState so a default child's denied write is a real barrier", () => {
@@ -525,64 +525,64 @@ test("the child flag rides toPolicyState so a default child's denied write is a 
 	assert.equal(ordinaryPolicy.inherited, false);
 	assert.equal(childWriteDeniesWorkspace(ordinaryPolicy), false);
 
-	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "default" } });
+	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "work" } });
 	const childPolicy = toPolicyState(child, makeConfig(), "/w", false);
 	assert.equal(childPolicy.inherited, true);
 	assert.equal(childPolicy.interactive, false);
-	assert.equal(childWriteDeniesWorkspace(childPolicy), true);
+	assert.equal(childWriteDeniesWorkspace(childPolicy), false);
 
 	// Only the denied rung is converted: an allow-edits child still writes in-root.
-	const editable = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "allow-edits" } });
+	const editable = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "work" } });
 	assert.equal(childWriteDeniesWorkspace(toPolicyState(editable, makeConfig(), "/w", false)), false);
 
 	// The rule is a pure function of the inherited flag and the profile cell, so
 	// it survives the two moves a child may make: research and back to default.
 	const childDenied = () => childWriteDeniesWorkspace(toPolicyState(child, makeConfig(), "/w", false));
-	assert.equal(setProfile(child, "research").ok, true);
+	assert.equal(setProfile(child, "readonly").ok, true);
 	assert.equal(childDenied(), false, "research denies writes on its own cell");
-	assert.equal(setProfile(child, "default").ok, true);
-	assert.equal(childDenied(), true, "the denial is restored after the child moves back to default");
+	assert.equal(setProfile(child, "work").ok, true);
+	assert.equal(childDenied(), false, "work allows in-root writes");
 });
 
 // ── C. Guard extension: commands, responders, lifecycle ──────────────────────
 
 test("a child initializes in its inherited profile and /guard list surfaces it", async () => {
 	await withTempHome(async () => {
-		await withInheritanceEnv(serializeInheritance("auto", "n-1"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "n-1"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-child-");
 			const ctx = await startGuardSession(h, cwd);
-			assert.match(h.status.get("guard") ?? "", /inherited auto/);
+			assert.match(h.status.get("guard") ?? "", /inherited work/);
 			h.notifications.length = 0;
 			await h.commandHandlers.get("guard")!("list", ctx);
-			assert.match(h.notifications.join("\n"), /inherited \(subagent\): auto/);
+			assert.match(h.notifications.join("\n"), /inherited \(subagent\): work/);
 		});
 	});
 });
 
 test("profile commands, picker, and reload cannot escape the restriction", async () => {
 	await withTempHome(async () => {
-		await withInheritanceEnv(serializeInheritance("auto", "n-2"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "n-2"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-commands-");
 			const ctx = await startGuardSession(h, cwd);
 			h.notifications.length = 0;
-			await h.commandHandlers.get("guard")!("profile default", ctx);
-			assert.match(h.notifications.at(-1) ?? "", /inherited profile auto/);
-			await h.commandHandlers.get("guard")!("profile research", ctx);
-			assert.match(h.notifications.at(-1) ?? "", /Profile: research/);
+			await h.commandHandlers.get("guard")!("profile yolo", ctx);
+			assert.match(h.notifications.at(-1) ?? "", /inherited profile work/);
+			await h.commandHandlers.get("guard")!("profile readonly", ctx);
+			assert.match(h.notifications.at(-1) ?? "", /Profile: readonly/);
 			// A fresh session re-installs the inherited profile.
 			await startGuardSession(h, cwd);
 			const listCtx = guardCtx(h, cwd);
 			await h.commandHandlers.get("guard")!("list", listCtx);
-			assert.match(h.notifications.join("\n"), /profile \(this session\): auto/);
+			assert.match(h.notifications.join("\n"), /profile \(this session\): work/);
 			// The picker offers Cancel, the inherited profile (marked current),
-			// and research; nothing outside the restriction.
+			// and readonly; nothing outside the restriction.
 			h.selects.length = 0;
-			h.selectChoice = "research";
+			h.selectChoice = "readonly";
 			await h.commandHandlers.get("guard")!("profile", ctx);
-			assert.deepEqual(h.selects[0]?.options, ["Cancel", "research", "auto (current)"]);
-			assert.match(h.notifications.at(-1) ?? "", /Profile: research/);
+			assert.deepEqual(h.selects[0]?.options, ["Cancel", "readonly", "work (current)"]);
+			assert.match(h.notifications.at(-1) ?? "", /Profile: readonly/);
 		});
 	});
 });
@@ -590,13 +590,13 @@ test("profile commands, picker, and reload cannot escape the restriction", async
 test("the cycle shortcut refuses disallowed successors and allows research", async () => {
 	await withTempHome(async () => {
 		// auto -> trusted is refused.
-		await withInheritanceEnv(serializeInheritance("auto", "n-3"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "n-3"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-cycle-");
 			const ctx = await startGuardSession(h, cwd);
 			h.notifications.length = 0;
 			await h.shortcuts[0].handler(ctx);
-			assert.match(h.notifications.at(-1) ?? "", /inherited profile auto/);
+			assert.match(h.notifications.at(-1) ?? "", /inherited profile work/);
 		});
 		// yolo -> research is allowed.
 		await withInheritanceEnv(serializeInheritance("yolo", "n-4"), async () => {
@@ -606,21 +606,21 @@ test("the cycle shortcut refuses disallowed successors and allows research", asy
 			await h.shortcuts[0].handler(ctx);
 			const listCtx = guardCtx(h, cwd);
 			await h.commandHandlers.get("guard")!("list", listCtx);
-			assert.match(h.notifications.join("\n"), /profile \(this session\): research/);
+			assert.match(h.notifications.join("\n"), /profile \(this session\): readonly/);
 		});
 	});
 });
 
 test("the snapshot responder answers synchronously from valid state and refuses otherwise", async () => {
 	await withTempHome(async () => {
-		await withInheritanceEnv(serializeInheritance("auto", "n-5"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "n-5"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-snapshot-");
 			// Uninitialized: refuse.
 			assert.equal(snapshotQuery(h, cwd).ok, false);
 			await startGuardSession(h, cwd);
 			const ok = snapshotQuery(h, cwd);
-			assert.deepEqual(ok.ok ? { ok: true, profile: ok.profile } : ok, { ok: true, profile: "auto" });
+			assert.deepEqual(ok.ok ? { ok: true, profile: ok.profile } : ok, { ok: true, profile: "work" });
 			// Wrong cwd: refuse.
 			const wrongCwd = snapshotQuery(h, "/somewhere/else");
 			assert.equal(wrongCwd.ok, false);
@@ -634,13 +634,13 @@ test("the snapshot responder answers synchronously from valid state and refuses 
 			assert.equal(malformedAck.id, null);
 			// A transition in progress refuses: transitioning increments
 			// synchronously inside transition() before the queue runs.
-			const transitioning = h.commandHandlers.get("guard")!("profile research", guardCtx(h, cwd));
+			const transitioning = h.commandHandlers.get("guard")!("profile readonly", guardCtx(h, cwd));
 			const during = snapshotQuery(h, cwd);
 			assert.equal(during.ok, false);
 			assert.match(during.ok ? "" : during.reason, /transition in progress/);
 			await transitioning;
 			const after = snapshotQuery(h, cwd);
-			assert.deepEqual(after.ok ? { ok: true, profile: after.profile } : after, { ok: true, profile: "research" });
+			assert.deepEqual(after.ok ? { ok: true, profile: after.profile } : after, { ok: true, profile: "readonly" });
 			// Disposed runtime: refuse.
 			for (const handler of h.handlers["session_shutdown"] ?? []) await handler({}, {});
 			assert.equal(snapshotQuery(h, cwd).ok, false);
@@ -682,10 +682,10 @@ test("the presence responder answers while an invalid inheritance blocks the ses
 
 test("the child contract ack proves the exact contract and refuses everything else", async () => {
 	await withTempHome(async () => {
-		await withInheritanceEnv(serializeInheritance("auto", "n-6"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "n-6"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-contract-");
-			const contract: InheritanceContract = { version: INHERITANCE_VERSION, profile: "auto", nonce: "n-6" };
+			const contract: InheritanceContract = { version: INHERITANCE_VERSION, profile: "work", nonce: "n-6" };
 			// Uninitialized guard: refuse.
 			assert.equal(contractQuery(h, contract).ok, false);
 			await startGuardSession(h, cwd);
@@ -693,10 +693,10 @@ test("the child contract ack proves the exact contract and refuses everything el
 			const wrongNonce = contractQuery(h, { ...contract, nonce: "wrong" });
 			assert.equal(wrongNonce.ok, false);
 			assert.match(wrongNonce.ok ? "" : wrongNonce.reason, /nonce mismatch/);
-			assert.equal(contractQuery(h, { ...contract, profile: "default" }).ok, false);
+			assert.equal(contractQuery(h, { ...contract, profile: "yolo" }).ok, false);
 			// Research is a valid current profile; the ack still proves the
 			// inherited restriction.
-			await h.commandHandlers.get("guard")!("profile research", guardCtx(h, cwd));
+			await h.commandHandlers.get("guard")!("profile readonly", guardCtx(h, cwd));
 			assert.equal(contractQuery(h, contract).ok, true);
 			// Listener cleanup: no ack listeners leak between queries.
 			assert.equal((h.eventListeners[CHILD_CONTRACT_ACK] ?? []).length, 0, "the query helper unsubscribed in finally");
@@ -711,7 +711,7 @@ test("an ordinary session answers snapshots but never proves a contract", async 
 			const cwd = makeTempDir("guard-sub-ordinary-");
 			const ctx = await startGuardSession(h, cwd);
 			assert.equal((h.status.get("guard") ?? "").includes("inherited"), false);
-			assert.deepEqual(snapshotQuery(h, cwd).ok ? { ok: true, profile: (snapshotQuery(h, cwd) as { profile: string }).profile } : snapshotQuery(h, cwd), { ok: true, profile: "default" });
+			assert.deepEqual(snapshotQuery(h, cwd).ok ? { ok: true, profile: (snapshotQuery(h, cwd) as { profile: string }).profile } : snapshotQuery(h, cwd), { ok: true, profile: "work" });
 			assert.equal(contractQuery(h, AUTO_CONTRACT).ok, false, "an ordinary guard cannot acknowledge a contract");
 			void ctx;
 		});
@@ -744,7 +744,7 @@ test("invalid inheritance blocks the guard instead of initializing a runtime", a
 
 test("a child in research runs read-only-tier bash and denies everything else headlessly", async () => {
 	await withTempHome(async () => {
-		await withInheritanceEnv(serializeInheritance("research", "n-7"), async () => {
+		await withInheritanceEnv(serializeInheritance("readonly", "n-7"), async () => {
 			const h = makeGuardHarness();
 			const cwd = makeTempDir("guard-sub-research-");
 			const ctx = await startGuardSession(h, cwd);
@@ -755,7 +755,7 @@ test("a child in research runs read-only-tier bash and denies everything else he
 			};
 			// Research judges bash by the read-only tier: a compound is not provable
 			// and is denied without any dialog.
-			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo a && echo b" }, undefined, undefined, ctx), /research/);
+			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo a && echo b" }, undefined, undefined, ctx), /readonly/);
 			assert.equal(dialogs, 0, "no dialog is opened in a headless child");
 			const result = await h.registeredTools.get("bash")!.execute("id", { command: "echo usable" }, undefined, undefined, ctx);
 			assert.match(String(result.content?.[0]?.text ?? ""), /usable/);
@@ -802,13 +802,13 @@ function snapshotResponder(step: DupStep): (bus: ScriptedBus, request: Record<st
 	return (bus, request) => {
 		const correlated = { id: request.id as string };
 		switch (step) {
-			case "ok": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated, ok: true, profile: "auto" });
-			case "ok2": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated, ok: true, profile: "research" });
+			case "ok": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated, ok: true, profile: "work" });
+			case "ok2": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated, ok: true, profile: "readonly" });
 			case "refuse": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated, ok: false, reason: "responder refusal" });
 			// Correlated but missing the required ok/profile fields.
 			case "malformed": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, ...correlated });
-			case "wrong-version": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 2, ...correlated, ok: true, profile: "auto" });
-			case "unrelated": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: "unrelated-id", ok: true, profile: "auto" });
+			case "wrong-version": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 3, ...correlated, ok: true, profile: "work" });
+			case "unrelated": return void bus.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: "unrelated-id", ok: true, profile: "work" });
 		}
 	};
 }
@@ -817,13 +817,13 @@ function contractResponder(step: DupStep): (bus: ScriptedBus, request: Record<st
 	return (bus, request) => {
 		const correlated = { nonce: request.nonce as string };
 		switch (step) {
-			case "ok": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated, ok: true, inherited: "auto", profile: "auto" });
-			case "ok2": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated, ok: true, inherited: "research", profile: "research" });
+			case "ok": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated, ok: true, inherited: "work", profile: "work" });
+			case "ok2": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated, ok: true, inherited: "readonly", profile: "readonly" });
 			case "refuse": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated, ok: false, reason: "responder refusal" });
 			// Correlated but missing the required ok field.
 			case "malformed": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, ...correlated });
-			case "wrong-version": return void bus.emit(CHILD_CONTRACT_ACK, { version: 2, ...correlated, ok: true, inherited: "auto", profile: "auto" });
-			case "unrelated": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, nonce: "unrelated-nonce", ok: true, inherited: "auto", profile: "auto" });
+			case "wrong-version": return void bus.emit(CHILD_CONTRACT_ACK, { version: 3, ...correlated, ok: true, inherited: "work", profile: "work" });
+			case "unrelated": return void bus.emit(CHILD_CONTRACT_ACK, { version: 1, nonce: "unrelated-nonce", ok: true, inherited: "work", profile: "work" });
 		}
 	};
 }
@@ -920,7 +920,7 @@ test("the presence query proves a loaded guard, stays absent on silence, and fai
 	assert.match(duplicate.present ? (duplicate.reason ?? "") : "", /duplicate/i);
 
 	const wrongVersion = makeScriptedBus(EXTENSION_PRESENT_REQUEST, [
-		(bus, request) => void bus.emit(EXTENSION_PRESENT_ACK, { version: 2, id: request.id, ok: true }),
+		(bus, request) => void bus.emit(EXTENSION_PRESENT_ACK, { version: 3, id: request.id, ok: true }),
 	]);
 	assert.equal(queryGuardPresence(wrongVersion.bus).present, true, "a version this build cannot read still proves a loaded guard");
 
@@ -961,7 +961,7 @@ async function withGuardAndSubagent(envValue: string, fn: (guard: GuardHarness, 
 }
 
 test("single dispatch snapshots the current profile and passes the gate without touching the parent environment", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-8"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-8"), async (_guard, sub, cwd) => {
 		const stale = process.env[INHERIT_ENV];
 		const tmpBefore = tmpSubagentDirs().length;
 		const result = await runSubagent(sub, cwd, { agent: "scout", task: "look around" });
@@ -981,7 +981,7 @@ test("single dispatch snapshots the current profile and passes the gate without 
 		const parsed = parseInheritance(env[INHERIT_ENV]);
 		assert.equal(parsed.ok, true, `child env carries a valid contract: ${env[INHERIT_ENV]}`);
 		if (parsed.ok) {
-			assert.equal(parsed.contract.profile, "auto");
+			assert.equal(parsed.contract.profile, "work");
 			assert.notEqual(parsed.contract.nonce, undefined);
 		}
 		// The parent environment is not mutated, and stale ambient inheritance
@@ -998,21 +998,21 @@ test("single dispatch snapshots the current profile and passes the gate without 
 });
 
 test("nested dispatch replaces stale ambient inheritance with the current profile", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "stale-nonce"), async (guard, sub, cwd) => {
-		await guard.commandHandlers.get("guard")!("profile research", guardCtx(guard, cwd));
+	await withGuardAndSubagent(serializeInheritance("work", "stale-nonce"), async (guard, sub, cwd) => {
+		await guard.commandHandlers.get("guard")!("profile readonly", guardCtx(guard, cwd));
 		await runSubagent(sub, cwd, { agent: "scout", task: "nested" });
 		const env = sub.spawns[0].options.env as Record<string, string | undefined>;
 		const parsed = parseInheritance(env[INHERIT_ENV]);
 		assert.equal(parsed.ok, true);
 		if (parsed.ok) {
-			assert.equal(parsed.contract.profile, "research", "the fresh snapshot wins over ambient state");
+			assert.equal(parsed.contract.profile, "readonly", "the fresh snapshot wins over ambient state");
 			assert.notEqual(parsed.contract.nonce, "stale-nonce");
 		}
 	});
 });
 
 test("queued parallel tasks and later chain steps read the latest profile", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-9"), async (guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-9"), async (guard, sub, cwd) => {
 		// Hold the four concurrency-limited spawns until the test releases them.
 		sub.holdRemaining = 4;
 		const tasks = Array.from({ length: 5 }, (_, i) => ({ agent: "scout", task: `t${i}` }));
@@ -1020,7 +1020,7 @@ test("queued parallel tasks and later chain steps read the latest profile", asyn
 		// Concurrency limit is 4: wait for four spawns, then tighten.
 		for (let i = 0; i < 200 && sub.spawns.length < 4; i++) await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(sub.spawns.length, 4, "four tasks occupy the concurrency limit");
-		await guard.commandHandlers.get("guard")!("profile research", guardCtx(guard, cwd));
+		await guard.commandHandlers.get("guard")!("profile readonly", guardCtx(guard, cwd));
 		for (const child of [...sub.held]) child.emit("close", 0);
 		sub.held.length = 0;
 		await running;
@@ -1029,7 +1029,7 @@ test("queued parallel tasks and later chain steps read the latest profile", asyn
 			const parsed = parseInheritance((s.options.env as Record<string, string | undefined>)[INHERIT_ENV]);
 			return parsed.ok ? parsed.contract.profile : `invalid:${parsed.ok ? "" : parsed.reason}`;
 		});
-		assert.deepEqual(profiles, ["auto", "auto", "auto", "auto", "research"], "queued tasks snapshot the current profile at spawn");
+		assert.deepEqual(profiles, ["work", "work", "work", "work", "readonly"], "queued tasks snapshot the current profile at spawn");
 		const nonces = sub.spawns.map((s) => parseInheritance((s.options.env as Record<string, string | undefined>)[INHERIT_ENV]));
 		const nonceSet = new Set(nonces.map((n) => (n.ok ? n.contract.nonce : "")));
 		assert.equal(nonceSet.size, 5, "every child gets a fresh nonce");
@@ -1037,7 +1037,7 @@ test("queued parallel tasks and later chain steps read the latest profile", asyn
 });
 
 test("chain steps snapshot per spawn", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-10"), async (guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-10"), async (guard, sub, cwd) => {
 		sub.holdRemaining = 1;
 		const chain = [
 			{ agent: "scout", task: "step one" },
@@ -1046,18 +1046,18 @@ test("chain steps snapshot per spawn", async () => {
 		const running = runSubagent(sub, cwd, { chain });
 		for (let i = 0; i < 200 && sub.spawns.length < 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(sub.spawns.length, 1);
-		await guard.commandHandlers.get("guard")!("profile research", guardCtx(guard, cwd));
+		await guard.commandHandlers.get("guard")!("profile readonly", guardCtx(guard, cwd));
 		sub.held[0].emit("close", 0);
 		sub.held.length = 0;
 		await running;
 		assert.equal(sub.spawns.length, 2);
 		const profiles = sub.spawns.map((s) => parseInheritance((s.options.env as Record<string, string | undefined>)[INHERIT_ENV]));
-		assert.deepEqual(profiles.map((p) => (p.ok ? p.contract.profile : "")), ["auto", "research"]);
+		assert.deepEqual(profiles.map((p) => (p.ok ? p.contract.profile : "")), ["work", "readonly"]);
 	});
 });
 
 test("a failing chain step stops the chain and spawns no later step", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-15"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-15"), async (_guard, sub, cwd) => {
 		setSpawnOverride((command, args, options) => {
 			const child = fakeChild();
 			sub.spawns.push({ command, args, options: options as Record<string, unknown>, child });
@@ -1078,7 +1078,7 @@ test("a failing chain step stops the chain and spawns no later step", async () =
 });
 
 test("a refusal from the guard becomes a failed result and cleans temporary prompt files", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-11"), async (guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-11"), async (guard, sub, cwd) => {
 		// Refuse via an uninitialized guard state: dispose the runtime.
 		for (const handler of guard.handlers["session_shutdown"] ?? []) await handler({}, {});
 		const before = tmpSubagentDirs();
@@ -1092,7 +1092,7 @@ test("a refusal from the guard becomes a failed result and cleans temporary prom
 });
 
 test("a missing child startup gate refuses the dispatch", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-12"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-12"), async (_guard, sub, cwd) => {
 		setBootstrapPathOverride(path.join(cwd, "does-not-exist", "guard-bootstrap.ts"));
 		const result = await runSubagent(sub, cwd, { agent: "scout", task: "x" }) as { content: Array<{ type: string; text: string }> };
 		assert.equal(sub.spawns.length, 0);
@@ -1129,7 +1129,7 @@ async function withSubagentOnly(
 
 test("a provably absent guard dispatches ungated with no gate and no contract override", async () => {
 	await withSubagentOnly({}, async (sub, cwd) => {
-		await withInheritanceEnv(serializeInheritance("auto", "ambient-n"), async () => {
+		await withInheritanceEnv(serializeInheritance("work", "ambient-n"), async () => {
 			const result = await runSubagent(sub, cwd, { agent: "scout", task: "look around" }) as { content: Array<{ text?: string }>; isError?: boolean };
 			assert.notEqual(result.isError, true, "an absent guard is not a refusal");
 			assert.equal(sub.spawns.length, 1);
@@ -1168,7 +1168,7 @@ test("a guard-layout command registration refuses even when the presence ping is
 });
 
 test("an already-aborted dispatch never spawns or queries", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-13"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-13"), async (_guard, sub, cwd) => {
 		const controller = new AbortController();
 		controller.abort();
 		const tool = sub.registeredTools.get("subagent")!;
@@ -1181,7 +1181,7 @@ test("an already-aborted dispatch never spawns or queries", async () => {
 });
 
 test("query listeners are cleaned up across repeated dispatches", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-14"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-14"), async (_guard, sub, cwd) => {
 		for (let i = 0; i < 3; i++) await runSubagent(sub, cwd, { agent: "scout", task: `run ${i}` });
 		assert.equal(sub.spawns.length, 3);
 		assert.equal((sub.eventListeners[SUBAGENT_SNAPSHOT_ACK] ?? []).length, 0, "no ack listener leaks");
@@ -1189,12 +1189,12 @@ test("query listeners are cleaned up across repeated dispatches", async () => {
 });
 
 test("a duplicate snapshot acknowledgment refuses the dispatch without spawning", async () => {
-	await withGuardAndSubagent(serializeInheritance("auto", "n-16"), async (_guard, sub, cwd) => {
+	await withGuardAndSubagent(serializeInheritance("work", "n-16"), async (_guard, sub, cwd) => {
 		// A second responder answers every snapshot request with an identical
 		// correlated ack; the query must refuse the duplicate and never spawn.
 		(sub.eventListeners[SUBAGENT_SNAPSHOT_REQUEST] ??= []).push((raw) => {
 			const request = raw as { id: string };
-			sub.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id, ok: true, profile: "auto" });
+			sub.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id, ok: true, profile: "work" });
 		});
 		const before = tmpSubagentDirs().length;
 		const result = await runSubagent(sub, cwd, { agent: "scout", task: "duplicated ack" }) as { content: Array<{ type: string; text: string }>; isError?: boolean };
@@ -1298,7 +1298,7 @@ piSubprocessTests.push({
 			],
 			{
 				PI_CODING_AGENT_DIR: agentDir,
-				PI_GUARD_INHERIT: serializeInheritance("auto", "subprocess-nonce-1"),
+				PI_GUARD_INHERIT: serializeInheritance("work", "subprocess-nonce-1"),
 				GUARD_TEST_CALL_LOG: callLog,
 				PI_OFFLINE: "1",
 				PI_SKIP_VERSION_CHECK: "1",
@@ -1328,7 +1328,7 @@ piSubprocessTests.push({
 			],
 			{
 				PI_CODING_AGENT_DIR: agentDir,
-				PI_GUARD_INHERIT: serializeInheritance("auto", "subprocess-nonce-2"),
+				PI_GUARD_INHERIT: serializeInheritance("work", "subprocess-nonce-2"),
 				GUARD_TEST_CALL_LOG: callLog,
 				PI_OFFLINE: "1",
 				PI_SKIP_VERSION_CHECK: "1",

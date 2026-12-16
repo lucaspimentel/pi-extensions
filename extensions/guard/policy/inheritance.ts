@@ -5,7 +5,7 @@
  * into PI_GUARD_INHERIT immediately before spawning a child. The child's
  * guard parses the same variable once per process and installs the inherited
  * profile as an immutable restriction for the child's lifetime: the child may
- * only keep its inherited profile or switch to research.
+ * only keep its inherited profile or switch to readonly.
  *
  * This module is pure: parsing and serialization never touch process.env, so
  * tests can exercise them directly and the guard factory captures the parsed
@@ -20,8 +20,8 @@ import { isProfile, type Profile } from "./profiles.ts";
 /** The single environment variable carrying the contract. */
 export const INHERIT_ENV = "PI_GUARD_INHERIT";
 
-/** Current contract version; children refuse other versions. Version 2 adds the allow-edits rung to the valid profile set. */
-export const INHERITANCE_VERSION = 2;
+/** Current contract version; children refuse other versions. Version 3 adopts the Guard v2 profile set (readonly, work, yolo). */
+export const INHERITANCE_VERSION = 3;
 
 /** Bounded size for the serialized payload; anything larger is malformed. */
 const MAX_RAW_LENGTH = 1024;
@@ -40,7 +40,7 @@ export interface InheritanceContract {
  * - null: ordinary session (the variable is absent).
  * - { profile }: a valid contract; the profile is an immutable restriction.
  * - { error }: the variable was present but invalid; the session is blocked
- *   and never initialized as an executable default-profile runtime.
+ *   and never initialized as an executable work-profile runtime.
  */
 export type InheritanceConstraint = { profile: Profile } | { error: string };
 

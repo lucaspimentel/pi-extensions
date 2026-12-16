@@ -1,32 +1,22 @@
 /**
- * guard.json: user scope at ~/.pi/agent/guard.json, project scope at
- * <cwd>/.pi/guard.local.json (machine-local, not committed; mirrors the
- * pi-tool-permissions convention). All keys are optional; everything has a
- * built-in default. Corrupt or partially valid files fail safe: warn and use
- * defaults for the bad keys, never throw.
+ * guard.json v2: user scope at ~/.pi/agent/guard.json, project scope at
+ * <cwd>/.pi/guard.local.json (machine-local, not committed). All keys are
+ * optional; everything has a built-in default.
  *
- * The classifier model pin is the top-level string "model"
- * ("provider/modelId", see ../../shared/model-pin.ts) and is read from the
- * USER config only: a project "model" (or the retired "classifier" object) is
- * ignored, and index.ts warns about it once per session.
- *
- * Merge semantics (mirroring pi-tool-permissions): scalar keys project-wins
- * (cycleShortcut); list keys (protectedPaths, maskPatterns, maskExceptions,
- * classifierEnvironment, classifier NL lists, readRoots, writeRoots) unioned
- * with dedupe; top-level allow/ask/deny rules (plus deprecated hostBash and
- * webFetchAllow) unioned per domain/slot (deny > ask > allow is applied at
- * decision time, not merge time).
+ * Merge semantics: scalar keys project-wins (cycleShortcut); list keys
+ * (protectedPaths, secretMasks, secretMaskExceptions, readRoots, writeRoots)
+ * unioned with dedupe; top-level allow/ask/deny rules unioned per domain/slot
+ * (deny > ask > allow is applied at decision time, not merge time).
  */
 
 import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { coerceModelPin, parseModelRef } from "../../shared/model-pin.ts";
-import { DEFAULT_BASH_VALIDATORS, BASH_VALIDATOR_NONE } from "./bashtier.ts";
+import { parseModelRef } from "../../shared/model-pin.ts";
+import { DEFAULT_BASH_VALIDATORS } from "./bashtier.ts";
 import { DEFAULT_CLASSIFIER } from "./classifier.ts";
-import { isToolClass, OWNED_EXECUTORS, TOOL_CLASSES } from "./classes.ts";
-import { compilePattern, normalizeTool, parseTopLevelRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
+import { normalizeTool, parseTopLevelRule, type ExecRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
 
 export const USER_CONFIG_REL = "guard.json";
 export const PROJECT_CONFIG_REL = join(".pi", "guard.local.json");
@@ -38,6 +28,13 @@ export interface HostBashRules {
 	ask?: string[];
 }
 
+/** Resolved exec rules (populated from top-level allow/ask/deny). */
+export interface ExecRules {
+	allow?: ExecRule[];
+	deny?: ExecRule[];
+	ask?: ExecRule[];
+}
+
 /** Resolved structured tool rules (populated from top-level allow/ask/deny). */
 export interface ToolRules {
 	allow?: ToolRule[];
@@ -45,7 +42,7 @@ export interface ToolRules {
 	ask?: ToolRule[];
 }
 
-/** Resolved web_fetch rules (populated from top-level allow/ask/deny and legacy webFetchAllow). */
+/** Resolved web_fetch rules (populated from top-level allow/ask/deny). */
 export interface WebFetchRules {
 	allow?: WebFetchRule[];
 	deny?: WebFetchRule[];
@@ -60,9 +57,11 @@ export interface McpRules {
 }
 
 export interface GuardConfig {
-	/** Cycle hotkey; default "ctrl+alt+g" (pi-tool-permissions owns ctrl+alt+p). */
+	/** Schema version (v2). */
+	version?: 2;
+	/** Cycle hotkey; default "ctrl+alt+g". */
 	cycleShortcut?: string;
-	/** Top-level allow rules: bash(...), powershell(...), web_fetch(...), mcp__* / mcp(...), and structured tool rules. */
+	/** Top-level allow rules: bash(...), powershell(...), exec(...), web_fetch(...), mcp__* / mcp(...), and structured tool rules. */
 	allow?: string[];
 	/** Top-level ask rules. */
 	ask?: string[];
@@ -71,40 +70,22 @@ export interface GuardConfig {
 	/** Extra top-level protected path names (added to the built-in list). */
 	protectedPaths?: string[];
 	/** Extra secret-mask filename patterns (added to the built-in list). */
-	maskPatterns?: string[];
-	/** Mask exceptions (per-project opt-outs, e.g. ".env.local"). */
-	maskExceptions?: string[];
-	/** Legacy web_fetch URL globs that are NOT exfil-capable (deprecated: use web_fetch(...) in allow). */
-	webFetchAllow?: string[];
-	/** Legacy HostBash(...) / Pwsh(...) rules for the host shell tier (deprecated: use top-level allow/ask/deny). */
-	hostBash?: HostBashRules;
-	/** Read roots for the read-only tier's path containment. */
+	secretMasks?: string[];
+	/** Secret-mask exceptions (per-project opt-outs, e.g. ".env.example"). */
+	secretMaskExceptions?: string[];
+	/** Read roots for local read path containment. */
 	readRoots?: string[];
-	/** Writable roots for write/edit (default profile) and redirect exemptions. */
+	/** Writable roots for local write containment and redirect exemptions. */
 	writeRoots?: string[];
-	/**
-	 * Classifier model pin, "provider/modelId". Read from the user config
-	 * only; when absent or unusable the classifier uses the session model.
-	 */
-	model?: string;
-	/** Free-text facts shown to the classifier. */
-	classifierEnvironment?: string[];
-	/** Additive natural-language classifier lists (on top of the defaults). */
-	classifierAllow?: string[];
-	classifierSoftDeny?: string[];
-	classifierHardDeny?: string[];
-	/** Per-command validator mapping ({ "duckdb": "readonly-duckdb" }; "none" disables). */
-	bashValidators?: Record<string, string>;
-	/** Tool-class overrides: exact names or globs to a ToolClass; beats the built-in map. */
-	toolClasses?: Record<string, string>;
 }
 
 /** Fully merged, ready-to-use policy configuration. */
 export interface ResolvedGuardConfig {
 	cycleShortcut: string;
 	protectedPaths: string[];
-	maskPatterns: string[];
-	maskExceptions: string[];
+	secretMasks: string[];
+	secretMaskExceptions: string[];
+	/** Derived from webFetchRules.allow for Phase 1 compat. */
 	webFetchAllow: string[];
 	webFetchRules: Required<WebFetchRules>;
 	/** Invalid web_fetch deny/ask configuration must fail closed for web_fetch. */
@@ -115,20 +96,18 @@ export interface ResolvedGuardConfig {
 	hostBash: Required<HostBashRules>;
 	/** Invalid host-shell deny/ask configuration must fail closed for host shells. */
 	hostShellRulesInvalid?: boolean;
+	execRules: Required<ExecRules>;
+	/** Invalid exec deny/ask configuration must fail closed for exec. */
+	execRulesInvalid?: boolean;
 	toolRules: Required<ToolRules>;
 	/** Invalid structured tool-rule configuration must not weaken enrolled tools. */
 	toolRulesInvalid?: boolean;
 	readRoots: string[];
 	writeRoots: string[];
-	/** User-config classifier pin ("provider/modelId"); the session model when absent. */
-	model?: string;
-	classifierEnvironment: string[];
-	classifierAllow: string[];
-	classifierSoftDeny: string[];
-	classifierHardDeny: string[];
+	/** Phase 1 compat defaults. */
 	bashValidators: Record<string, string>;
 	toolClasses: Record<string, string>;
-	/** The cwd the project scope was loaded against (tier path checks, rules). */
+	/** The cwd the project scope was loaded against. */
 	cwd: string;
 }
 
@@ -140,19 +119,66 @@ export function projectConfigPath(cwd: string): string {
 	return join(cwd, PROJECT_CONFIG_REL);
 }
 
-function readJsonSafe(path: string, warnings: string[]): GuardConfig | null {
+export interface ConfigFileFingerprint {
+	exists: boolean;
+	mtimeMs: number;
+	size: number;
+	sha256: string;
+	rejected?: string;
+	raw?: string;
+}
+
+/**
+ * Stat and hash a config file using lstatSync. Rejects symlinks and non-regular
+ * files so reload/corruption checks fail closed.
+ */
+export function statAndHashConfigFile(path: string): ConfigFileFingerprint {
 	try {
-		const raw = readFileSync(path, "utf8");
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink() || !stat.isFile()) {
+			return {
+				exists: true,
+				mtimeMs: stat.mtimeMs,
+				size: stat.size,
+				sha256: "",
+				rejected: `${path}: refusing symlink or non-regular config file`,
+			};
+		}
+		const buf = readFileSync(path);
+		const sha256 = createHash("sha256").update(buf).digest("hex");
+		return { exists: true, mtimeMs: stat.mtimeMs, size: stat.size, sha256, raw: buf.toString("utf8") };
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+			return { exists: false, mtimeMs: 0, size: 0, sha256: "" };
+		}
+		return {
+			exists: true,
+			mtimeMs: 0,
+			size: 0,
+			sha256: "",
+			rejected: `${path}: failed to stat/read (${(err as Error).message})`,
+		};
+	}
+}
+
+function readJsonSafe(path: string, warnings: string[], preloaded?: ConfigFileFingerprint): { config: GuardConfig | null; corrupt: boolean } {
+	const fp = preloaded ?? statAndHashConfigFile(path);
+	if (!fp.exists) return { config: null, corrupt: false };
+	if (fp.rejected) {
+		warnings.push(fp.rejected);
+		return { config: null, corrupt: true };
+	}
+	try {
+		const raw = fp.raw ?? readFileSync(path, "utf8");
 		const parsed = JSON.parse(raw);
 		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
 			warnings.push(`${path}: top-level value must be an object; ignoring file`);
-			return null;
+			return { config: null, corrupt: true };
 		}
-		return parsed as GuardConfig;
+		return { config: parsed as GuardConfig, corrupt: false };
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
 		warnings.push(`${path}: failed to read (${(err as Error).message}); ignoring file`);
-		return null;
+		return { config: null, corrupt: true };
 	}
 }
 
@@ -182,7 +208,7 @@ function writeJson(path: string, data: GuardConfig): void {
 	let mode = 0o600;
 	try {
 		const stat = lstatSync(path);
-		if (!stat.isFile()) throw new Error(`guard config is not a regular file: ${path}`);
+		if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`guard config is not a regular file: ${path}`);
 		mode = stat.mode & 0o7777;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -245,47 +271,39 @@ export function withGuardConfigTransaction<T>(cwd: string, home: string, run: (t
 }
 
 export function loadUserConfigRaw(home: string = homedir(), warnings: string[] = []): GuardConfig {
-	return readJsonSafe(userConfigPath(home), warnings) ?? {};
+	return readJsonSafe(userConfigPath(home), warnings).config ?? {};
 }
 
 export function saveUserConfig(cfg: GuardConfig, home: string = homedir()): void {
 	withConfigLock(userConfigPath(home), () => writeJson(userConfigPath(home), cfg));
 }
 
-/**
- * Persist the classifier model pin ("provider/modelId") into the user config
- * as the top-level "model" key, preserving every sibling key. User scope
- * only: there is no project-scope pin. Invalid config and write errors throw.
- */
+/** Phase 1 compat helper retained for tests/callers. */
 export function setUserModelPin(ref: string, home: string = homedir()): void {
 	if (!parseModelRef(ref)) throw new Error(`invalid model reference "${ref}"; expected "provider/modelId"`);
 	withConfigLock(userConfigPath(home), () => {
 		const warnings: string[] = [];
-		const existing = loadUserConfigRaw(home, warnings);
+		const existing = loadUserConfigRaw(home, warnings) as Record<string, unknown>;
 		if (warnings.length) throw new Error(warnings.join("; "));
-		writeJson(userConfigPath(home), { ...existing, model: ref.trim() });
+		writeJson(userConfigPath(home), { ...existing, model: ref.trim() } as GuardConfig);
 	});
 }
 
-/**
- * Remove the "model" pin from the user config, leaving every other key in
- * place. Returns false when there was no pin: nothing is read-modify-written
- * and the file is left byte-for-byte unchanged.
- */
+/** Phase 1 compat helper retained for tests/callers. */
 export function clearUserModelPin(home: string = homedir()): boolean {
 	return withConfigLock(userConfigPath(home), () => {
 		const warnings: string[] = [];
-		const existing = loadUserConfigRaw(home, warnings);
+		const existing = loadUserConfigRaw(home, warnings) as Record<string, unknown>;
 		if (warnings.length) throw new Error(warnings.join("; "));
 		if (!Object.prototype.hasOwnProperty.call(existing, "model")) return false;
 		delete existing.model;
-		writeJson(userConfigPath(home), existing);
+		writeJson(userConfigPath(home), existing as GuardConfig);
 		return true;
 	});
 }
 
 export function loadProjectConfigRaw(cwd: string, warnings: string[] = []): GuardConfig {
-	return readJsonSafe(projectConfigPath(cwd), warnings) ?? {};
+	return readJsonSafe(projectConfigPath(cwd), warnings).config ?? {};
 }
 
 export function saveProjectConfig(cwd: string, cfg: GuardConfig): void {
@@ -316,18 +334,8 @@ export function saveToolRulesInTransaction(
 	tx.write(scope, { ...existing, [intent]: current });
 }
 
-/**
- * Keys read from the user config only: the classifier pin ("model" and the
- * retired "classifier"). A project file must not pick the classifier model, so
- * these are ignored in project scope; `leftoverUserOnlyProjectKeys` reports them once per session.
- */
 export const USER_ONLY_CONFIG_KEYS: readonly string[] = ["model", "classifier"];
 
-/**
- * User-only keys present in the raw project config, for the once-per-session
- * warning in index.ts. Derived from `USER_ONLY_CONFIG_KEYS` so the list and the
- * warning cannot disagree.
- */
 export function leftoverUserOnlyProjectKeys(cwd: string): string[] {
 	const raw = loadProjectConfigRaw(cwd) as Record<string, unknown>;
 	return USER_ONLY_CONFIG_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(raw, key));
@@ -351,21 +359,7 @@ function stringList(value: unknown, warnings: string[], label: string): string[]
 	return value as string[];
 }
 
-function coerceHostBash(raw: unknown, warnings: string[]): Required<HostBashRules> {
-	if (raw === undefined) return { allow: [], deny: [], ask: [] };
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-		warnings.push("guard config: hostBash must be an object; ignoring it");
-		return { allow: [], deny: [], ask: [] };
-	}
-	const o = raw as HostBashRules;
-	return {
-		allow: stringList(o.allow, warnings, "hostBash.allow"),
-		deny: stringList(o.deny, warnings, "hostBash.deny"),
-		ask: stringList(o.ask, warnings, "hostBash.ask"),
-	};
-}
-
-function invalidRuleDomain(value: unknown): "host-shell" | "web-fetch" | "mcp" | "structured" {
+function invalidRuleDomain(value: unknown): "host-shell" | "exec" | "web-fetch" | "mcp" | "structured" {
 	if (typeof value !== "string") return "structured";
 	const trimmed = value.trim();
 	if (/^mcp__/i.test(trimmed)) return "mcp";
@@ -373,6 +367,7 @@ function invalidRuleDomain(value: unknown): "host-shell" | "web-fetch" | "mcp" |
 	if (!m) return "structured";
 	const p = normalizeTool(m[1]);
 	if (p === "hostbash" || p === "bash" || p === "pwsh" || p === "powershell") return "host-shell";
+	if (p === "exec") return "exec";
 	if (p === "webfetch") return "web-fetch";
 	if (p === "mcp") return "mcp";
 	return "structured";
@@ -384,29 +379,28 @@ function coerceTopLevelRules(
 	scope: string,
 ): {
 	hostBash: Required<HostBashRules>;
+	execRules: Required<ExecRules>;
 	webFetchRules: Required<WebFetchRules>;
 	mcpRules: Required<McpRules>;
 	toolRules: Required<ToolRules>;
 	invalidStructured: boolean;
 	invalidHostShell: boolean;
+	invalidExec: boolean;
 	invalidWebFetch: boolean;
 	invalidMcp: boolean;
 	hasSyntaxErrors: boolean;
 } {
 	const hostBash: Required<HostBashRules> = { allow: [], deny: [], ask: [] };
+	const execRules: Required<ExecRules> = { allow: [], deny: [], ask: [] };
 	const webFetchRules: Required<WebFetchRules> = { allow: [], deny: [], ask: [] };
 	const mcpRules: Required<McpRules> = { allow: [], deny: [], ask: [] };
 	const toolRules: Required<ToolRules> = { allow: [], deny: [], ask: [] };
 	let invalidStructured = false;
 	let invalidHostShell = false;
+	let invalidExec = false;
 	let invalidWebFetch = false;
 	let invalidMcp = false;
 	let hasSyntaxErrors = false;
-	if (Object.prototype.hasOwnProperty.call(raw, "toolRules")) {
-		warnings.push(`guard config: ${scope} "toolRules" was removed; move rules to top-level "allow", "ask", and "deny" arrays (e.g. "git_write(commit:*)")`);
-		invalidStructured = true;
-		hasSyntaxErrors = true;
-	}
 	for (const slot of ["allow", "deny", "ask"] as const) {
 		const value = raw[slot];
 		if (value === undefined) continue;
@@ -416,6 +410,7 @@ function coerceTopLevelRules(
 			hasSyntaxErrors = true;
 			if (slot === "deny" || slot === "ask") {
 				invalidHostShell = true;
+				invalidExec = true;
 				invalidWebFetch = true;
 				invalidMcp = true;
 			}
@@ -430,62 +425,20 @@ function coerceTopLevelRules(
 				if (domain === "structured") invalidStructured = true;
 				else if (slot === "deny" || slot === "ask") {
 					if (domain === "host-shell") invalidHostShell = true;
+					else if (domain === "exec") invalidExec = true;
 					else if (domain === "web-fetch") invalidWebFetch = true;
 					else invalidMcp = true;
 				}
 				continue;
 			}
-			if ("deprecated" in parsed && parsed.deprecated) {
-				warnings.push(`guard config: ${scope} ${slot}[${index}] ${parsed.deprecated}`);
-			}
 			if (parsed.kind === "host-shell") hostBash[slot].push(parsed.raw);
+			else if (parsed.kind === "exec") execRules[slot].push(parsed.rule);
 			else if (parsed.kind === "web-fetch") webFetchRules[slot].push(parsed.rule);
 			else if (parsed.kind === "mcp") mcpRules[slot].push(parsed.rule);
 			else toolRules[slot].push(parsed.rule);
 		}
 	}
-	return { hostBash, webFetchRules, mcpRules, toolRules, invalidStructured, invalidHostShell, invalidWebFetch, invalidMcp, hasSyntaxErrors };
-}
-
-function coerceValidators(raw: unknown, warnings: string[]): Record<string, string> | undefined {
-	if (raw === undefined) return undefined;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-		warnings.push("guard config: bashValidators must be an object; ignoring it");
-		return undefined;
-	}
-	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-		if (typeof v !== "string") {
-			warnings.push(`guard config: bashValidators.${k} must be a string; ignoring it`);
-			continue;
-		}
-		out[k] = v;
-	}
-	return out;
-}
-
-function coerceToolClasses(raw: unknown, warnings: string[]): Record<string, string> | undefined {
-	if (raw === undefined) return undefined;
-	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-		warnings.push("guard config: toolClasses must be an object; ignoring it");
-		return undefined;
-	}
-	const out: Record<string, string> = {};
-	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-		if (!isToolClass(v)) {
-			warnings.push(`guard config: toolClasses["${k}"] must be one of ${TOOL_CLASSES.join(", ")}; ignoring it`);
-			continue;
-		}
-		const owned = OWNED_EXECUTORS.filter((name) => {
-			try { return compilePattern(k).test(name); } catch { return false; }
-		});
-		if (owned.length) {
-			warnings.push(`guard config: toolClasses["${k}"] cannot reclassify owned executors (${owned.join(", ")}); ignored for those names`);
-			if (!k.includes("*") && !k.includes("?")) continue;
-		}
-		out[k] = v;
-	}
-	return out;
+	return { hostBash, execRules, webFetchRules, mcpRules, toolRules, invalidStructured, invalidHostShell, invalidExec, invalidWebFetch, invalidMcp, hasSyntaxErrors };
 }
 
 export function dedupe(items: string[]): string[] {
@@ -497,9 +450,10 @@ export function withAddedTopLevelRules(
 	config: ResolvedGuardConfig,
 	slot: "allow" | "deny",
 	rules: readonly string[],
-	opts?: { requireKind?: "host-shell" | "web-fetch" | "mcp"; label?: string },
+	opts?: { requireKind?: "host-shell" | "exec" | "web-fetch" | "mcp"; label?: string },
 ): { ok: true; config: ResolvedGuardConfig } | { ok: false; error: string } {
 	const shell: string[] = [];
+	const execList: ExecRule[] = [];
 	const webFetch: WebFetchRule[] = [];
 	const mcp: McpRule[] = [];
 	for (const raw of rules) {
@@ -512,6 +466,7 @@ export function withAddedTopLevelRules(
 			return { ok: false, error: `invalid ${opts.label ?? opts.requireKind} rule: ${raw}` };
 		}
 		if (parsed.kind === "host-shell") shell.push(parsed.raw);
+		else if (parsed.kind === "exec") execList.push(parsed.rule);
 		else if (parsed.kind === "web-fetch") webFetch.push(parsed.rule);
 		else if (parsed.kind === "mcp") mcp.push(parsed.rule);
 	}
@@ -520,10 +475,35 @@ export function withAddedTopLevelRules(
 		config: {
 			...config,
 			...(shell.length > 0 ? { hostBash: { ...config.hostBash, [slot]: dedupe([...config.hostBash[slot], ...shell]) } } : {}),
+			...(execList.length > 0 ? { execRules: { ...config.execRules, [slot]: [...config.execRules[slot], ...execList] } } : {}),
 			...(webFetch.length > 0 ? { webFetchRules: { ...config.webFetchRules, [slot]: [...config.webFetchRules[slot], ...webFetch] } } : {}),
 			...(mcp.length > 0 ? { mcpRules: { ...config.mcpRules, [slot]: [...config.mcpRules[slot], ...mcp] } } : {}),
 		},
 	};
+}
+
+const LEGACY_V1_KEYS = [
+	"hostBash",
+	"webFetchAllow",
+	"toolRules",
+	"maskPatterns",
+	"maskExceptions",
+	"model",
+	"classifier",
+	"classifierEnvironment",
+	"classifierAllow",
+	"classifierSoftDeny",
+	"classifierHardDeny",
+	"gondolin",
+] as const;
+
+function warnLegacyKeys(raw: GuardConfig, scope: string, warnings: string[]): void {
+	const record = raw as Record<string, unknown>;
+	for (const key of LEGACY_V1_KEYS) {
+		if (Object.prototype.hasOwnProperty.call(record, key)) {
+			warnings.push(`guard config: ${scope} "${key}" is a legacy v1 key and is ignored; run /guard migrate`);
+		}
+	}
 }
 
 /**
@@ -535,7 +515,8 @@ export function mergeConfig(
 	project: GuardConfig,
 	cwd: string,
 	home: string = homedir(),
-): ResolvedGuardConfig & { warnings: string[] } {
+): ResolvedGuardConfig & { warnings: string[]; hasSyntaxErrors: boolean } {
+	void home;
 	const warnings: string[] = [];
 	const cycleShortcut =
 		typeof project.cycleShortcut === "string" && project.cycleShortcut
@@ -543,32 +524,24 @@ export function mergeConfig(
 			: typeof user.cycleShortcut === "string" && user.cycleShortcut
 				? user.cycleShortcut
 				: "ctrl+alt+g";
+	warnLegacyKeys(user, "user", warnings);
+	warnLegacyKeys(project, "project", warnings);
 	const userTop = coerceTopLevelRules(user, warnings, "user");
 	const projectTop = coerceTopLevelRules(project, warnings, "project");
 	const toolRulesInvalid = userTop.invalidStructured || projectTop.invalidStructured;
 	const hostShellRulesInvalid = userTop.invalidHostShell || projectTop.invalidHostShell;
+	const execRulesInvalid = userTop.invalidExec || projectTop.invalidExec;
 	const webFetchRulesInvalid = userTop.invalidWebFetch || projectTop.invalidWebFetch;
 	const mcpRulesInvalid = userTop.invalidMcp || projectTop.invalidMcp;
-	if (Object.prototype.hasOwnProperty.call(user, "hostBash")) {
-		warnings.push('guard config: user "hostBash" is deprecated; move rules to top-level "allow", "ask", and "deny" and run /guard migrate');
-	}
-	if (Object.prototype.hasOwnProperty.call(project, "hostBash")) {
-		warnings.push('guard config: project "hostBash" is deprecated; move rules to top-level "allow", "ask", and "deny" and run /guard migrate');
-	}
-	const userHostBash = coerceHostBash(user.hostBash, warnings);
-	const projectHostBash = coerceHostBash(project.hostBash, warnings);
-	if (Object.prototype.hasOwnProperty.call(user, "webFetchAllow")) {
-		warnings.push('guard config: user "webFetchAllow" is deprecated; use "web_fetch(...)" in top-level "allow" and run /guard migrate');
-	}
-	if (Object.prototype.hasOwnProperty.call(project, "webFetchAllow")) {
-		warnings.push('guard config: project "webFetchAllow" is deprecated; use "web_fetch(...)" in top-level "allow" and run /guard migrate');
-	}
-	const legacyWebFetchRules = dedupe([
-		...stringList(user.webFetchAllow, warnings, "webFetchAllow"),
-		...stringList(project.webFetchAllow, warnings, "webFetchAllow"),
-	]).map((pattern): WebFetchRule => ({ pattern, raw: `web_fetch(${pattern})` }));
+	const hasSyntaxErrors = userTop.hasSyntaxErrors || projectTop.hasSyntaxErrors;
+
+	const execRules: Required<ExecRules> = {
+		allow: [...userTop.execRules.allow, ...projectTop.execRules.allow],
+		deny: [...userTop.execRules.deny, ...projectTop.execRules.deny],
+		ask: [...userTop.execRules.ask, ...projectTop.execRules.ask],
+	};
 	const webFetchRules: Required<WebFetchRules> = {
-		allow: [...legacyWebFetchRules, ...userTop.webFetchRules.allow, ...projectTop.webFetchRules.allow],
+		allow: [...userTop.webFetchRules.allow, ...projectTop.webFetchRules.allow],
 		deny: [...userTop.webFetchRules.deny, ...projectTop.webFetchRules.deny],
 		ask: [...userTop.webFetchRules.ask, ...projectTop.webFetchRules.ask],
 	};
@@ -577,42 +550,24 @@ export function mergeConfig(
 		deny: [...userTop.mcpRules.deny, ...projectTop.mcpRules.deny],
 		ask: [...userTop.mcpRules.ask, ...projectTop.mcpRules.ask],
 	};
-	const validatorsRaw = { ...coerceValidators(user.bashValidators, warnings), ...coerceValidators(project.bashValidators, warnings) };
-	// toolClasses: project wins per key; invalid classes are warned and ignored.
-	const userClasses = coerceToolClasses(user.toolClasses, warnings) ?? {};
-	const projectClasses = coerceToolClasses(project.toolClasses, warnings) ?? {};
-	const toolClasses = { ...userClasses, ...projectClasses };
-	// Built-in defaults sit at the bottom of the merge; entries set to the
-	// "none" sentinel are stripped so any scope can disable a validator.
-	const bashValidators = { ...DEFAULT_BASH_VALIDATORS, ...validatorsRaw };
-	for (const [cmd, name] of Object.entries(bashValidators)) {
-		if (name === BASH_VALIDATOR_NONE) delete bashValidators[cmd];
-	}
-	// Classifier pin: user config only (project
-	// keys are ignored and reported separately by index.ts via
-	// leftoverUserOnlyProjectKeys).
-	const pin = coerceModelPin((user as Record<string, unknown>).model, "guard config");
-	if (pin.warning) warnings.push(pin.warning);
-	if (Object.prototype.hasOwnProperty.call(user, "classifier")) {
-		warnings.push('guard config: the user "classifier" key is no longer read; use "model": "provider/modelId"');
-	}
-	if (Object.prototype.hasOwnProperty.call(user, "gondolin")) warnings.push('guard config: the user "gondolin" key is no longer read; the Gondolin sandbox backend was removed');
 	return {
 		cycleShortcut,
 		protectedPaths: dedupe([...stringList(user.protectedPaths, warnings, "protectedPaths"), ...stringList(project.protectedPaths, warnings, "protectedPaths")]),
-		maskPatterns: dedupe([...stringList(user.maskPatterns, warnings, "maskPatterns"), ...stringList(project.maskPatterns, warnings, "maskPatterns")]),
-		maskExceptions: dedupe([...stringList(user.maskExceptions, warnings, "maskExceptions"), ...stringList(project.maskExceptions, warnings, "maskExceptions")]),
+		secretMasks: dedupe([...stringList(user.secretMasks, warnings, "secretMasks"), ...stringList(project.secretMasks, warnings, "secretMasks")]),
+		secretMaskExceptions: dedupe([...stringList(user.secretMaskExceptions, warnings, "secretMaskExceptions"), ...stringList(project.secretMaskExceptions, warnings, "secretMaskExceptions")]),
 		webFetchAllow: dedupe(webFetchRules.allow.map((rule) => rule.pattern ?? "*")),
 		webFetchRules,
 		webFetchRulesInvalid,
 		mcpRules,
 		mcpRulesInvalid,
 		hostBash: {
-			allow: dedupe([...userHostBash.allow, ...projectHostBash.allow, ...userTop.hostBash.allow, ...projectTop.hostBash.allow]),
-			deny: dedupe([...userHostBash.deny, ...projectHostBash.deny, ...userTop.hostBash.deny, ...projectTop.hostBash.deny]),
-			ask: dedupe([...userHostBash.ask, ...projectHostBash.ask, ...userTop.hostBash.ask, ...projectTop.hostBash.ask]),
+			allow: dedupe([...userTop.hostBash.allow, ...projectTop.hostBash.allow]),
+			deny: dedupe([...userTop.hostBash.deny, ...projectTop.hostBash.deny]),
+			ask: dedupe([...userTop.hostBash.ask, ...projectTop.hostBash.ask]),
 		},
 		hostShellRulesInvalid,
+		execRules,
+		execRulesInvalid,
 		// Keep scope order and duplicates; this layer does not decide precedence.
 		toolRules: {
 			allow: [...userTop.toolRules.allow, ...projectTop.toolRules.allow],
@@ -622,25 +577,21 @@ export function mergeConfig(
 		toolRulesInvalid,
 		readRoots: dedupe([...stringList(user.readRoots, warnings, "readRoots"), ...stringList(project.readRoots, warnings, "readRoots")]),
 		writeRoots: dedupe([...stringList(user.writeRoots, warnings, "writeRoots"), ...stringList(project.writeRoots, warnings, "writeRoots")]),
-		...(pin.ref ? { model: pin.ref } : {}),
-		classifierEnvironment: dedupe([...stringList(user.classifierEnvironment, warnings, "classifierEnvironment"), ...stringList(project.classifierEnvironment, warnings, "classifierEnvironment")]),
-		classifierAllow: dedupe([...stringList(user.classifierAllow, warnings, "classifierAllow"), ...stringList(project.classifierAllow, warnings, "classifierAllow")]),
-		classifierSoftDeny: dedupe([...stringList(user.classifierSoftDeny, warnings, "classifierSoftDeny"), ...stringList(project.classifierSoftDeny, warnings, "classifierSoftDeny")]),
-		classifierHardDeny: dedupe([...stringList(user.classifierHardDeny, warnings, "classifierHardDeny"), ...stringList(project.classifierHardDeny, warnings, "classifierHardDeny")]),
-		bashValidators,
-		toolClasses,
+		bashValidators: { ...DEFAULT_BASH_VALIDATORS },
+		toolClasses: {},
 		cwd,
 		warnings,
+		hasSyntaxErrors,
 	};
 }
 
-/** Resolved classifier config (defaults at the bottom, additive lists). */
-export function resolvedClassifierConfig(cfg: ResolvedGuardConfig) {
+/** Phase 1 compat helper retained for callers. */
+export function resolvedClassifierConfig(_cfg: ResolvedGuardConfig) {
 	return {
-		environment: cfg.classifierEnvironment,
-		allow: dedupe([...DEFAULT_CLASSIFIER.allow, ...cfg.classifierAllow]),
-		soft_deny: dedupe([...DEFAULT_CLASSIFIER.soft_deny, ...cfg.classifierSoftDeny]),
-		hard_deny: dedupe([...DEFAULT_CLASSIFIER.hard_deny, ...cfg.classifierHardDeny]),
+		environment: [] as string[],
+		allow: [...DEFAULT_CLASSIFIER.allow],
+		soft_deny: [...DEFAULT_CLASSIFIER.soft_deny],
+		hard_deny: [...DEFAULT_CLASSIFIER.hard_deny],
 	};
 }
 
@@ -648,12 +599,165 @@ export function resolvedClassifierConfig(cfg: ResolvedGuardConfig) {
 export function loadConfig(cwd: string, home: string = homedir()): ResolvedGuardConfig {
 	const { user, project, warnings } = loadConfigRaws(cwd, home);
 	const merged = mergeConfig(user, project, cwd, home);
-	// An unreadable or invalid config could contain a tool, shell, web_fetch, or MCP deny/ask rule.
-	if (warnings.length > 0) {
+	// An unreadable or invalid config could contain a tool, shell, exec, web_fetch, or MCP deny/ask rule.
+	if (warnings.length > 0 || merged.hasSyntaxErrors) {
 		merged.toolRulesInvalid = true;
 		merged.hostShellRulesInvalid = true;
+		merged.execRulesInvalid = true;
 		merged.webFetchRulesInvalid = true;
 		merged.mcpRulesInvalid = true;
 	}
 	return merged;
+}
+
+export interface ConfigReloadResult {
+	changed: boolean;
+	corrupt: boolean;
+	warnings: string[];
+	config: ResolvedGuardConfig;
+}
+
+export interface ConfigReloader {
+	get(): ResolvedGuardConfig;
+	check(): ConfigReloadResult;
+}
+
+function fingerprintsEqual(a: ConfigFileFingerprint, b: ConfigFileFingerprint): boolean {
+	return a.exists === b.exists
+		&& a.mtimeMs === b.mtimeMs
+		&& a.size === b.size
+		&& a.sha256 === b.sha256
+		&& a.rejected === b.rejected;
+}
+
+function stripAllowRules(cfg: ResolvedGuardConfig): ResolvedGuardConfig {
+	return {
+		...cfg,
+		hostBash: { ...cfg.hostBash, allow: [] },
+		execRules: { ...cfg.execRules, allow: [] },
+		webFetchRules: { ...cfg.webFetchRules, allow: [] },
+		webFetchAllow: [],
+		mcpRules: { ...cfg.mcpRules, allow: [] },
+		toolRules: { ...cfg.toolRules, allow: [] },
+		toolRulesInvalid: true,
+		hostShellRulesInvalid: true,
+		execRulesInvalid: true,
+		webFetchRulesInvalid: true,
+		mcpRulesInvalid: true,
+	};
+}
+
+const RESTRICTION_LIST_KEYS = [
+	"protectedPaths",
+	"secretMasks",
+	"secretMaskExceptions",
+	"readRoots",
+	"writeRoots",
+] as const;
+
+function stripRawFingerprint(fp: ConfigFileFingerprint): ConfigFileFingerprint {
+	const { raw: _raw, ...rest } = fp;
+	return rest;
+}
+
+function extractDenyAskOnly(cfg: GuardConfig): GuardConfig {
+	const out: GuardConfig = {};
+	if (Array.isArray(cfg.deny)) out.deny = [...cfg.deny];
+	if (Array.isArray(cfg.ask)) out.ask = [...cfg.ask];
+	if (Array.isArray(cfg.protectedPaths)) out.protectedPaths = [...cfg.protectedPaths];
+	if (Array.isArray(cfg.secretMasks)) out.secretMasks = [...cfg.secretMasks];
+	return out;
+}
+
+/**
+ * Create a lightweight stat+sha256 config reloader for user and project guard
+ * config files. On deletion, reverts that scope to defaults. On symlink
+ * rejection, invalid JSON, or malformed rules/fields, fails closed: drops ALL
+ * allow rules while preserving previous deny/ask rules and restrictions, and
+ * returning warnings + corrupt: true.
+ */
+export function createConfigReloader(cwd: string, home: string = homedir()): ConfigReloader {
+	const userPath = userConfigPath(home);
+	const projectPath = projectConfigPath(cwd);
+
+	let userFp: ConfigFileFingerprint | null = null;
+	let projectFp: ConfigFileFingerprint | null = null;
+	let lastValidUser: GuardConfig = {};
+	let lastValidProject: GuardConfig = {};
+	let lastCorrupt = false;
+	let currentConfig: ResolvedGuardConfig;
+
+	const evaluate = (
+		preUserFp?: ConfigFileFingerprint,
+		preProjectFp?: ConfigFileFingerprint,
+	): { corrupt: boolean; warnings: string[]; config: ResolvedGuardConfig } => {
+		const warnings: string[] = [];
+		const nextUserFp = preUserFp ?? statAndHashConfigFile(userPath);
+		const nextProjectFp = preProjectFp ?? statAndHashConfigFile(projectPath);
+
+		const readScope = (
+			path: string,
+			fp: ConfigFileFingerprint,
+			prevValid: GuardConfig,
+		): { cfg: GuardConfig; nextValid: GuardConfig; corrupt: boolean } => {
+			if (!fp.exists) return { cfg: {}, nextValid: {}, corrupt: false };
+			const read = readJsonSafe(path, warnings, fp);
+			if (read.corrupt || !read.config) {
+				return { cfg: extractDenyAskOnly(prevValid), nextValid: prevValid, corrupt: true };
+			}
+			const scopeWarnings: string[] = [];
+			const coerced = coerceTopLevelRules(read.config, scopeWarnings, path);
+			let hasFieldErrors = false;
+			for (const key of RESTRICTION_LIST_KEYS) {
+				const val = (read.config as Record<string, unknown>)[key];
+				if (val !== undefined && (!Array.isArray(val) || val.some((v) => typeof v !== "string"))) {
+					scopeWarnings.push(`guard config: ${path} ${key} must be a list of strings; ignoring it`);
+					hasFieldErrors = true;
+				}
+			}
+			if (coerced.hasSyntaxErrors || hasFieldErrors) {
+				warnings.push(...scopeWarnings);
+				return { cfg: extractDenyAskOnly(prevValid), nextValid: prevValid, corrupt: true };
+			}
+			return { cfg: read.config, nextValid: read.config, corrupt: false };
+		};
+
+		const u = readScope(userPath, nextUserFp, lastValidUser);
+		const p = readScope(projectPath, nextProjectFp, lastValidProject);
+		userFp = stripRawFingerprint(nextUserFp);
+		projectFp = stripRawFingerprint(nextProjectFp);
+		lastValidUser = u.nextValid;
+		lastValidProject = p.nextValid;
+
+		const merged = mergeConfig(u.cfg, p.cfg, cwd, home);
+		warnings.push(...merged.warnings);
+		const corrupt = u.corrupt || p.corrupt || merged.hasSyntaxErrors;
+		const baseConfig = corrupt ? stripAllowRules(merged) : merged;
+		const config: ResolvedGuardConfig & { warnings?: string[] } = { ...baseConfig, warnings };
+		lastCorrupt = corrupt;
+		currentConfig = config;
+		return { corrupt, warnings, config };
+	};
+
+	const initial = evaluate();
+	currentConfig = initial.config;
+
+	return {
+		get() {
+			return currentConfig;
+		},
+		check(): ConfigReloadResult {
+			const nextUserFp = statAndHashConfigFile(userPath);
+			const nextProjectFp = statAndHashConfigFile(projectPath);
+			if (
+				userFp && projectFp
+				&& fingerprintsEqual(userFp, nextUserFp)
+				&& fingerprintsEqual(projectFp, nextProjectFp)
+			) {
+				return { changed: false, corrupt: lastCorrupt, warnings: [], config: currentConfig };
+			}
+			const result = evaluate(nextUserFp, nextProjectFp);
+			return { changed: true, corrupt: result.corrupt, warnings: result.warnings, config: result.config };
+		},
+	};
 }

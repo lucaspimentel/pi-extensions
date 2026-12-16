@@ -39,7 +39,7 @@ function input(overrides: Partial<GuardStateSectionInput> = {}): GuardStateSecti
 		initialized: true,
 		inheritanceError: null,
 		teardownFailure: null,
-		profile: "default",
+		profile: "work",
 		inheritedProfile: null,
 		interactive: true,
 		...overrides,
@@ -48,7 +48,7 @@ function input(overrides: Partial<GuardStateSectionInput> = {}): GuardStateSecti
 
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
-		profile: "default",
+		profile: "work",
 		config: mergeConfig({}, {}, CWD),
 		cwd: CWD,
 		interactive: true,
@@ -65,38 +65,38 @@ function test(name: string, fn: () => void | Promise<void>) {
 test("the state line is exact for every profile", () => {
 	assert.equal(GUARD_STATE_SECTION, "guard_state");
 	const expected: Record<Profile, string> = {
-		research: "guard: profile research; host shell read-only tier only; writes denied",
-		default: "guard: profile default; host shell rules, then read-only tier, then prompt; writes prompted (in-root or not)",
-		"allow-edits": "guard: profile allow-edits; host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt",
-		auto: "guard: profile auto; host shell rules, then read-only tier, then classifier; writes in-root classified, out-of-root prompt",
-		trusted: "guard: profile trusted; host shell rules, then read-only tier, then allow; writes allowed",
+		readonly: "guard: profile readonly; host shell read-only tier only; writes denied",
+		work: "guard: profile work; host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt",
 		yolo: "guard: profile yolo; host shell deny/ask rules, else allow; writes allowed",
-		unrestricted: "guard: profile unrestricted; host shell allow; writes allowed",
 	};
 	assert.deepEqual(Object.keys(expected).sort(), [...ALL_PROFILES].sort(), "every profile is covered");
 	for (const profile of ALL_PROFILES) {
 		assert.ok(isProfile(profile));
 		assert.equal(renderGuardStateSection(input({ profile })), expected[profile], profile);
 	}
+	assert.equal(
+		renderGuardStateSection(input({ profile: "work", sandbox: true })),
+		"guard: profile work [sandbox]; host shell deny/ask rules, else allow (sandbox); writes in-root allowed (sandbox), protected/out-of-root prompt",
+	);
 });
 
 test("the inherited suffix is shown while a valid constraint exists", () => {
 	assert.equal(
-		renderGuardStateSection(input({ profile: "default", inheritedProfile: "default" })),
-		"guard: profile default (inherited, cannot be loosened); host shell rules, then read-only tier, then prompt; writes prompted (in-root or not)",
+		renderGuardStateSection(input({ profile: "work", inheritedProfile: "work" })),
+		"guard: profile work (inherited, cannot be loosened); host shell rules, then read-only tier, then prompt; writes in-root allowed, out-of-root prompt",
 	);
-	// Even after the child moved to research on its own: the restriction stands.
+	// Even after the child moved to readonly on its own: the restriction stands.
 	assert.equal(
-		renderGuardStateSection(input({ profile: "research", inheritedProfile: "default" })),
-		"guard: profile research (inherited, cannot be loosened); host shell read-only tier only; writes denied",
+		renderGuardStateSection(input({ profile: "readonly", inheritedProfile: "work" })),
+		"guard: profile readonly (inherited, cannot be loosened); host shell read-only tier only; writes denied",
 	);
-	assert.ok(!(renderGuardStateSection(input({ profile: "default" })) ?? "").includes("inherited"));
+	assert.ok(!(renderGuardStateSection(input({ profile: "work" })) ?? "").includes("inherited"));
 });
 
 test("uninitialized, blocked, and unresolvable states", () => {
 	assert.equal(renderGuardStateSection(input({ initialized: false })), null, "no session state, no section");
 	assert.equal(
-		renderGuardStateSection(input({ initialized: false, profile: "research" })),
+		renderGuardStateSection(input({ initialized: false, profile: "readonly" })),
 		null,
 		"nothing is claimed before initialization",
 	);
@@ -113,20 +113,20 @@ test("the host-shell clause agrees with decide", () => {
 	// A command that never reaches the tightened read-only tier, so the action
 	// is exactly the profile cell.
 	const writeish: GuardCall = { kind: "host-shell", shell: "host-bash", command: "command touch probe" };
-	const keyword: Record<string, RegExp> = { deny: /denied/, prompt: /prompt/, classify: /classifier/, allow: /allow/ };
+	const keyword: Record<string, RegExp> = { deny: /denied/, prompt: /prompt/, allow: /allow/ };
 	for (const profile of ALL_PROFILES) {
-		if (profile === "research") continue;
+		if (profile === "readonly") continue;
 		const action = decide(makePolicy({ profile }), writeish).action;
 		const line = renderGuardStateSection(input({ profile }))!;
 		const clause = line.split("; ").find((c) => c.startsWith("host shell "))!;
 		assert.match(clause, keyword[action], `${profile}: decide ${action} vs ${clause}`);
 	}
-	// Research takes the whole-command read-only tier: "read-only tier only".
+	// readonly takes the whole-command read-only tier: "read-only tier only".
 	const readOnly: GuardCall = { kind: "host-shell", shell: "host-bash", command: "ls" };
 	const touch: GuardCall = { kind: "host-shell", shell: "host-bash", command: "touch x" };
-	assert.equal(decide(makePolicy({ profile: "research" }), readOnly).action, "allow");
-	assert.equal(decide(makePolicy({ profile: "research" }), touch).action, "deny");
-	assert.match(renderGuardStateSection(input({ profile: "research" }))!, /host shell read-only tier only/);
+	assert.equal(decide(makePolicy({ profile: "readonly" }), readOnly).action, "allow");
+	assert.equal(decide(makePolicy({ profile: "readonly" }), touch).action, "deny");
+	assert.match(renderGuardStateSection(input({ profile: "readonly" }))!, /host shell read-only tier only/);
 });
 
 test("the writes clause agrees with decideLocalWrite", () => {
@@ -138,7 +138,6 @@ test("the writes clause agrees with decideLocalWrite", () => {
 			case "writes denied (no UI, so prompts collapse)": return { inRoot: "deny", outRoot: "deny" };
 			case "writes prompted (in-root or not)": return { inRoot: "prompt", outRoot: "prompt" };
 			case "writes in-root allowed, out-of-root prompt": return { inRoot: "allow", outRoot: "prompt" };
-			case "writes in-root classified, out-of-root prompt": return { inRoot: "classify", outRoot: "prompt" };
 			case "writes allowed": return { inRoot: "allow", outRoot: "allow" };
 			default: throw new Error(`unmapped writes clause: ${clause}`);
 		}
@@ -156,33 +155,21 @@ test("the writes clause agrees with decideLocalWrite", () => {
 
 test("a non-interactive prompt cell renders the collapsed writes clause", () => {
 	assert.equal(
-		renderGuardStateSection(input({ inheritedProfile: "default", interactive: false })),
-		"guard: profile default (inherited, cannot be loosened); host shell rules, then read-only tier, then denied (no UI, so prompts collapse); writes denied (no UI, so prompts collapse)",
+		renderGuardStateSection(input({ inheritedProfile: "work", interactive: false })),
+		"guard: profile work (inherited, cannot be loosened); host shell rules, then read-only tier, then denied (no UI, so prompts collapse); writes in-root allowed, out-of-root denied (no UI, so prompts collapse)",
 	);
 	assert.equal(
 		renderGuardStateSection(input({ interactive: false })),
-		"guard: profile default; host shell rules, then read-only tier, then denied (no UI, so prompts collapse); writes denied (no UI, so prompts collapse)",
+		"guard: profile work; host shell rules, then read-only tier, then denied (no UI, so prompts collapse); writes in-root allowed, out-of-root denied (no UI, so prompts collapse)",
 	);
 });
 
-test("childWriteDeniesWorkspace pins the child rule", () => {
-	// A default child with no UI: the denied write gate.
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ inherited: true, interactive: false })), true);
-	// Everything else is not the child rule's case: interactive parents (their
-	// prompt is answerable), allow-edits and auto children (their gate can still
-	// allow headless), research, and the raw profiles.
+test("childWriteDeniesWorkspace returns false when writeEditCell is roots or deny or allow", () => {
 	assert.equal(childWriteDeniesWorkspace(makePolicy({ inherited: false, interactive: true })), false);
 	assert.equal(childWriteDeniesWorkspace(makePolicy({ inherited: true, interactive: true })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "allow-edits", inherited: true, interactive: false })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "auto", inherited: true, interactive: false })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "research", inherited: true, interactive: false })), false);
+	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "work", inherited: true, interactive: false })), false);
+	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "readonly", inherited: true, interactive: false })), false);
 	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "yolo", inherited: true, interactive: false })), false);
-	// decideLocalWrite keeps returning the raw prompt; resolveDecision collapses it.
-	const childPolicy = makePolicy({ inherited: true, interactive: false });
-	assert.equal(decideLocalWrite({ kind: "local-write", tool: "edit", path: `${CWD}/a.ts` }, childPolicy).action, "prompt");
-	assert.match(decideLocalWrite({ kind: "local-write", tool: "edit", path: `${CWD}/a.ts` }, childPolicy).reason, /do not route the write through bash/);
-	// The interactive parent's reason carries no child guidance.
-	assert.doesNotMatch(decideLocalWrite({ kind: "local-write", tool: "edit", path: `${CWD}/a.ts` }, makePolicy()).reason, /do not route the write through bash/);
 });
 
 // ── Runner ────────────────────────────────────────────────────────────────────

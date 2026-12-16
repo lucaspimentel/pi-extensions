@@ -143,8 +143,7 @@ export function suggestRemoteReadRule(
 ): SuggestedPatch | null {
 	if (action !== "prompt") return null;
 	if (isMcpToolName(toolName)) return { allow: [mcpPrefillRule(toolName, input)] };
-	const name = classificationName(toolName, input);
-	return { toolClasses: { [name]: "remote-read" } };
+	return null;
 }
 
 function urlSchemeAndHost(url: string): { scheme: "http" | "https"; host: string } | null {
@@ -164,15 +163,10 @@ const LIST_KEYS: readonly (keyof GuardConfig)[] = [
 	"ask",
 	"deny",
 	"protectedPaths",
-	"maskPatterns",
-	"maskExceptions",
-	"webFetchAllow",
+	"secretMasks",
+	"secretMaskExceptions",
 	"readRoots",
 	"writeRoots",
-	"classifierEnvironment",
-	"classifierAllow",
-	"classifierSoftDeny",
-	"classifierHardDeny",
 ];
 
 export type ConfigScope = "user" | "project";
@@ -205,30 +199,11 @@ function unionStrings(existing: unknown, patch: unknown, strict: boolean): { lis
 	return { list: merged, added: merged.length - uniqueBase.length };
 }
 
-function mergeRecordSlot(
-	existing: unknown,
-	patch: Record<string, string>,
-	fieldName: string,
-	strict: boolean,
-): { merged: Record<string, string>; added: number } {
-	const isBad = existing !== undefined && (typeof existing !== "object" || existing === null || Array.isArray(existing));
-	if (isBad && strict) throw new Error(`cannot merge malformed guard ${fieldName} config`);
-	const base: Record<string, string> = !isBad && existing ? { ...(existing as Record<string, string>) } : {};
-	let added = 0;
-	for (const [k, v] of Object.entries(patch)) {
-		if (base[k] === undefined) {
-			base[k] = v;
-			added++;
-		}
-	}
-	return { merged: base, added };
-}
-
 /** Merge a GuardConfig patch onto an existing scope object without mutating it. */
 export function mergeGuardConfigPatch(
 	existing: GuardConfig,
 	patch: Partial<GuardConfig>,
-	opts: { scope: ConfigScope; strict?: boolean; countScalarChanges?: boolean } ,
+	opts: { scope: ConfigScope; strict?: boolean; countScalarChanges?: boolean },
 ): { next: GuardConfig; added: number } {
 	const strict = opts.strict ?? true;
 	let added = 0;
@@ -244,40 +219,14 @@ export function mergeGuardConfigPatch(
 		}
 	}
 
-	if (patch.hostBash) {
-		if (existing.hostBash !== undefined && (typeof existing.hostBash !== "object" || existing.hostBash === null || Array.isArray(existing.hostBash))) {
-			if (strict) throw new Error("cannot merge malformed guard hostBash config");
-		}
-		const base = (existing.hostBash && typeof existing.hostBash === "object" && !Array.isArray(existing.hostBash)) ? existing.hostBash : {};
-		const merged = { ...base };
-		for (const slot of ["allow", "deny", "ask"] as const) {
-			const patchRules = patch.hostBash[slot];
-			if (patchRules === undefined) continue;
-			const { list, added: n } = unionStrings(base[slot], patchRules, strict);
-			merged[slot] = list;
-			added += n;
-		}
-		next.hostBash = merged;
+	if (patch.cycleShortcut !== undefined) {
+		if (opts.countScalarChanges && next.cycleShortcut !== patch.cycleShortcut) added++;
+		next.cycleShortcut = patch.cycleShortcut;
 	}
 
-	if (patch.toolClasses) {
-		const r = mergeRecordSlot(existing.toolClasses, patch.toolClasses, "toolClasses", strict);
-		next.toolClasses = r.merged;
-		added += r.added;
-	}
-
-	if (patch.bashValidators) {
-		const r = mergeRecordSlot(existing.bashValidators, patch.bashValidators, "bashValidators", strict);
-		next.bashValidators = r.merged;
-		added += r.added;
-	}
-
-	for (const key of ["cycleShortcut", "model"] as const) {
-		const value = patch[key];
-		if (value === undefined) continue;
-		if (key === "model" && opts.scope === "project") continue;
-		if (opts.countScalarChanges && next[key] !== value) added++;
-		(next as Record<string, unknown>)[key] = value;
+	if (patch.version !== undefined) {
+		if (opts.countScalarChanges && next.version !== patch.version) added++;
+		next.version = patch.version;
 	}
 
 	return { next, added };

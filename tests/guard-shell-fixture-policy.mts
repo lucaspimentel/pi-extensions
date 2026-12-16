@@ -20,11 +20,9 @@ export function fixtureContext(root: string) {
 	const config = mergeConfig({
 		readRoots: [replacements["{{READ}}"]],
 		writeRoots: [replacements["{{WRITE}}"]],
-		hostBash: {
-			allow: ["HostBash(fixture-tool *)", "HostBash(echo *)", "HostBash(fixture-write * > {{OUTSIDE}}/approved)", "Pwsh(Get-Fixture *)"].map(expand),
-			ask: ["HostBash(fixture-ask *)"],
-			deny: ["HostBash(fixture-deny *)"],
-		},
+		allow: ["bash(fixture-tool *)", "bash(echo *)", "bash(fixture-write * > {{OUTSIDE}}/approved)", "powershell(Get-Fixture *)"].map(expand),
+		ask: ["bash(fixture-ask *)"],
+		deny: ["bash(fixture-deny *)"],
 	}, {}, replacements["{{CWD}}"]);
 	return { replacements, expand, config };
 }

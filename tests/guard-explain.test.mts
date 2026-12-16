@@ -25,7 +25,7 @@ function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
 	return {
-		profile: "default",
+		profile: "work",
 		config: makeConfig({}, cwd),
 		cwd,
 		inherited: false,
@@ -68,7 +68,7 @@ const PARITY_COMMANDS = [
 ];
 
 test("aggregate parity: explain().decision equals decideHostShellCommand and decide() for every profile and command shape", () => {
-	for (const profile of ["research", "default", "allow-edits", "auto", "trusted", "yolo", "unrestricted"] as const) {
+	for (const profile of ["readonly", "work", "yolo"] as const) {
 		for (const command of PARITY_COMMANDS) {
 			for (const shell of ["host-bash", "pwsh"] as const) {
 				const policy = makePolicy({ profile });
@@ -84,13 +84,11 @@ test("aggregate parity: explain().decision equals decideHostShellCommand and dec
 
 test("aggregate parity with rules configured", () => {
 	const config = makeConfig({
-		hostBash: {
-			deny: ["HostBash(rm *)"],
-			ask: ["HostBash(git push *)", "HostBash(echo a && echo b)"],
-			allow: ["HostBash(echo a)"],
-		},
+		deny: ["bash(rm *)"],
+		ask: ["bash(git push *)", "bash(echo a && echo b)"],
+		allow: ["bash(echo a)"],
 	});
-	for (const profile of ["default", "yolo", "unrestricted", "research"] as const) {
+	for (const profile of ["work", "yolo", "readonly"] as const) {
 		for (const command of PARITY_COMMANDS) {
 			const policy = makePolicy({ profile, config });
 			const call = shellCall(command);
@@ -122,21 +120,21 @@ test("canonical subjects retain wrappers while raw subjects retain legacy normal
 });
 
 test("a whole-call ask rule appears as a call-level cause even when every step allows", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { ask: ["HostBash(echo a && echo b)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ ask: ["bash(echo a && echo b)"] }) });
 	const explained = explain(shellCall("echo a && echo b"), policy);
 	assert.equal(explained.decision.action, "prompt");
 	assert.equal(explained.decision.provenance, "explicit-ask");
-	assert.equal(explained.rawAskRule, "HostBash(echo a && echo b)");
+	assert.equal(explained.rawAskRule, "bash(echo a && echo b)");
 	assert.equal(explained.steps.length, 2);
 	assert.ok(explained.steps.every((s) => s.decision.action === "allow" || s.decision.action === "prompt"), "steps keep their own decisions");
 	assert.ok(explained.breakdown.available);
 });
 
 test("a whole-command deny rule denies without a step breakdown", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { deny: ["HostBash(echo*)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ deny: ["bash(echo*)"] }) });
 	const explained = explain(shellCall("echo a && echo b"), policy);
 	assert.equal(explained.decision.action, "deny");
-	assert.equal(explained.rawDenyRule, "HostBash(echo*)");
+	assert.equal(explained.rawDenyRule, "bash(echo*)");
 	assert.equal(explained.steps.length, 0);
 	assert.equal(explained.breakdown.available, false);
 });
@@ -151,7 +149,7 @@ test("a malformed command records the parse cause, has no steps, and stays unava
 	// A deny rule on the raw command still wins over the parse failure.
 	const denied = explain(
 		shellCall("echo 'unmatched"),
-		makePolicy({ config: makeConfig({ hostBash: { deny: ["HostBash(echo*)"] } }) }),
+		makePolicy({ config: makeConfig({ deny: ["bash(echo*)"] }) }),
 	);
 	assert.equal(denied.decision.action, "deny");
 });
@@ -265,14 +263,12 @@ test("the analysis carries per-call causes and completeness", () => {
 });
 
 test("early-return profiles record an unavailable breakdown with a reason", () => {
-	const research = explain(shellCall("echo hi"), makePolicy({ profile: "research" }));
+	const research = explain(shellCall("echo hi"), makePolicy({ profile: "readonly" }));
 	assert.equal(research.breakdown.available, false);
-	const unrestricted = explain(shellCall("echo hi"), makePolicy({ profile: "unrestricted" }));
-	assert.equal(unrestricted.breakdown.available, false);
-});
+	});
 
-test("research bash takes the read-only tier, with parity and no pwsh tier", () => {
-	const policy = makePolicy({ profile: "research" });
+test("readonly bash takes the read-only tier, with parity and no pwsh tier", () => {
+	const policy = makePolicy({ profile: "readonly" });
 	for (const [command, action] of [["ls -la", "allow"], ["ls -la && pwd", "deny"], ["curl example.com", "deny"], ["", "deny"], ["   ", "deny"]] as const) {
 		const call = shellCall(command, "host-bash");
 		const analysis = analyzeSync(command);
@@ -285,7 +281,7 @@ test("research bash takes the read-only tier, with parity and no pwsh tier", () 
 		assert.equal(explained.breakdown.available, false, `${command}: breakdown unavailable`);
 		assert.match(explained.breakdown.reason ?? "", /whole-command read-only-tier check/, `${command}: breakdown explains the tier`);
 	}
-	assert.match(explain(shellCall("ls -la", "host-bash"), policy).decision.reason, / \(research\)$/, "the tier reason is preserved verbatim");
+	assert.match(explain(shellCall("ls -la", "host-bash"), policy).decision.reason, / \(readonly\)$/, "the tier reason is preserved verbatim");
 	// pwsh never acquires the tier.
 	assert.equal(explain(shellCall("ls -la", "pwsh"), policy).decision.action, "deny");
 });

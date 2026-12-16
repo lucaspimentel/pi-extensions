@@ -30,7 +30,7 @@ test("top-level allow/ask/deny merge in scope order, route canonical and legacy 
 		ask: [{ tool: "write" }],
 	});
 	assert.deepEqual(result.hostBash, {
-		allow: ["bash(git status *)", "HostBash(git diff *)", "powershell(Get-ChildItem)"],
+		allow: ["bash(git status *)", "powershell(Get-ChildItem)"],
 		deny: [],
 		ask: [],
 	});
@@ -39,7 +39,7 @@ test("top-level allow/ask/deny merge in scope order, route canonical and legacy 
 	assert.equal(result.mcpRules.allow.length, 2);
 	assert.equal(result.toolRulesInvalid, true);
 	assert.ok(result.warnings.some((w) => w.includes("user allow[1]")));
-	assert.ok(result.warnings.some((w) => w.includes('"HostBash" is deprecated; use "bash"')));
+	assert.ok(result.warnings.some((w) => w.includes('legacy rule prefix "HostBash" is no longer supported')));
 	assert.ok(result.warnings.some((w) => w.includes("empty pattern")));
 	assert.ok(result.warnings.some((w) => w.includes("user deny must be a list")));
 	assert.ok(result.warnings.some((w) => w.includes("project ask[1]") && w.includes("invalid regex")));
@@ -48,41 +48,36 @@ test("top-level allow/ask/deny merge in scope order, route canonical and legacy 
 	assert.equal(mergeConfig({}, {}, "/work").toolRulesInvalid, false);
 
 	const legacy = mergeConfig({ toolRules: { deny: [{ tool: "git_write" }] } } as any, {}, "/work");
-	assert.equal(legacy.toolRulesInvalid, true);
-	assert.ok(legacy.warnings.some((w) => w.includes('"toolRules" was removed')));
+	assert.ok(legacy.warnings.some((w) => w.includes('"toolRules" is a legacy v1 key and is ignored')));
 });
 
-test("deprecated hostBash, webFetchAllow, and legacy prefixes emit non-blocking warnings and do not block saveToolRulesInTransaction", () => {
+test("legacy v1 keys and legacy prefixes emit warnings and do not block saveToolRulesInTransaction", () => {
 	const merged = mergeConfig(
 		{
 			hostBash: { allow: ["HostBash(ls *)"] },
 			webFetchAllow: ["https://docs.example.com/*"],
 			allow: ["HostBash(git status)", "Pwsh(dir)", "WebFetch(https://a.example/*)", "Mcp(slack_*)"],
-		},
+		} as any,
 		{},
 		"/work",
 	);
-	assert.equal(merged.hostShellRulesInvalid, false);
-	assert.equal(merged.webFetchRulesInvalid, false);
-	assert.equal(merged.mcpRulesInvalid, false);
-	assert.equal(merged.toolRulesInvalid, false);
-	assert.ok(merged.warnings.some((w) => w.includes('"hostBash" is deprecated')));
-	assert.ok(merged.warnings.some((w) => w.includes('"webFetchAllow" is deprecated')));
-	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "HostBash" is deprecated')));
-	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "Pwsh" is deprecated')));
-	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "WebFetch" is deprecated')));
-	assert.ok(merged.warnings.some((w) => w.includes('rule prefix "Mcp" is deprecated')));
+	assert.ok(merged.warnings.some((w) => w.includes('"hostBash" is a legacy v1 key and is ignored')));
+	assert.ok(merged.warnings.some((w) => w.includes('"webFetchAllow" is a legacy v1 key and is ignored')));
+	assert.ok(merged.warnings.some((w) => w.includes('legacy rule prefix "HostBash" is no longer supported')));
+	assert.ok(merged.warnings.some((w) => w.includes('legacy rule prefix "Pwsh" is no longer supported')));
+	assert.ok(merged.warnings.some((w) => w.includes('legacy rule prefix "WebFetch" is no longer supported')));
+	assert.ok(merged.warnings.some((w) => w.includes('legacy rule prefix "Mcp" is no longer supported')));
 
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "guard-tx-dep-home-"));
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "guard-tx-dep-cwd-"));
 	try {
 		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-		fs.writeFileSync(path.join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["HostBash(ls *)"], hostBash: { allow: ["HostBash(pwd)"] } }), "utf8");
+		fs.writeFileSync(path.join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["bash(ls *)"], hostBash: { allow: ["HostBash(pwd)"] } }), "utf8");
 		withGuardConfigTransaction(cwd, home, (tx) => {
 			saveToolRulesInTransaction(tx, "project", "allow", ["git_write(commit:/work)"], "git_write");
 		});
 		const saved = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "guard.local.json"), "utf8")) as { allow: string[] };
-		assert.deepEqual(saved.allow, ["HostBash(ls *)", "git_write(commit:/work)"]);
+		assert.deepEqual(saved.allow, ["bash(ls *)", "git_write(commit:/work)"]);
 	} finally {
 		fs.rmSync(home, { recursive: true, force: true });
 		fs.rmSync(cwd, { recursive: true, force: true });
@@ -364,37 +359,31 @@ test("structuredEffectSafety lets allow rules work in default/auto while keeping
 	const inRootWrite = adaptStructuredCall(() => ({ identity: "w", summary: "mkdir", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/work/dir", subject: "mkdir:/work/dir", label: "mkdir" }] }), {}, "/work");
 	const remoteWrite = adaptStructuredCall(() => ({ identity: "r", summary: "comment", effects: [{ kind: "remote-write", subject: "pr_comment:o/r#1", label: "comment" }] }), {}, "/work");
 
-	// With allow rule: default/auto/allow-edits allow in-root writes and remote writes; research still denies.
-	for (const profile of ["default", "allow-edits", "auto", "trusted", "yolo", "unrestricted"] as Profile[]) {
+	// With allow rule: work/yolo allow in-root writes and remote writes; readonly still denies.
+	for (const profile of ["work", "yolo"] as Profile[]) {
 		assert.equal(evalCall("fs_manage", inRootWrite, policyFor(profile)).action, "allow", `allowed write in ${profile}`);
 		assert.equal(evalCall("gh_write", remoteWrite, policyFor(profile)).action, "allow", `allowed remote in ${profile}`);
 	}
-	assert.equal(evalCall("fs_manage", inRootWrite, policyFor("research")).action, "deny");
-	assert.equal(evalCall("gh_write", remoteWrite, policyFor("research")).action, "deny");
+	assert.equal(evalCall("fs_manage", inRootWrite, policyFor("readonly")).action, "deny");
+	assert.equal(evalCall("gh_write", remoteWrite, policyFor("readonly")).action, "deny");
 
-	// Without allow rule: unruled writes still prompt in default/allow-edits/auto!
+	// Without allow rule: unruled writes still prompt in work!
 	const empty = mergeConfig({}, {}, "/work");
-	for (const profile of ["default", "allow-edits", "auto"] as Profile[]) {
-		assert.equal(evalCall("fs_manage", inRootWrite, policyFor(profile, empty)).action, "prompt", `unruled write in ${profile}`);
-		assert.equal(evalCall("gh_write", remoteWrite, policyFor(profile, empty)).action, "prompt", `unruled remote in ${profile}`);
-	}
+	assert.equal(evalCall("fs_manage", inRootWrite, policyFor("work", empty)).action, "prompt", "unruled write in work");
+	assert.equal(evalCall("gh_write", remoteWrite, policyFor("work", empty)).action, "prompt", "unruled remote in work");
 
 	// Hard gates still hold even with tool-wide allow rules:
 	const protectedWrite = adaptStructuredCall(() => ({ identity: "p", summary: "edit .git", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/work/.git/config", subject: "remove:/work/.git/config", label: "remove" }] }), {}, "/work");
-	assert.equal(evalCall("fs_manage", protectedWrite, policyFor("default")).action, "prompt");
-	assert.equal(evalCall("fs_manage", protectedWrite, policyFor("trusted")).action, "prompt");
+	assert.equal(evalCall("fs_manage", protectedWrite, policyFor("work")).action, "prompt");
 
 	const outOfRootWrite = adaptStructuredCall(() => ({ identity: "o", summary: "mkdir outside", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/outside/dir", subject: "mkdir:/outside/dir", label: "mkdir" }] }), {}, "/work");
-	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("default")).action, "prompt");
-	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("allow-edits")).action, "prompt");
-	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("auto")).action, "prompt");
+	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("work")).action, "prompt");
 
 	const maskedRead = adaptStructuredCall(() => ({ identity: "m", summary: "stat .env", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/work/.env", subject: "stat:/work/.env", label: "stat" }] }), {}, "/work");
-	assert.equal(evalCall("fs_list", maskedRead, policyFor("default")).action, "deny");
-	assert.equal(evalCall("fs_list", maskedRead, policyFor("trusted")).action, "deny");
+	assert.equal(evalCall("fs_list", maskedRead, policyFor("work")).action, "deny");
 
 	const outOfRootRead = adaptStructuredCall(() => ({ identity: "or", summary: "ls outside", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/outside", subject: "ls:/outside", label: "list" }] }), {}, "/work");
-	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("default")).action, "prompt");
+	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work")).action, "prompt");
 });
 
 test("shell rule matching retains optional space-star and case-insensitivity", () => {

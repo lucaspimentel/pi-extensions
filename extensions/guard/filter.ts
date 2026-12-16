@@ -13,7 +13,7 @@ export interface SearchResultEvent<Content extends { type: string; text?: string
 export interface SearchFilterPolicy {
 	profile: string;
 	cwd: string;
-	config: { maskPatterns: readonly string[]; maskExceptions: readonly string[] };
+	config: { secretMasks: readonly string[]; secretMaskExceptions: readonly string[] };
 }
 
 export interface SearchResultOverride {
@@ -61,9 +61,9 @@ function validRoot(value: unknown): value is string {
 
 function maskPredicate(event: Pick<SearchResultEvent, "toolName" | "input">, policy: SearchFilterPolicy): (file: string) => boolean {
 	if (!validRoot(policy.cwd)) invalid();
-	if (!Array.isArray(policy.config.maskPatterns) || !Array.isArray(policy.config.maskExceptions)) invalid();
-	const patterns = [...DEFAULT_MASK_PATTERNS, ...policy.config.maskPatterns];
-	const exceptions = [...DEFAULT_MASK_EXCEPTIONS, ...policy.config.maskExceptions];
+	if (!Array.isArray(policy.config.secretMasks) || !Array.isArray(policy.config.secretMaskExceptions)) invalid();
+	const patterns = [...DEFAULT_MASK_PATTERNS, ...policy.config.secretMasks];
+	const exceptions = [...DEFAULT_MASK_EXCEPTIONS, ...policy.config.secretMaskExceptions];
 	if (![...patterns, ...exceptions].every((value) => typeof value === "string")) invalid();
 	const query = object(event.input).path;
 	if (query !== undefined && typeof query !== "string") invalid();
@@ -258,7 +258,6 @@ export function filterSearchResult<Content extends { type: string; text?: string
 	try {
 		if (typeof event.toolName !== "string") return suppressed();
 		if (event.toolName !== "grep" && event.toolName !== "ffgrep") return undefined;
-		if (policy.profile === "yolo" || policy.profile === "unrestricted") return undefined;
 		if (typeof policy.profile !== "string") return suppressed();
 		const masked = maskPredicate(event, policy);
 		if (!Array.isArray(event.content) || !event.content.length) return suppressed();

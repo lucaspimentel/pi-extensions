@@ -169,7 +169,7 @@ Notes:
   nested alike). A guard that answers provides the profile, and the child
   receives it via `PI_GUARD_INHERIT` plus a startup gate extension
   (`guard-bootstrap.ts`, passed with `--extension`); the child's guard may
-  only keep the inherited profile or switch to research, and the child exits
+  only keep the inherited profile or switch to readonly, and the child exits
   nonzero before any model or tool execution unless its guard proves it
   consumed the exact contract. A guard that is loaded but does not answer
   (uninitialized, transitioning, workspace-locked, blocked by unresolved

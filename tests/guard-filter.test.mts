@@ -7,7 +7,7 @@ function test(name: string, fn: () => void): void {
 	tests.push({ name, fn });
 }
 function policy(overrides: Partial<SearchFilterPolicy> = {}): SearchFilterPolicy {
-	return { profile: "default", cwd: "/project", config: { maskPatterns: [], maskExceptions: [] }, ...overrides };
+	return { profile: "work", cwd: "/project", config: { secretMasks: [], secretMaskExceptions: [] }, ...overrides };
 }
 function event(text: string, overrides: Partial<SearchResultEvent> = {}): SearchResultEvent {
 	return { toolName: "grep", input: { path: "/project" }, content: [{ type: "text", text }], ...overrides };
@@ -36,7 +36,7 @@ test("grouped ffgrep removes masked headers and all context without dropping pub
 });
 
 test("default masks and exceptions merge with custom basename-only configuration", () => {
-	const config = policy({ config: { maskPatterns: ["secret.*"], maskExceptions: [".env.local", "secret.example"] } });
+	const config = policy({ config: { secretMasks: ["secret.*"], secretMaskExceptions: [".env.local", "secret.example"] } });
 	assert.equal(output(".env:1: PRIVATE\nsecret.txt:2: PRIVATE\n.env.example:3: example\n.env.sample:4: sample\n.env.template:5: template\n.env.local:6: local\nsecret.example:7: example\ndir.key/public.ts:8: public", {}, config), ".env.example:3: example\n.env.sample:4: sample\n.env.template:5: template\n.env.local:6: local\nsecret.example:7: example\ndir.key/public.ts:8: public\n2 matches in masked files omitted");
 });
 
@@ -218,12 +218,9 @@ test("content-only overrides remove stale structured content and never retain op
 	assert.deepEqual(result.details, { guard: { suppressed: false, omittedMatches: 0 } });
 });
 
-test("only grep and ffgrep in guarded profiles are filtered", () => {
-	for (const profile of ["research", "default", "allow-edits", "auto", "trusted"]) {
+test("only grep and ffgrep are filtered across all profiles including yolo", () => {
+	for (const profile of ["readonly", "work", "yolo"]) {
 		assert.equal(output(".env:1: PRIVATE", {}, policy({ profile })), "1 matches in masked files omitted");
-	}
-	for (const profile of ["yolo", "unrestricted"]) {
-		assert.equal(filterSearchResult(event("PRIVATE", { structuredContent: { raw: "PRIVATE" } }), policy({ profile })), undefined);
 	}
 	for (const toolName of ["read", "bash", "mcp__other__grep", "fffind"]) assert.equal(filterSearchResult(event("PRIVATE", { toolName }), policy()), undefined);
 });

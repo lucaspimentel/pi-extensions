@@ -42,7 +42,7 @@ function makeTempDir(prefix: string): string {
 
 function makePolicy(cwd = "/home/user/proj", overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
-		profile: "default",
+		profile: "work",
 		config: mergeConfig({}, {}, cwd),
 		cwd,
 		inherited: false,
@@ -342,7 +342,7 @@ test("effective suggestions cannot override ask/deny; expansion-bearing compound
 	// Both steps carry dynamic words: active expansion is never
 	// allow-authorizable, so there is nothing to suggest (allow once only).
 	assert.equal(effectiveAllowSuggestion(call, makePolicy()), null);
-	const config = mergeConfig({ hostBash: { ask: ["HostBash(echo *)"], allow: ["HostBash(*)"] } }, {}, "/w");
+	const config = mergeConfig({ ask: ["bash(echo *)"], allow: ["bash(*)"] }, {}, "/w");
 	assert.equal(effectiveAllowSuggestion({ kind: "host-shell", shell: "host-bash", command: "echo asked" }, makePolicy("/w", { config })), null);
 });
 
@@ -356,10 +356,10 @@ test("save unions dedupe duplicate existing lists without negative addition coun
 	const cwd = makeTempDir("guard-dedupe-");
 	const home = makeTempDir("guard-dedupe-home-");
 	fs.mkdirSync(path.join(cwd, ".pi"));
-	fs.writeFileSync(path.join(cwd, ".pi/guard.local.json"), JSON.stringify({ hostBash: { allow: ["HostBash(ls *)", "HostBash(ls *)"] }, readRoots: ["/r", "/r"] }));
-	const result = addToConfigScope("project", { hostBash: { allow: ["HostBash(ls *)"] }, readRoots: ["/r"] }, { cwd, home });
+	fs.writeFileSync(path.join(cwd, ".pi/guard.local.json"), JSON.stringify({ allow: ["bash(ls *)", "bash(ls *)"], readRoots: ["/r", "/r"] }));
+	const result = addToConfigScope("project", { allow: ["bash(ls *)"], readRoots: ["/r"] }, { cwd, home });
 	assert.equal(result.added, 0);
-	assert.deepEqual(loadProjectConfigRaw(cwd).hostBash?.allow, ["HostBash(ls *)"]);
+	assert.deepEqual(loadProjectConfigRaw(cwd).allow, ["bash(ls *)"]);
 	assert.deepEqual(loadProjectConfigRaw(cwd).readRoots, ["/r"]);
 });
 
@@ -393,7 +393,7 @@ test("suggestRule: outside-root read suggests the covering directory; outside-ro
 	assert.equal(readGrantSuggestion("relative/file.txt", cwd), normalizedCwd, "relative paths resolve against cwd");
 });
 
-test("suggestRemoteReadRule returns canonical allow rules for MCP and toolClasses for other remote calls", () => {
+test("suggestRemoteReadRule returns canonical allow rules for MCP and null for other remote calls", () => {
 	assert.deepEqual(
 		suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "prompt"),
 		{ allow: ["mcp__atlassian__getIssue"] },
@@ -402,10 +402,7 @@ test("suggestRemoteReadRule returns canonical allow rules for MCP and toolClasse
 		suggestRemoteReadRule("mcp", { server: "slack", tool: "read_channel" }, "prompt"),
 		{ allow: ["mcp__slack__read_channel"] },
 	);
-	assert.deepEqual(
-		suggestRemoteReadRule("pup_custom", {}, "prompt"),
-		{ toolClasses: { pup_custom: "remote-read" } },
-	);
+	assert.equal(suggestRemoteReadRule("pup_custom", {}, "prompt"), null);
 	assert.equal(suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "allow"), null);
 	assert.equal(suggestRemoteReadRule("mcp__atlassian__getIssue", {}, "deny"), null);
 	// Plain suggestRule returns null for remote prompts; the dialog variant above is the home.
@@ -417,23 +414,18 @@ test("suggestRemoteReadRule returns canonical allow rules for MCP and toolClasse
 test("addToConfigScope unions with dedupe, never removes, and is idempotent", () => {
 	const home = makeTempDir("guard-scope-home-");
 	const cwd = makeTempDir("guard-scope-cwd-");
-	saveSeed(home, { hostBash: { deny: ["HostBash(rm -rf*)"] }, webFetchAllow: ["https://a.example.com/*"], toolClasses: { keep: "remote-read" }, cycleShortcut: "ctrl+alt+q" });
+	saveSeed(home, { deny: ["bash(rm -rf*)"], allow: ["web_fetch(https://a.example.com/*)"], cycleShortcut: "ctrl+alt+q" });
 	const patch: Partial<GuardConfig> = {
 		readRoots: ["/tmp/docs", "/tmp/docs"],
-		webFetchAllow: ["https://b.example.com/*", "https://a.example.com/*"],
-		hostBash: { allow: ["HostBash(git status*)"] },
-		toolClasses: { "mcp__atlassian__*": "remote-read", keep: "remote-write" },
+		allow: ["web_fetch(https://b.example.com/*)", "web_fetch(https://a.example.com/*)", "bash(git status*)"],
 	};
 	const r1 = addToConfigScope("user", patch, { home, cwd });
 	assert.ok(r1.path.endsWith(path.join(".pi", "agent", "guard.json")));
 	assert.ok(r1.added > 0);
 	const cfg = loadUserConfigRaw(home);
 	assert.deepEqual(cfg.readRoots, ["/tmp/docs"]);
-	assert.deepEqual(cfg.webFetchAllow, ["https://a.example.com/*", "https://b.example.com/*"], "existing entries stay first, patch appends");
-	assert.deepEqual(cfg.hostBash?.deny, ["HostBash(rm -rf*)"], "existing deny rules are never removed");
-	assert.deepEqual(cfg.hostBash?.allow, ["HostBash(git status*)"]);
-	assert.equal(cfg.toolClasses?.keep, "remote-read", "existing toolClasses values win (never removed)");
-	assert.equal(cfg.toolClasses?.["mcp__atlassian__*"], "remote-read");
+	assert.deepEqual(cfg.allow, ["web_fetch(https://a.example.com/*)", "web_fetch(https://b.example.com/*)", "bash(git status*)"], "existing entries stay first, patch appends");
+	assert.deepEqual(cfg.deny, ["bash(rm -rf*)"], "existing deny rules are never removed");
 	assert.equal(cfg.cycleShortcut, "ctrl+alt+q", "untouched scalars survive");
 	// Second run: nothing added.
 	const r2 = addToConfigScope("user", patch, { home, cwd });

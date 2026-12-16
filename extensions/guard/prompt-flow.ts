@@ -1071,8 +1071,8 @@ export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<R
 		...rules.map((rule) => displayLine(rule)),
 		`Destination: ${deps.destination(scope)}`,
 		intent === "allow"
-			? "Effect: matching calls run without prompting in default, allow-edits, auto, and trusted"
-			: "Effect: matching calls are denied in every profile except unrestricted",
+			? "Effect: matching calls run without prompting in work"
+			: "Effect: matching calls are denied in every profile",
 		intent === "allow"
 			? "Cancelling here approves the current call once without saving"
 			: "Cancelling here denies the current call once without saving",

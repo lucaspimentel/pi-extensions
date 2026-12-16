@@ -90,7 +90,6 @@ export function parseShellRuleLine(raw: string, shell: "host-bash" | "pwsh"): { 
 	if (!parsed.ok) return { ok: false, error: parsed.error };
 	if (
 		parsed.kind !== "host-shell" ||
-		parsed.deprecated ||
 		(parsed.raw !== expected && !parsed.raw.startsWith(`${expected}(`))
 	) {
 		return { ok: false, error: `rule tool must be ${expected} for this command's shell namespace` };
@@ -246,7 +245,7 @@ function parseTypedRuleLines(text: string, kind: "web-fetch" | "mcp", expectedMe
 	return parseRuleLines(text, (line) => {
 		const parsed = parseTopLevelRule(line);
 		if (!parsed.ok) return { ok: false, error: parsed.error };
-		if (parsed.kind !== kind || parsed.deprecated) return { ok: false, error: expectedMessage };
+		if (parsed.kind !== kind) return { ok: false, error: expectedMessage };
 		return { ok: true, rule: parsed.raw };
 	});
 }

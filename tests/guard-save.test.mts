@@ -40,7 +40,7 @@ function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
 	return {
-		profile: "default",
+		profile: "work",
 		config: makeConfig({}, cwd),
 		cwd,
 		interactive: true,
@@ -88,7 +88,7 @@ test("wrong shell namespace and legacy prefixes are rejected in save editor", ()
 	assert.match(bash.error, /must be powershell/);
 	const legacy = parseShellRuleLine("HostBash(git *)", "host-bash");
 	assert.equal(legacy.ok, false);
-	assert.match(legacy.error, /must be bash/);
+	assert.match(legacy.error, /legacy rule prefix/);
 });
 
 test("uncompilable regex and non-rule text are rejected with line numbers", () => {
@@ -115,12 +115,12 @@ test("allow validation requires the whole call to become deterministically allow
 	// A partial bundle (missing the curl step) must fail.
 	assert.equal(validateShellSave(call, policy, "allow", []).ok, false);
 	// A rule that matches only part of the step text fails.
-	const tooNarrow = validateShellSave(call, policy, "allow", ["HostBash(/^curl https$/)"]);
+	const tooNarrow = validateShellSave(call, policy, "allow", ["bash(/^curl https$/)"]);
 	assert.equal(tooNarrow.ok, false);
 });
 
 test("explicit ask rules still prohibit allow-saving through validation", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { ask: ["HostBash(curl*)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ ask: ["bash(curl*)"] }) });
 	const call = shellCall("echo a && curl https://example.com");
 	const result = validateShellSave(call, policy, "allow", [globAllowRule("host-bash", "curl https://example.com")]);
 	assert.equal(result.ok, false, "the ask rule still matches first, so the merge does not allow");
@@ -132,12 +132,12 @@ test("deny validation requires an effective deny and deny-over-ask precedence ap
 	assert.deepEqual(validateShellSave(call, policy, "deny", [exactDenyRule("host-bash", "curl https://example.com")]), { ok: true });
 	assert.equal(validateShellSave(call, policy, "deny", []).ok, false);
 	// Deny over ask: an ask rule plus a deny rule denies.
-	const asked = makePolicy({ config: makeConfig({ hostBash: { ask: ["HostBash(curl*)"] } }) });
+	const asked = makePolicy({ config: makeConfig({ ask: ["bash(curl*)"] }) });
 	assert.deepEqual(validateShellSave(call, asked, "deny", [exactDenyRule("host-bash", "curl https://example.com")]), { ok: true });
 });
 
 test("existing entries are preserved: validation merges additively", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { allow: ["HostBash(echo a)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ allow: ["bash(echo a)"] }) });
 	const call = shellCall("echo a && curl https://example.com");
 	// With the pre-existing allow rule, only the curl step needs a rule.
 	assert.deepEqual(validateShellSave(call, policy, "allow", [globAllowRule("host-bash", "curl https://example.com")]), { ok: true });
@@ -201,7 +201,7 @@ test("an unreliable breakdown plans no guessed allow bundle", () => {
 });
 
 test("explicit ask plans no allow save", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { ask: ["HostBash(curl*)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ ask: ["bash(curl*)"] }) });
 	const call = shellCall("curl https://example.com");
 	assert.equal(planAllowSave(call, policy, explainHostShellCommand(call, policy)), null);
 });
@@ -247,7 +247,7 @@ test("a selection missing a prompting step still validates; the whole call need 
 test("a rule that does not match its selected step fails with the step name", () => {
 	const policy = makePolicy();
 	const call = shellCall("echo a && curl https://example.com");
-	const result = validateShellAllowSave(call, policy, ["HostBash(/^curl https$/)"], [1]);
+	const result = validateShellAllowSave(call, policy, ["bash(/^curl https$/)"], [1]);
 	assert.equal(result.ok, false);
 	assert.ok(!result.ok);
 	assert.match(result.error, /step 'curl https:\/\/example\.com' is not allowed/);
@@ -283,7 +283,7 @@ test("defensive preconditions: empty, unknown, and duplicated selections fail cl
 });
 
 test("a preexisting deny rule matched by the merged evaluation fails the aggregate check", () => {
-	const policy = makePolicy({ config: makeConfig({ hostBash: { deny: ["HostBash(curl*)"] } }) });
+	const policy = makePolicy({ config: makeConfig({ deny: ["bash(curl*)"] }) });
 	const call = shellCall("echo a && curl https://example.com");
 	const result = validateShellAllowSave(call, policy, [globAllowRule("host-bash", "curl https://example.com")], [1]);
 	assert.equal(result.ok, false, "deny rules take precedence over the merged allow rule");
@@ -401,7 +401,7 @@ test("multiline original shell sources produce no allow plan or suggestion even 
 
 test("tilde commands save a readable rule that round-trips through compile and match", () => {
 	const policy = makePolicy();
-	const allowed = (rule: string) => ({ ...policy, config: mergeConfig({ hostBash: { allow: [rule] } }, {}, policy.cwd) });
+	const allowed = (rule: string) => ({ ...policy, config: mergeConfig({ allow: [rule] }, {}, policy.cwd) });
 	for (const command of ["cd ~/x", "source ~/.nvm/nvm.sh", "mkdir -p ~/'a b'", "cd ~user/x", "cd ~/", 'cd ~/"literal*"', String.raw`cd ~/literal\*`, "cd ~", "cd ~+/x", '"cd" ~/x']) {
 		const call = shellCall(command);
 		const analysis = analysisForSync(call);
@@ -441,32 +441,32 @@ test("tilde commands save a readable rule that round-trips through compile and m
 // ── The not-exact advisory predicate ───────────────────────────────────────
 
 test("notExactShellRules stays silent for faithful globs, faithful deny prefills, and slash-bearing references", () => {
-	assert.deepEqual(notExactShellRules("HostBash(curl https://example.com)", ["curl https://example.com"]), []);
-	assert.deepEqual(notExactShellRules("HostBash(echo a.b(c))", ["echo a.b(c)"]), []);
+	assert.deepEqual(notExactShellRules("bash(curl https://example.com)", ["curl https://example.com"]), []);
+	assert.deepEqual(notExactShellRules("bash(echo a.b(c))", ["echo a.b(c)"]), []);
 	assert.deepEqual(notExactShellRules(exactDenyRule("host-bash", "curl https://example.com"), ["curl https://example.com"]), []);
 	assert.deepEqual(notExactShellRules(exactDenyRule("pwsh", "Get-Content x"), ["Get-Content x"]), []);
 	// The anchored exact form escapes '/' and compilePattern does not: compare
 	// the body text, never RegExp.source.
-	assert.deepEqual(notExactShellRules("HostBash(/^cd \\/tmp\\/$/)", ["cd /tmp/"]), []);
+	assert.deepEqual(notExactShellRules("bash(/^cd \\/tmp\\/$/)", ["cd /tmp/"]), []);
 	assert.deepEqual(notExactShellRules("", ["echo a"]), []);
 	assert.deepEqual(notExactShellRules("  \n\t\n", ["echo a"]), []);
 	// A reference list that rules never have to match still never flags a
 	// metacharacter-free glob.
-	assert.deepEqual(notExactShellRules("HostBash(echo a)", ["echo b"]), []);
+	assert.deepEqual(notExactShellRules("bash(echo a)", ["echo b"]), []);
 });
 
 test("notExactShellRules flags wildcards, bare tool rules, and deviating or malformed regex lines", () => {
-	assert.deepEqual(notExactShellRules("HostBash(Get-Child*)", ["Get-Child"]), ["HostBash(Get-Child*)"]);
-	assert.deepEqual(notExactShellRules("HostBash(find . -name \"*.ts\")", ["find . -name \"*.ts\""]), ["HostBash(find . -name \"*.ts\")"]);
-	assert.deepEqual(notExactShellRules("HostBash(rm foo?.txt)", ["rm foo?.txt"]), ["HostBash(rm foo?.txt)"]);
+	assert.deepEqual(notExactShellRules("bash(Get-Child*)", ["Get-Child"]), ["bash(Get-Child*)"]);
+	assert.deepEqual(notExactShellRules("bash(find . -name \"*.ts\")", ["find . -name \"*.ts\""]), ["bash(find . -name \"*.ts\")"]);
+	assert.deepEqual(notExactShellRules("bash(rm foo?.txt)", ["rm foo?.txt"]), ["bash(rm foo?.txt)"]);
 	assert.deepEqual(notExactShellRules("HostBash", ["echo a"]), ["HostBash"]);
-	assert.deepEqual(notExactShellRules("HostBash(/^curl https:/)", ["curl https://example.com"]), ["HostBash(/^curl https:/)"]);
+	assert.deepEqual(notExactShellRules("bash(/^curl https:/)", ["curl https://example.com"]), ["bash(/^curl https:/)"]);
 	assert.deepEqual(notExactShellRules("not a rule", ["echo a"]), ["not a rule"]);
 	// An uncompilable regex body must not throw.
-	assert.deepEqual(notExactShellRules("HostBash(/(/)", ["/(/"]), ["HostBash(/(/)"]);
+	assert.deepEqual(notExactShellRules("bash(/(/)", ["/(/"]), ["bash(/(/)"]);
 	// Reordering a mixed bundle never changes which lines are flagged.
-	const faithful = "HostBash(echo a)";
-	const broader = "HostBash(git *)";
+	const faithful = "bash(echo a)";
+	const broader = "bash(git *)";
 	assert.deepEqual(notExactShellRules(`${faithful}\n${broader}`, ["echo a", "git status"]), [broader]);
 	assert.deepEqual(notExactShellRules(`${broader}\n${faithful}`, ["echo a", "git status"]), [broader]);
 });
@@ -532,14 +532,14 @@ test("web_fetch and MCP save parsers/validators enforce canonical syntax and str
 	const wfCall: GuardCall = { kind: "web-fetch", url: "https://docs.example.com/a" };
 	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
 	assert.equal(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://other.example.com/*)"]).ok, false);
-	assert.equal(validateWebFetchSave(wfCall, makePolicy({ profile: "research" }), "allow", ["web_fetch(https://docs.example.com/*)"]).ok, false);
-	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy({ profile: "research" }), "deny", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
+	assert.equal(validateWebFetchSave(wfCall, makePolicy({ profile: "readonly" }), "allow", ["web_fetch(https://docs.example.com/*)"]).ok, false);
+	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy({ profile: "readonly" }), "deny", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
 
 	const mcpCall: GuardCall = { kind: "remote-write", tool: "mcp__slack__post_message", input: { channel: "C1" } };
 	assert.deepEqual(validateMcpSave(mcpCall, makePolicy(), "allow", ["mcp__slack__*"]), { ok: true });
 	assert.equal(validateMcpSave(mcpCall, makePolicy(), "allow", ["mcp__github__*"]).ok, false);
-	assert.equal(validateMcpSave(mcpCall, makePolicy({ profile: "research" }), "allow", ["mcp__slack__*"]).ok, false);
-	assert.deepEqual(validateMcpSave(mcpCall, makePolicy({ profile: "research" }), "deny", ["mcp__slack__post_message"]), { ok: true });
+	assert.equal(validateMcpSave(mcpCall, makePolicy({ profile: "readonly" }), "allow", ["mcp__slack__*"]).ok, false);
+	assert.deepEqual(validateMcpSave(mcpCall, makePolicy({ profile: "readonly" }), "deny", ["mcp__slack__post_message"]), { ok: true });
 });
 
 // ── Edited read-root validation (runtime.ts, real filesystem) ────────────────

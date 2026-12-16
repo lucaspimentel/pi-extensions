@@ -228,13 +228,13 @@ test("in-root local-read auto-allows without a dialog while out-of-root prompts"
 
 test("structured handoff passes the authorized PolicyState grant to execute", async () => {
 	await harness(async ({ api, ctx, cwd, commands }) => {
-		await commands.get("guard")("profile allow-edits", ctx);
+		await commands.get("guard")("profile work", ctx);
 		let received: any;
 		await executeStructured(api, "test_copy", "grant-test", { path: join(cwd, "file") }, ctx, undefined, async (_snapshot, grant) => {
 			received = grant;
 		});
 		assert.equal(received.policy.cwd, cwd);
-		assert.equal(received.policy.profile, "allow-edits");
+		assert.equal(received.policy.profile, "work");
 	}, readAdapter);
 });
 
@@ -281,7 +281,7 @@ test("a policy transition after authorization invalidates the execution handoff"
 		let transition: Promise<void> | undefined;
 		api.appendEntry = (type: string, data: any) => {
 			append(type, data);
-			if (data.outcome === "allow-once") transition = commands.get("guard")("profile research", ctx);
+			if (data.outcome === "allow-once") transition = commands.get("guard")("profile readonly", ctx);
 		};
 		answers.push("Allow once");
 		const result = await call({ source: join(cwd, "a"), destination: join(cwd, "b") });
@@ -417,10 +417,10 @@ test("remote configured allows authorize across non-research profiles and remote
 			let options: string[] = [];
 			ctx.ui.select = async (_title: string, choices: string[]) => { options = choices; return "Allow once"; };
 			const result = await call({ target: "target" });
-			if (profile === "research") assert.equal(result.block, true, profile);
+			if (profile === "readonly") assert.equal(result.block, true, profile);
 			else assert.equal(result, undefined, profile);
 			assert.deepEqual(options, [], `allowlisted remote call must not prompt in ${profile}`);
-			if (profile !== "research") {
+			if (profile !== "readonly") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
 				assert.deepEqual(options, ["Allow once", "Deny"], `unruled remote dialog must never offer saves in ${profile}`);
@@ -586,15 +586,15 @@ test("TUI editor save flow validates edits, saves a glob to top-level allow, and
 		stages[0].component.handleInput("\u001b[B");
 		stages[0].component.handleInput("\r");
 
-		// Editor stage 1: submit wrong tool "HostBash(*)", expect warning + preserved text.
+		// Editor stage 1: submit wrong tool "bash(*)", expect warning + preserved text.
 		await waitForStages(2);
 		stages[1].component.handleInput("\x15"); // Ctrl+U clears prefilled line
-		sendText(stages[1].component, "HostBash(*)");
+		sendText(stages[1].component, "bash(*)");
 		stages[1].component.handleInput("\r");
 
 		await waitForStages(3);
 		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
-		assert.match(renderStage(2), /HostBash\(\*\)/, "invalid edit preserved text in reopened editor");
+		assert.match(renderStage(2), /bash\(\*\)/, "invalid edit preserved text in reopened editor");
 
 		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
 		stages[2].component.handleInput("\x15");

@@ -303,7 +303,7 @@ const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 /** An ask rule keeps bash prompting on every call with this command. */
 function writeAskRule(cwd: string, command: string): void {
 	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ hostBash: { ask: [`HostBash(${command})`] } }), "utf8");
+	fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ ask: [`bash(${command})`] }), "utf8");
 }
 
 // ── Command ownership: cancellation through final commit ─────────────────────
@@ -391,7 +391,7 @@ function assertNoMutation(kind: "profile" | "migrate", h: Harness, cwd: string, 
 /** The requested change was applied and published. */
 function assertMutationApplied(kind: "profile" | "migrate", h: Harness, cwd: string): void {
 	if (kind === "profile") {
-		assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "the profile was applied");
+		assert.ok(h.notifications.some((n) => /Profile: (yolo|readonly|work)/.test(n)), "the profile was applied");
 	} else {
 		const project = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[]; hostBash?: unknown };
 		assert.deepEqual(project.allow, ["bash(echo imported)"], "the project scope was written");
@@ -412,7 +412,7 @@ function wrapTransition(replace: (original: typeof GuardRuntime.prototype.transi
 }
 
 for (const kind of ["profile", "migrate"] as const) {
-	const answer = kind === "profile" ? "auto" : "Write";
+	const answer = kind === "profile" ? "readonly" : "Write";
 	const cancelled = kind === "profile" ? /profile selection cancelled/ : /migrate cancelled/;
 	const handler = (h: Harness) => h.commandHandlers.get("guard")!;
 
@@ -559,8 +559,8 @@ for (const kind of ["profile", "migrate"] as const) {
 		// A fresh command with its own fresh operation signal still succeeds.
 		signalSource(ctx, new AbortController().signal);
 		if (kind === "profile") {
-			await handler(h)("profile auto", ctx);
-			assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "a fresh direct profile command succeeds");
+			await handler(h)("profile yolo", ctx);
+			assert.ok(h.notifications.some((n) => /Profile: yolo/.test(n)), "a fresh direct profile command succeeds");
 		} else {
 			const fresh = handler(h)("migrate", ctx);
 			await selector.waitFor(2);
@@ -614,10 +614,10 @@ for (const kind of ["profile", "migrate"] as const) {
 		await tick();
 		assert.equal(selector.currentlyOpen(), 1, "the fresh dialog stays open");
 		assert.equal(fresh.signal.aborted, false, "the fresh owner is unaffected");
-		selector.answer(kind === "profile" ? "default" : "Write");
+		selector.answer(kind === "profile" ? "work" : "Write");
 		await second;
 		assert.ok(h.notifications.some((n) => /migrate wrote/.test(n)) || kind === "profile", "the fresh command completes");
-		if (kind === "profile") assert.ok(h.notifications.some((n) => /Profile: default/.test(n)), "the fresh profile change applied");
+		if (kind === "profile") assert.ok(h.notifications.some((n) => /Profile: work/.test(n)), "the fresh profile change applied");
 	}));
 }
 
@@ -888,12 +888,12 @@ test("a policy transition cancels the open approval automatically; a fresh appro
 		const pending = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		await assert.rejects(pending, /expired|cancel/, "cancellation settles without a manual answer");
 		assert.equal(selector.currentlyOpen(), 0, "the selector closed through its abort signal");
 		const afterCancel = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(afterCancel.hostBash?.allow?.length ?? 0, 0, "nothing was saved");
-		await h.commandHandlers.get("guard")!("profile default", ctx);
+		await h.commandHandlers.get("guard")!("profile work", ctx);
 		const fresh = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
 		void fresh.catch(() => {});
 		await selector.waitFor(2);
@@ -924,7 +924,7 @@ test("command dialogs queue behind a permission prompt and never replace it", as
 		await approval;
 		await selector.waitFor(2);
 		assert.match(selector.opened[1], /Guard profile/, "the picker opens only after the approval settled");
-		selector.answer("auto");
+		selector.answer("readonly");
 		await picker;
 		await migrate;
 		assert.ok(h.notifications.some((n) => /migration expired/.test(n)), "the queued migration was invalidated by the profile transition");
@@ -932,30 +932,6 @@ test("command dialogs queue behind a permission prompt and never replace it", as
 	});
 });
 
-test("the computed switch applies after the lease and cancels a queued command dialog", async () => {
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-switch-");
-		const ctx = harnessCtx(h, cwd);
-		await startSession(h, ctx);
-		const selector = installSelector(ctx);
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "touch guard-dialogs-probe" }, undefined, undefined, ctx);
-		void approval.catch(() => {});
-		await selector.waitFor(1);
-		// The profile picker queues behind the open approval lease.
-		const picker = h.commandHandlers.get("guard")!("profile", ctx);
-		void picker.catch(() => {});
-		await tick();
-		await tick();
-		assert.equal(selector.maxConcurrent(), 1, "the picker never replaces the approval prompt");
-		selector.answer("Switch to trusted (this session only)");
-		const result = await approval;
-		assert.equal(result.structuredContent.exit_code, 0, "the switch applied after the lease, so the post-transition epoch executes the call");
-		await picker;
-		assert.ok(h.notifications.some((n) => /profile selection (expired|cancelled)/.test(n)), "the transition invalidated the queued picker");
-		assert.ok(h.notifications.some((n) => /Profile: trusted \(this session only\)/.test(n)), "the session-only switch notice is emitted");
-	});
-});
 
 test("session replacement cancels the migration confirmation; a fresh confirmation writes", async () => {
 	await withTempHome(async () => {
@@ -1116,7 +1092,7 @@ test("profile picker and migration confirmation each hide and restore the spinne
 		const picker = h.commandHandlers.get("guard")!("profile", ctx);
 		await selector.waitFor(1);
 		assert.deepEqual(log, ["visible:false", "open"], "the picker hides the spinner before opening");
-		selector.answer("auto");
+		selector.answer("yolo");
 		await picker;
 		assert.deepEqual(log, ["visible:false", "open", "close", "visible:true"], "the picker restores the spinner when it settles");
 		const migrate = h.commandHandlers.get("guard")!("migrate", ctx);
@@ -1141,13 +1117,9 @@ test("the profile picker lists Cancel first, marks the current profile, and anno
 		await selector.waitFor(1);
 		assert.deepEqual(seenOptions, [
 			"Cancel",
-			"research",
-			"default (current)",
-			"allow-edits",
-			"auto",
-			"trusted",
+			"readonly",
+			"work (current)",
 			"⚠️ yolo (dangerous: host access)",
-			"⚠️ unrestricted (rules ignored)",
 		], "Cancel first, then ALL_PROFILES order with the (current) suffix and danger annotations");
 		selector.answer("Cancel");
 		await picker;
@@ -1164,9 +1136,9 @@ test("selecting the current profile in the picker re-applies it", async () => {
 		const selector = installSelector(ctx);
 		const picker = h.commandHandlers.get("guard")!("profile", ctx);
 		await selector.waitFor(1);
-		selector.answer("default (current)");
+		selector.answer("work (current)");
 		await picker;
-		assert.ok(h.notifications.some((n) => /Profile: default \(this session only\)/.test(n)), "the current profile was re-applied through the full transition");
+		assert.ok(h.notifications.some((n) => /Profile: work \(this session only\)/.test(n)), "the current profile was re-applied through the full transition");
 	});
 });
 
@@ -1178,21 +1150,18 @@ test("applying yolo or unrestricted emits a danger notice; other profiles do not
 		await startSession(h, ctx);
 		await h.commandHandlers.get("guard")!("profile yolo", ctx);
 		assert.ok(h.notifications.some((n) => /Profile: yolo \(this session only\)/.test(n)), "yolo was applied");
-		assert.ok(h.notifications.includes("guard: yolo allows every bash command except deny/ask rule matches"), "the yolo danger notice was emitted");
+		assert.ok(h.notifications.includes("guard: yolo allows every non-secret tool call except explicit deny/ask rule matches"), "the yolo danger notice was emitted");
 		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("profile auto", ctx);
-		assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "auto was applied");
-		assert.ok(!h.notifications.some((n) => /allows every bash command|ignores all rules/.test(n)), "no danger notice for a non-danger profile");
+		await h.commandHandlers.get("guard")!("profile work", ctx);
+		assert.ok(h.notifications.some((n) => /Profile: work/.test(n)), "work was applied");
+		assert.ok(!h.notifications.some((n) => /allows every non-secret tool call/.test(n)), "no danger notice for a non-danger profile");
 		h.notifications.length = 0;
-		// The cycle shortcut funnels through applyProfile too: trusted -> yolo.
-		await h.commandHandlers.get("guard")!("profile trusted", ctx);
-		h.notifications.length = 0;
+		// The cycle shortcut funnels through applyProfile too: work -> yolo.
 		await h.shortcuts[0]!.handler(ctx);
 		assert.ok(h.notifications.some((n) => /Profile: yolo \(this session only\)/.test(n)), "the cycle landed on yolo");
-		assert.ok(h.notifications.includes("guard: yolo allows every bash command except deny/ask rule matches"), "the cycle path emits the yolo danger notice");
+		assert.ok(h.notifications.includes("guard: yolo allows every non-secret tool call except explicit deny/ask rule matches"), "the cycle path emits the yolo danger notice");
 		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("profile unrestricted", ctx);
-		assert.ok(h.notifications.includes("guard: unrestricted ignores all rules"), "the unrestricted danger notice was emitted");
+		
 	});
 });
 
@@ -1256,38 +1225,6 @@ test("guard model in a headless context reports the pin and usage without writin
 	});
 });
 
-test("picking a classifier model writes the pin, reloads, and pre-highlights it on the next pick", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-pick-");
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-a", "cheap", 1), fakeModel("prov-b", "other", 5)]);
-		ctx.model = fakeModel("prov-a", "cheap", 1);
-		await startSession(h, ctx);
-		const selector = installSelector(ctx);
-		let seenOptions: string[] = [];
-		const baseSelect = (ctx.ui as Record<string, any>).select as (title: string, options: string[], opts?: unknown) => Promise<string | undefined>;
-		(ctx.ui as Record<string, any>).select = (title: string, options: string[], opts?: unknown) => { seenOptions = options; return baseSelect(title, options, opts); };
-		const pick = h.commandHandlers.get("guard")!("model", ctx);
-		await selector.waitFor(1);
-		assert.equal(selector.opened[0], "Guard classifier model (saved to user config):", "the picker title names the user config");
-		assert.deepEqual(seenOptions, ["prov-a/cheap", "prov-b/other"], "the effective model is first, then the pickable pool");
-		selector.answer("prov-b/other");
-		await pick;
-		const saved = JSON.parse(fs.readFileSync(userGuardJson(), "utf8")) as Record<string, unknown>;
-		assert.equal(saved.model, "prov-b/other", "the pin was written to the user config in the fake home as a string");
-		assert.equal("classifier" in saved, false, "the retired classifier object is never written");
-		assert.ok(h.notifications.includes("guard: classifier model set to prov-b/other (user config)."), "the set notice was shown");
-		// The post-write transition reloaded the merged config: the next picker
-		// run pre-highlights the pinned model, not the session model.
-		const pick2 = h.commandHandlers.get("guard")!("model", ctx);
-		await selector.waitFor(2);
-		assert.equal(seenOptions[0], "prov-b/other", "the pinned model is pre-highlighted after the reload");
-		selector.answer(undefined);
-		await pick2;
-		assert.equal(selector.maxConcurrent(), 1, "both pickers serialized through the dialog gate");
-	});
-});
 
 test("cancelling the classifier picker writes nothing and does not transition", (t) => {
 	return withCleanTempHome(t, async () => {
@@ -1379,65 +1316,8 @@ test("clearing the user pin keeps its notice text even with ignored project keys
 	});
 });
 
-test("headless model report names an ignored pin and the model used instead", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-headless-ignored-");
-		writeUserPin("prov-x/missing");
-		const ctx = harnessCtx(h, cwd);
-		ctx.hasUI = false;
-		ctx.modelRegistry = registryFor([fakeModel("prov-a", "cheap")]);
-		ctx.model = fakeModel("prov-a", "cheap");
-		await startSession(h, ctx);
-		await h.commandHandlers.get("guard")!("model", ctx);
-		const notice = h.notifications.find((n) => n.startsWith("guard: classifier: prov-x/missing"));
-		assert.ok(notice, "the report was shown");
-		assert.ok(notice!.includes("guard: classifier: prov-x/missing (ignored: not found; using prov-a/cheap)"), notice);
-		assert.ok(notice!.includes("use the session model"), "usage wording names the session model");
-	});
-});
 
-test("an ignored user pin is reported once per session at session start", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-ignored-notice-");
-		writeUserPin("prov-x/missing");
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-a", "cheap")]);
-		ctx.model = fakeModel("prov-a", "cheap");
-		await startSession(h, ctx);
-		const expected = 'guard: classifier: pinned model "prov-x/missing" ignored (not found); using the session model prov-a/cheap.';
-		const count = () => h.notifications.filter((n) => n === expected).length;
-		assert.equal(count(), 1, "one notice at session start");
-		for (const handler of h.handlers.session_tree ?? []) await handler({}, ctx);
-		await h.commandHandlers.get("guard")!("reload", ctx);
-		assert.equal(count(), 1, "tree navigation and reload do not repeat it");
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.ok(h.notifications.some((n) => n.includes("classifier: pin prov-x/missing (ignored: not found); effective: prov-a/cheap")), "/guard list shows the pin and the effective model");
-		await startSession(h, ctx);
-		assert.equal(count(), 2, "a new session reports it again");
-	});
-});
 
-test("an unpinned classifier follows model_select in the auto footer", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-select-footer-");
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-a", "cheap"), fakeModel("prov-b", "other")]);
-		ctx.model = fakeModel("prov-a", "cheap");
-		await startSession(h, ctx);
-		await h.commandHandlers.get("guard")!("profile auto", ctx);
-		assert.ok(String(h.status.get("guard")).includes("auto: cheap"), `footer before: ${h.status.get("guard")}`);
-		ctx.model = fakeModel("prov-b", "other");
-		for (const handler of h.handlers.model_select ?? []) await handler({ type: "model_select", model: ctx.model, previousModel: undefined, source: "set" }, ctx);
-		assert.ok(String(h.status.get("guard")).includes("auto: other"), `footer after: ${h.status.get("guard")}`);
-		// No session model and no pin: the existing no-classifier label.
-		ctx.model = undefined;
-		for (const handler of h.handlers.model_select ?? []) await handler({ type: "model_select", model: undefined, previousModel: undefined, source: "set" }, ctx);
-		assert.ok(String(h.status.get("guard")).includes("auto (no classifier)"), `footer without a model: ${h.status.get("guard")}`);
-	});
-});
 
 test("aborting the execution signal of an open approval restores the spinner", async () => {
 	await withTempHome(async () => {
@@ -1473,10 +1353,10 @@ test("a policy transition and shutdown restore the spinner when they settle an o
 		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
-		await h.commandHandlers.get("guard")!("profile research", ctx);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		await assert.rejects(pending, /expired|cancel/, "the transition settles the dialog without a manual answer");
 		assert.deepEqual(log, ["visible:false", "open", "close", "visible:true"], "policy invalidation restores visibility");
-		await h.commandHandlers.get("guard")!("profile default", ctx);
+		await h.commandHandlers.get("guard")!("profile work", ctx);
 		const fresh = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
 		void fresh.catch(() => {});
 		await selector.waitFor(2);
@@ -1838,13 +1718,10 @@ test("the profile picker renders as the overlay and applies the chosen profile",
 		const command = h.commandHandlers.get("guard")!("profile", ctx);
 		await overlay.waitMounted();
 		assert.equal(selector.opened.length, 0, "the picker never opened as a native selector");
-		overlay.down();
-		overlay.down();
-		overlay.down();
-		overlay.down(); // Cancel, research, default (current), allow-edits, then auto
+		overlay.down(); // Cancel -> readonly
 		overlay.answer();
 		await command;
-		assert.ok(h.notifications.some((n) => /Profile: auto/.test(n)), "the profile chosen inside the overlay applied");
+		assert.ok(h.notifications.some((n) => /Profile: readonly/.test(n)), "the profile chosen inside the overlay applied");
 		assert.equal(overlay.hideCalls(), 1, "the mount's handle removed the overlay");
 		assert.equal(overlay.handlerCount(), 0, "the raw listener was removed");
 	});

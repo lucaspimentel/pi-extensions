@@ -1,0 +1,594 @@
+// Tests for Guard v2 Phase 1: typed-effect policy engine, sandbox detection,
+// footer labels, fs-only sibling worktree discovery, protected paths across
+// worktrees, unconditional secret-read hard-deny, and config auto-reloader.
+//
+// Run: env -u PI_GUARD_INHERIT node --test tests/guard-effects.test.mts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+	createConfigReloader,
+	mergeConfig,
+	projectConfigPath,
+	statAndHashConfigFile,
+	userConfigPath,
+	type GuardConfig,
+} from "../extensions/guard/policy/config.ts";
+import {
+	evaluateEffect,
+	evaluateEffects,
+	type EffectEvalContext,
+	type PolicyEffect,
+} from "../extensions/guard/policy/effects.ts";
+import {
+	clearWorkspaceRootsCache,
+	discoverWorkspaceRoots,
+	inGitRepo,
+} from "../extensions/guard/policy/paths.ts";
+import {
+	detectSandbox,
+	nextProfile,
+	profileFooterLabel,
+	type Profile,
+} from "../extensions/guard/policy/profiles.ts";
+import { makeIsProtectedPath } from "../extensions/guard/policy/protected.ts";
+import { parseTopLevelRule } from "../extensions/guard/policy/rules.ts";
+
+function makeTempDir(prefix: string): string {
+	return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+function makeCtx(overrides: Partial<EffectEvalContext> = {}): EffectEvalContext {
+	const cwd = overrides.cwd ?? "/tmp/repo";
+	const config = overrides.config ?? mergeConfig({}, {}, cwd);
+	return {
+		profile: "work",
+		sandbox: false,
+		interactive: true,
+		cwd,
+		config,
+		workspaceRoots: [cwd],
+		inGitRepo: true,
+		...overrides,
+	};
+}
+
+test("detectSandbox checks explicit launcher env markers only", () => {
+	assert.equal(detectSandbox({}), false);
+	assert.equal(detectSandbox({ PI_GUARD_SANDBOX: "0", PI_YOLO: "0" }), false);
+	assert.equal(detectSandbox({ PI_GUARD_SANDBOX: "1" }), true);
+	assert.equal(detectSandbox({ PI_YOLO: "1" }), true);
+	assert.equal(detectSandbox({ PI_GUARD_SANDBOX: "1", PI_YOLO: "1" }), true);
+});
+
+test("profileFooterLabel and nextProfile match Guard v2 ladder", () => {
+	assert.equal(nextProfile("readonly"), "work");
+	assert.equal(nextProfile("work"), "yolo");
+	assert.equal(nextProfile("yolo"), "readonly");
+
+	assert.equal(profileFooterLabel("readonly", false), "readonly");
+	assert.equal(profileFooterLabel("readonly", true), "readonly");
+	assert.equal(profileFooterLabel("work", false), "");
+	assert.equal(profileFooterLabel("work", true), "work [sandbox]");
+	assert.equal(profileFooterLabel("yolo", false), "yolo");
+	assert.equal(profileFooterLabel("yolo", true), "yolo [sandbox]");
+});
+
+test("effect matrix across profiles, sandbox, and git-reversibility", () => {
+	const cwd = "/tmp/ws";
+	const inRootFile = `${cwd}/src/app.ts`;
+	const outRootFile = "/tmp/other/app.ts";
+	const protectedFile = `${cwd}/.git/hooks/pre-commit`;
+	const secretFile = `${cwd}/.env`;
+
+	const cases: Array<{
+		name: string;
+		effect: PolicyEffect;
+		inGitRepo?: boolean;
+		expected: Record<"readonly" | "work-solo" | "work-sandbox" | "yolo", "allow" | "prompt" | "deny">;
+	}> = [
+		{
+			name: "read in roots",
+			effect: { kind: "read", path: inRootFile },
+			expected: { readonly: "allow", "work-solo": "allow", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "read out of roots",
+			effect: { kind: "read", path: outRootFile },
+			expected: { readonly: "prompt", "work-solo": "prompt", "work-sandbox": "prompt", yolo: "allow" },
+		},
+		{
+			name: "secret-read hard deny in all profiles including yolo",
+			effect: { kind: "secret-read", path: secretFile },
+			expected: { readonly: "deny", "work-solo": "deny", "work-sandbox": "deny", yolo: "deny" },
+		},
+		{
+			name: "write-reversible in git repo, in roots",
+			effect: { kind: "write-reversible", path: inRootFile },
+			inGitRepo: true,
+			expected: { readonly: "deny", "work-solo": "allow", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "write-reversible in non-git dir, in roots",
+			effect: { kind: "write-reversible", path: inRootFile },
+			inGitRepo: false,
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "write-destructive non-protected, in roots",
+			effect: { kind: "write-destructive", path: inRootFile },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "write-destructive protected path",
+			effect: { kind: "write-destructive", path: protectedFile },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "prompt", yolo: "allow" },
+		},
+		{
+			name: "write-destructive out of roots",
+			effect: { kind: "write-destructive", path: outRootFile },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "prompt", yolo: "allow" },
+		},
+		{
+			name: "remote-read",
+			effect: { kind: "remote-read", tool: "gh_read" },
+			expected: { readonly: "allow", "work-solo": "allow", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "unallowlisted web_fetch",
+			effect: { kind: "remote-read", tool: "web_fetch", url: "https://example.com", unallowlistedWebFetch: true },
+			expected: { readonly: "prompt", "work-solo": "prompt", "work-sandbox": "prompt", yolo: "allow" },
+		},
+		{
+			name: "remote-write",
+			effect: { kind: "remote-write", tool: "gh_write" },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "prompt", yolo: "allow" },
+		},
+		{
+			name: "bash read-only tier",
+			effect: { kind: "bash", readOnlyTier: true, command: "git status" },
+			expected: { readonly: "allow", "work-solo": "allow", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "bash non-read-only without secret args",
+			effect: { kind: "bash", readOnlyTier: false, command: "npm test" },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "exec",
+			effect: { kind: "exec", commandLine: "node --test" },
+			expected: { readonly: "deny", "work-solo": "prompt", "work-sandbox": "allow", yolo: "allow" },
+		},
+		{
+			name: "meta",
+			effect: { kind: "meta", tool: "request_read_access" },
+			expected: { readonly: "allow", "work-solo": "allow", "work-sandbox": "allow", yolo: "allow" },
+		},
+	];
+
+	const modes: Array<{ key: "readonly" | "work-solo" | "work-sandbox" | "yolo"; profile: Profile; sandbox: boolean }> = [
+		{ key: "readonly", profile: "readonly", sandbox: false },
+		{ key: "work-solo", profile: "work", sandbox: false },
+		{ key: "work-sandbox", profile: "work", sandbox: true },
+		{ key: "yolo", profile: "yolo", sandbox: false },
+	];
+
+	for (const c of cases) {
+		for (const m of modes) {
+			const res = evaluateEffect(
+				c.effect,
+				makeCtx({
+					cwd,
+					profile: m.profile,
+					sandbox: m.sandbox,
+					inGitRepo: c.inGitRepo ?? true,
+				}),
+			);
+			assert.equal(res.action, c.expected[m.key], `${c.name} in ${m.key}: got ${res.action} (${res.reason})`);
+		}
+	}
+});
+
+test("evaluateEffects aggregates deny > prompt > allow and collapses prompt to deny when non-interactive", () => {
+	const cwd = "/tmp/ws";
+	const agg = evaluateEffects(
+		[
+			{ kind: "read", path: `${cwd}/a.ts` },
+			{ kind: "write-destructive", path: `${cwd}/b.ts` },
+		],
+		makeCtx({ cwd, profile: "work", interactive: true }),
+	);
+	assert.equal(agg.action, "prompt");
+
+	const nonInteractive = evaluateEffects(
+		[
+			{ kind: "read", path: `${cwd}/a.ts` },
+			{ kind: "write-destructive", path: `${cwd}/b.ts` },
+		],
+		makeCtx({ cwd, profile: "work", interactive: false }),
+	);
+	assert.equal(nonInteractive.action, "deny");
+	assert.equal(nonInteractive.nonInteractive, true);
+
+	const withSecret = evaluateEffects(
+		[
+			{ kind: "read", path: `${cwd}/a.ts` },
+			{ kind: "secret-read", path: `${cwd}/.env` },
+		],
+		makeCtx({ cwd, profile: "yolo", interactive: true }),
+	);
+	assert.equal(withSecret.action, "deny");
+});
+
+test("secretMaskExceptions exempt matching files even in read/secret-read", () => {
+	const cwd = "/tmp/ws";
+	const cfg = mergeConfig({ secretMaskExceptions: [".env.custom"] }, {}, cwd);
+	assert.equal(evaluateEffect({ kind: "secret-read", path: `${cwd}/.env` }, makeCtx({ cwd, profile: "yolo", config: cfg })).action, "deny");
+	assert.equal(evaluateEffect({ kind: "secret-read", path: `${cwd}/.env.custom` }, makeCtx({ cwd, profile: "work", config: cfg })).action, "allow");
+});
+
+test("exec rules (deny > ask > allow) evaluate via evaluateEffect", () => {
+	const cwd = "/tmp/ws";
+	const cfg = mergeConfig({
+		allow: ["exec(node --test *)"],
+		ask: ["exec(node --test dangerous*)"],
+		deny: ["exec(node --test forbidden*)"],
+	}, {}, cwd);
+
+	assert.equal(evaluateEffect({ kind: "exec", commandLine: "node --test a.test.mts" }, makeCtx({ cwd, config: cfg })).action, "allow");
+	assert.equal(evaluateEffect({ kind: "exec", commandLine: "node --test dangerous.test.mts" }, makeCtx({ cwd, config: cfg })).action, "prompt");
+	assert.equal(evaluateEffect({ kind: "exec", commandLine: "node --test forbidden.test.mts" }, makeCtx({ cwd, config: cfg })).action, "deny");
+	// readonly still denies exec even with allow rule
+	assert.equal(evaluateEffect({ kind: "exec", commandLine: "node --test a.test.mts" }, makeCtx({ cwd, profile: "readonly", config: cfg })).action, "deny");
+});
+
+test("parseTopLevelRule rejects legacy prefixes and accepts canonical lowercase + exec", () => {
+	for (const legacy of ["HostBash(ls)", "Bash(ls)", "Pwsh(ls)", "WebFetch(https://a.com)", "Mcp(foo)"]) {
+		const res = parseTopLevelRule(legacy);
+		assert.equal(res.ok, false, `expected ${legacy} to be rejected`);
+		if (!res.ok) assert.match(res.error, /\/guard migrate/);
+	}
+	assert.equal(parseTopLevelRule("bash(ls)")?.ok, true);
+	assert.equal(parseTopLevelRule("powershell(ls)")?.ok, true);
+	assert.equal(parseTopLevelRule("exec(node --test *)")?.ok, true);
+	assert.equal(parseTopLevelRule("web_fetch(https://a.com/*)")?.ok, true);
+	assert.equal(parseTopLevelRule("mcp__foo__bar")?.ok, true);
+});
+
+test("discoverWorkspaceRoots finds sibling git worktrees without spawning and protected paths cover them", () => {
+	const base = makeTempDir("guard-effects-wt-");
+	try {
+		const mainRepo = join(base, "repo");
+		const wt1 = join(base, "repo--feat");
+		mkdirSync(mainRepo, { recursive: true });
+		execFileSync("git", ["init"], { cwd: mainRepo, stdio: "ignore" });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, stdio: "ignore" });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "ignore" });
+		writeFileSync(join(mainRepo, "README.md"), "hello\n", "utf8");
+		execFileSync("git", ["add", "README.md"], { cwd: mainRepo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "ignore" });
+		execFileSync("git", ["worktree", "add", "-b", "feat", wt1], { cwd: mainRepo, stdio: "ignore" });
+
+		clearWorkspaceRootsCache();
+		assert.equal(inGitRepo(mainRepo), true);
+		assert.equal(inGitRepo(wt1), true);
+		assert.equal(inGitRepo(base), false);
+
+		const rootsFromMain = discoverWorkspaceRoots(mainRepo);
+		assert.ok(rootsFromMain.includes(mainRepo));
+		assert.ok(rootsFromMain.includes(wt1));
+
+		const rootsFromWt = discoverWorkspaceRoots(wt1);
+		assert.ok(rootsFromWt.includes(mainRepo));
+		assert.ok(rootsFromWt.includes(wt1));
+
+		// Protected paths in sibling worktrees are caught.
+		const cfg = mergeConfig({}, {}, mainRepo);
+		const isProtected = makeIsProtectedPath(cfg, rootsFromMain);
+		assert.equal(isProtected(join(wt1, ".git")), true);
+		assert.equal(isProtected(join(wt1, "AGENTS.md")), true);
+		assert.equal(isProtected(join(wt1, "src", "index.ts")), false);
+
+		// Writing to a normal file in a sibling worktree is allowed in work solo.
+		const siblingWrite = evaluateEffect(
+			{ kind: "write-reversible", path: join(wt1, "src", "index.ts") },
+			makeCtx({ cwd: mainRepo, workspaceRoots: rootsFromMain, profile: "work", sandbox: false, inGitRepo: true }),
+		);
+		assert.equal(siblingWrite.action, "allow");
+	} finally {
+		clearWorkspaceRootsCache();
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("createConfigReloader handles unchanged, edit, delete, symlink, corrupt JSON/rules, and recovery", () => {
+	const home = makeTempDir("guard-reloader-home-");
+	const cwd = makeTempDir("guard-reloader-cwd-");
+	try {
+		const uPath = userConfigPath(home);
+		const pPath = projectConfigPath(cwd);
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+		const initialUser: GuardConfig = {
+			version: 2,
+			allow: ["exec(node --test *)"],
+			deny: ["bash(rm -rf *)"],
+			ask: ["bash(git push *)"],
+		};
+		writeFileSync(uPath, JSON.stringify(initialUser), "utf8");
+
+		const reloader = createConfigReloader(cwd, home);
+		assert.equal(reloader.get().execRules.allow.length, 1);
+		assert.equal(reloader.get().hostBash.deny.length, 1);
+
+		// Unchanged
+		const r1 = reloader.check();
+		assert.equal(r1.changed, false);
+		assert.equal(r1.corrupt, false);
+
+		// Edited project config
+		writeFileSync(pPath, JSON.stringify({ version: 2, allow: ["bash(npm test)"] }), "utf8");
+		const r2 = reloader.check();
+		assert.equal(r2.changed, true);
+		assert.equal(r2.corrupt, false);
+		assert.equal(r2.config.hostBash.allow.length, 1);
+
+		// Corrupt JSON in project config -> fail-closed: drops ALL allow rules, keeps previous deny/ask
+		writeFileSync(pPath, "{not valid json", "utf8");
+		const r3 = reloader.check();
+		assert.equal(r3.changed, true);
+		assert.equal(r3.corrupt, true);
+		assert.ok(r3.warnings.length > 0);
+		assert.equal(r3.config.execRules.allow.length, 0);
+		assert.equal(r3.config.hostBash.allow.length, 0);
+		assert.equal(r3.config.hostBash.deny.length, 1);
+		assert.equal(r3.config.hostBash.ask.length, 1);
+
+		// Recovery when project config is fixed
+		writeFileSync(pPath, JSON.stringify({ version: 2, allow: ["bash(npm test)"] }), "utf8");
+		const r4 = reloader.check();
+		assert.equal(r4.changed, true);
+		assert.equal(r4.corrupt, false);
+		assert.equal(r4.config.execRules.allow.length, 1);
+		assert.equal(r4.config.hostBash.allow.length, 1);
+
+		// Malformed rule in project config -> fail-closed
+		writeFileSync(pPath, JSON.stringify({ version: 2, allow: ["HostBash(ls)"] }), "utf8");
+		const r5 = reloader.check();
+		assert.equal(r5.changed, true);
+		assert.equal(r5.corrupt, true);
+		assert.equal(r5.config.execRules.allow.length, 0);
+		assert.equal(r5.config.hostBash.deny.length, 1);
+
+		// Deletion of project config -> reverts project scope to defaults & recovers
+		rmSync(pPath);
+		const r6 = reloader.check();
+		assert.equal(r6.changed, true);
+		assert.equal(r6.corrupt, false);
+		assert.equal(r6.config.execRules.allow.length, 1);
+		assert.equal(r6.config.hostBash.allow.length, 0);
+
+		// Symlink rejected -> fail-closed
+		const target = join(cwd, "target.json");
+		writeFileSync(target, JSON.stringify({ version: 2, allow: ["bash(ls)"] }), "utf8");
+		symlinkSync(target, pPath);
+		assert.ok(statAndHashConfigFile(pPath).rejected);
+		const r7 = reloader.check();
+		assert.equal(r7.changed, true);
+		assert.equal(r7.corrupt, true);
+		assert.equal(r7.config.execRules.allow.length, 0);
+		assert.equal(r7.config.hostBash.deny.length, 1);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("bash and exec secret-masked arguments hard-deny in yolo, sandbox, and with allow rules", () => {
+	const cwd = "/tmp/ws";
+	const cfg = mergeConfig({ allow: ["exec(cat *)"] }, {}, cwd);
+
+	for (const ctx of [
+		makeCtx({ cwd, profile: "yolo", config: cfg }),
+		makeCtx({ cwd, profile: "work", sandbox: true, config: cfg }),
+		makeCtx({ cwd, profile: "work", config: cfg, ruleAction: "allow" }),
+	]) {
+		assert.equal(
+			evaluateEffect({ kind: "bash", readOnlyTier: false, hasSecretArg: true, command: "cat .env" }, ctx).action,
+			"deny",
+		);
+		assert.equal(
+			evaluateEffect({ kind: "exec", commandLine: "cat .env", args: ["cat", ".env"] }, ctx).action,
+			"deny",
+		);
+		assert.equal(
+			evaluateEffect({ kind: "exec", commandLine: "cat /tmp/ws/.env/.", args: ["cat", "/tmp/ws/.env/."] }, ctx).action,
+			"deny",
+		);
+		assert.equal(
+			evaluateEffect({ kind: "exec", commandLine: "node app.js", hasSecretArg: true }, ctx).action,
+			"deny",
+		);
+	}
+});
+
+test("readonly rejects ruleAction allow on writes, remote-write, and non-read-only bash", () => {
+	const cwd = "/tmp/ws";
+	const ctx = makeCtx({ cwd, profile: "readonly", ruleAction: "allow" });
+	assert.equal(evaluateEffect({ kind: "write-reversible", path: `${cwd}/a.ts` }, ctx).action, "deny");
+	assert.equal(evaluateEffect({ kind: "write-destructive", path: `${cwd}/a.ts` }, ctx).action, "deny");
+	assert.equal(evaluateEffect({ kind: "remote-write", tool: "gh_write" }, ctx).action, "deny");
+	assert.equal(evaluateEffect({ kind: "bash", readOnlyTier: false, command: "npm test" }, ctx).action, "deny");
+});
+
+test("evalExecRules evaluates deny before execRulesInvalid and fails closed to deny", () => {
+	const cwd = "/tmp/ws";
+	const cfg = {
+		...mergeConfig({ deny: ["exec(rm *)"], allow: ["exec(node *)"] }, {}, cwd),
+		execRulesInvalid: true,
+	};
+
+	const denied = evaluateEffect({ kind: "exec", commandLine: "rm -rf /tmp/x" }, makeCtx({ cwd, profile: "yolo", config: cfg }));
+	assert.equal(denied.action, "deny");
+	assert.match(denied.reason, /denied by rule/);
+
+	const invalidDeny = evaluateEffect(
+		{ kind: "exec", commandLine: "node --version" },
+		makeCtx({ cwd, profile: "yolo", config: cfg, ruleAction: "allow" }),
+	);
+	assert.equal(invalidDeny.action, "deny");
+	assert.match(invalidDeny.reason, /invalid/);
+});
+
+test("read hitting secret-masked path including /ws/.env/. denies in yolo and with ruleAction allow", () => {
+	const cwd = "/tmp/ws";
+	for (const path of [`${cwd}/.env`, `${cwd}/.env/.`, "/tmp/ws/.env/."]) {
+		assert.equal(evaluateEffect({ kind: "read", path }, makeCtx({ cwd, profile: "yolo" })).action, "deny");
+		assert.equal(evaluateEffect({ kind: "read", path }, makeCtx({ cwd, profile: "work", ruleAction: "allow" })).action, "deny");
+	}
+});
+
+test("write-reversible to .env prompts in work solo and work [sandbox]", () => {
+	const cwd = "/tmp/ws";
+	for (const sandbox of [false, true]) {
+		const res = evaluateEffect(
+			{ kind: "write-reversible", path: `${cwd}/.env` },
+			makeCtx({ cwd, profile: "work", sandbox, inGitRepo: true }),
+		);
+		assert.equal(res.action, "prompt");
+		assert.match(res.reason, /protected path/);
+	}
+});
+
+test("evaluateEffects does not apply ctx.ruleAction blindly across multiple effects", () => {
+	const cwd = "/tmp/ws";
+	const res = evaluateEffects(
+		[
+			{ kind: "read", path: `${cwd}/a.ts` },
+			{ kind: "write-destructive", path: `${cwd}/b.ts` },
+		],
+		makeCtx({ cwd, profile: "work", ruleAction: "allow" }),
+	);
+	assert.equal(res.action, "prompt");
+});
+
+test("makeIsProtectedPath catches relative dot-segment and sibling worktree paths", () => {
+	const cwd = "/tmp/base/repo";
+	const wt = "/tmp/base/repo--feat";
+	const cfg = mergeConfig({}, {}, cwd);
+	const isProtected = makeIsProtectedPath(cfg, [cwd, wt]);
+
+	assert.equal(isProtected("./.pi/guard.local.json"), true);
+	assert.equal(isProtected("src/../.pi/guard.local.json"), true);
+	assert.equal(isProtected("../repo--feat/.pi/guard.local.json"), true);
+	assert.equal(isProtected("../repo--feat/src/app.ts"), false);
+});
+
+test("discoverWorkspaceRoots rejects malicious gitdir (/.git) and non-existent worktree targets", () => {
+	const base = makeTempDir("guard-wt-malicious-");
+	try {
+		const mainRepo = join(base, "repo");
+		mkdirSync(join(mainRepo, ".git", "worktrees", "root-escape"), { recursive: true });
+		mkdirSync(join(mainRepo, ".git", "worktrees", "missing"), { recursive: true });
+		mkdirSync(join(mainRepo, ".git", "worktrees", "bad-name"), { recursive: true });
+		writeFileSync(join(mainRepo, ".git", "worktrees", "root-escape", "gitdir"), "/.git\n", "utf8");
+		writeFileSync(join(mainRepo, ".git", "worktrees", "missing", "gitdir"), join(base, "does-not-exist", ".git"), "utf8");
+		writeFileSync(join(mainRepo, ".git", "worktrees", "bad-name", "gitdir"), join(base, "not-dot-git"), "utf8");
+
+		clearWorkspaceRootsCache();
+		const roots = discoverWorkspaceRoots(mainRepo);
+		assert.equal(roots.includes("/"), false);
+		assert.equal(roots.includes(join(base, "does-not-exist")), false);
+		assert.equal(roots.includes(base), false);
+		assert.ok(roots.includes(mainRepo));
+	} finally {
+		clearWorkspaceRootsCache();
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("createConfigReloader handles initially corrupt/symlinked files, malformed restriction fields, and user-scope corruption/deletion", () => {
+	const home = makeTempDir("guard-reloader-edge-home-");
+	const cwd = makeTempDir("guard-reloader-edge-cwd-");
+	try {
+		const uPath = userConfigPath(home);
+		const pPath = projectConfigPath(cwd);
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+
+		// Initially corrupt user file -> warnings surfaced on initial config and allow rules dropped
+		writeFileSync(uPath, "{bad json", "utf8");
+		writeFileSync(pPath, JSON.stringify({ version: 2, allow: ["bash(ls)"] }), "utf8");
+		const rInitCorrupt = createConfigReloader(cwd, home);
+		const initCfg = rInitCorrupt.get() as ReturnType<typeof rInitCorrupt.get> & { warnings?: string[] };
+		assert.ok((initCfg.warnings?.length ?? 0) > 0);
+		assert.equal(initCfg.hostBash.allow.length, 0);
+
+		// Initially symlinked project file -> warnings surfaced and allow rules dropped
+		rmSync(pPath);
+		const symTarget = join(cwd, "real.json");
+		writeFileSync(symTarget, JSON.stringify({ version: 2, allow: ["bash(ls)"] }), "utf8");
+		symlinkSync(symTarget, pPath);
+		writeFileSync(uPath, JSON.stringify({ version: 2, allow: ["exec(node *)"] }), "utf8");
+		const rInitSym = createConfigReloader(cwd, home);
+		const symCfg = rInitSym.get() as ReturnType<typeof rInitSym.get> & { warnings?: string[] };
+		assert.ok((symCfg.warnings?.length ?? 0) > 0);
+		assert.equal(symCfg.execRules.allow.length, 0);
+		rmSync(pPath);
+
+		// Valid initial config with restrictions and relaxations
+		writeFileSync(uPath, JSON.stringify({
+			version: 2,
+			allow: ["exec(node --test *)"],
+			deny: ["bash(rm -rf *)"],
+			protectedPaths: ["secrets"],
+			secretMasks: ["*.secret"],
+			secretMaskExceptions: [".env.custom"],
+			readRoots: ["/tmp/extra-read"],
+			writeRoots: ["/tmp/extra-write"],
+		}), "utf8");
+		const reloader = createConfigReloader(cwd, home);
+		assert.equal(reloader.get().execRules.allow.length, 1);
+		assert.deepEqual(reloader.get().protectedPaths, ["secrets"]);
+		assert.deepEqual(reloader.get().readRoots, ["/tmp/extra-read"]);
+
+		// Malformed non-rule field in project scope -> corrupt: true, allow dropped
+		writeFileSync(pPath, JSON.stringify({ version: 2, protectedPaths: "bad" }), "utf8");
+		const rBadField = reloader.check();
+		assert.equal(rBadField.changed, true);
+		assert.equal(rBadField.corrupt, true);
+		assert.equal(rBadField.config.execRules.allow.length, 0);
+		assert.equal(rBadField.config.hostBash.deny.length, 1);
+		rmSync(pPath);
+		reloader.check();
+
+		// User-scope corruption -> deny/ask & restrictions preserved, relaxations NOT carried forward, allow dropped
+		writeFileSync(uPath, "{broken", "utf8");
+		const rUserCorrupt = reloader.check();
+		assert.equal(rUserCorrupt.changed, true);
+		assert.equal(rUserCorrupt.corrupt, true);
+		assert.equal(rUserCorrupt.config.execRules.allow.length, 0);
+		assert.equal(rUserCorrupt.config.hostBash.deny.length, 1);
+		assert.deepEqual(rUserCorrupt.config.protectedPaths, ["secrets"]);
+		assert.deepEqual(rUserCorrupt.config.secretMasks, ["*.secret"]);
+		assert.deepEqual(rUserCorrupt.config.secretMaskExceptions, []);
+		assert.deepEqual(rUserCorrupt.config.readRoots, []);
+		assert.deepEqual(rUserCorrupt.config.writeRoots, []);
+
+		// User-scope deletion -> reverts to defaults & clears corrupt state
+		rmSync(uPath);
+		const rUserDeleted = reloader.check();
+		assert.equal(rUserDeleted.changed, true);
+		assert.equal(rUserDeleted.corrupt, false);
+		assert.equal(rUserDeleted.config.hostBash.deny.length, 0);
+		assert.deepEqual(rUserDeleted.config.protectedPaths, []);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});

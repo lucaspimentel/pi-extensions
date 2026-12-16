@@ -212,7 +212,7 @@ export function structuredEffectSafety(tool: string, effect: StructuredEffect, p
 		return { action: result.action === "classify" ? "prompt" : result.action, reason: result.reason };
 	}
 	if (effect.kind === "remote-write") {
-		if (policy.profile === "research") return { action: "deny", reason: "remote write: denied in research" };
+		if (policy.profile === "readonly") return { action: "deny", reason: "remote write: denied in readonly" };
 		return { action: "allow", reason: "remote write safety gates passed" };
 	}
 	const gate = localWriteHardGate(effect.path, { ...policy, interactive: true });

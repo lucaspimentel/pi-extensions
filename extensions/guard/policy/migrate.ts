@@ -8,12 +8,10 @@
  *   - Bash(...) -> bash(...), Pwsh(...) -> powershell(...) in top-level allow/ask/deny;
  *   - WebFetch(...) -> web_fetch(...) in top-level allow/ask/deny;
  *   - Mcp(...) -> mcp(...) and bare mcp__* -> mcp__* in top-level allow/ask/deny;
- *   - readAllowPaths -> readRoots; writeAllowPaths / bashAllowRedirectsTo -> writeRoots;
- *   - bashValidators copied as-is;
- *   - autoMode.classifier -> "model": "provider/modelId" in USER scope only;
- *   - autoMode.environment/allow/soft_deny/hard_deny -> classifier* keys.
+ *   - readAllowPaths -> readRoots; writeAllowPaths / bashAllowRedirectsTo -> writeRoots.
  *   Dropped: Read/Write/Edit/Grep/Glob/Ls/Find rules, other tools' rules,
- *   toolDefaults, defaultAction, nonInteractiveAsk, implicit-allow toggles.
+ *   toolDefaults, defaultAction, nonInteractiveAsk, implicit-allow toggles,
+ *   bashValidators, and autoMode classifier settings.
  *   Suspected project-code runners are copied but LISTED for manual purge.
  *
  * 2. In-place guard.json / .pi/guard.local.json normalization:
@@ -21,13 +19,13 @@
  *   - webFetchAllow -> top-level allow as web_fetch(...), delete webFetchAllow;
  *   - toolClasses mcp__* entries mapped to remote-read -> top-level allow, delete moved keys (and empty toolClasses);
  *   - Legacy prefixes in top-level allow/ask/deny (HostBash, Bash, Pwsh, WebFetch, Mcp) -> canonical names;
- *   - Retired keys: toolRules -> top-level strings; user classifier -> model; remove gondolin, discovery*, project classifier/model.
+ *   - Retired keys: toolRules -> top-level strings; remove gondolin, discovery*, bashValidators, classifier*, and model.
  *
  * Pure and testable: reads only; writing is left to the caller (index.ts, via
  * withGuardConfigTransaction).
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { GuardConfig } from "./config.ts";
@@ -206,6 +204,13 @@ const DEAD_RETIRED_KEYS = [
 	"discoveryPruneNames",
 	"discoveryMatchCap",
 	"discoveryTimeoutMs",
+	"model",
+	"classifier",
+	"classifierEnvironment",
+	"classifierAllow",
+	"classifierSoftDeny",
+	"classifierHardDeny",
+	"bashValidators",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -289,10 +294,13 @@ function normalizeExistingConfig(
 			}
 		}
 		if (movedMcp > 0) {
-			if (Object.keys(keptClasses).length === 0) delete next.toolClasses;
-			else next.toolClasses = keptClasses;
-			normalized.push(`moved ${movedMcp} mcp__* remote-read entry/entries from toolClasses to top-level allow (note: research ignores allow rules and falls back to tool annotations/heuristics)`);
+			normalized.push(`moved ${movedMcp} mcp__* remote-read entry/entries from toolClasses to top-level allow`);
 			structuralChanges += movedMcp;
+		}
+		delete next.toolClasses;
+		if (Object.keys(keptClasses).length > 0) {
+			normalized.push('removed retired "toolClasses" key');
+			structuralChanges++;
 		}
 	}
 
@@ -322,30 +330,36 @@ function normalizeExistingConfig(
 		structuralChanges += Math.max(1, movedToolRules);
 	}
 
-	if (Object.prototype.hasOwnProperty.call(next, "classifier")) {
-		const cls = next.classifier;
-		let upgraded = false;
-		if (scope === "user" && next.model === undefined && isPlainObject(cls)) {
-			if (typeof cls.provider === "string" && typeof cls.model === "string" && cls.provider && cls.model) {
-				next.model = `${cls.provider}/${cls.model}`;
-				upgraded = true;
+	for (const [oldKey, newKey] of [
+		["maskPatterns", "secretMasks"],
+		["maskExceptions", "secretMaskExceptions"],
+	] as const) {
+		if (Object.prototype.hasOwnProperty.call(next, oldKey)) {
+			const oldList = stringList(next[oldKey]);
+			const curList = stringList(next[newKey]);
+			const merged = dedupe([...curList, ...oldList]);
+			if (merged.length > 0 || Array.isArray(next[newKey])) {
+				next[newKey] = merged;
 			}
+			delete next[oldKey];
+			normalized.push(`renamed "${oldKey}" to "${newKey}"`);
+			structuralChanges++;
 		}
-		delete next.classifier;
-		normalized.push(upgraded ? 'migrated retired "classifier" object to "model"' : `removed retired ${scope} "classifier" key`);
-		structuralChanges++;
-	}
-
-	if (scope === "project" && Object.prototype.hasOwnProperty.call(next, "model")) {
-		delete next.model;
-		normalized.push('removed project-scope "model" key (classifier pin is user-only)');
-		structuralChanges++;
 	}
 
 	for (const key of DEAD_RETIRED_KEYS) {
 		if (Object.prototype.hasOwnProperty.call(next, key)) {
 			delete next[key];
 			normalized.push(`removed retired "${key}" key`);
+			structuralChanges++;
+		}
+	}
+
+	if (next.version !== 2) {
+		const hasAnyData = Object.keys(next).length > 0;
+		next.version = 2;
+		if (hasAnyData) {
+			normalized.push("set version: 2");
 			structuralChanges++;
 		}
 	}
@@ -390,34 +404,12 @@ function migrateScope(
 			: stringList(cfg.bashAllowRedirectsTo);
 		if (writeRoots.length > 0) patch.writeRoots = writeRoots;
 
-		// Validators.
-		const validators: Record<string, string> = {};
-		if (cfg.bashValidators && typeof cfg.bashValidators === "object" && !Array.isArray(cfg.bashValidators)) {
-			for (const [k, v] of Object.entries(cfg.bashValidators as Record<string, unknown>)) {
-				if (typeof v === "string") validators[k] = v;
-			}
+		// autoMode & bashValidators: dropped in Guard v2.
+		if (cfg.bashValidators && typeof cfg.bashValidators === "object") {
+			dropped.push("bashValidators (Guard v2 uses built-in read-only validators)");
 		}
-		if (Object.keys(validators).length > 0) patch.bashValidators = validators;
-
-		// autoMode -> classifier pin and NL lists.
 		if (cfg.autoMode && typeof cfg.autoMode === "object") {
-			const auto = cfg.autoMode as LegacyAutoMode;
-			if (auto.classifier && typeof auto.classifier === "object") {
-				const provider = auto.classifier.provider;
-				const model = auto.classifier.model;
-				if (typeof provider === "string" && typeof model === "string" && provider && model) {
-					if (scope === "user") patch.model = `${provider}/${model}`;
-					else dropped.push(`autoMode.classifier: ${provider}/${model} (guard reads the classifier pin from the user config only; use /guard model)`);
-				}
-			}
-			const environment = stringList(auto.environment);
-			if (environment.length > 0) patch.classifierEnvironment = environment;
-			const allow = stringList(auto.allow);
-			if (allow.length > 0) patch.classifierAllow = allow;
-			const soft = stringList(auto.soft_deny);
-			if (soft.length > 0) patch.classifierSoftDeny = soft;
-			const hard = stringList(auto.hard_deny);
-			if (hard.length > 0) patch.classifierHardDeny = hard;
+			dropped.push("autoMode (Guard v2 retired the LLM classifier)");
 		}
 
 		// Dropped scalar settings.
@@ -436,11 +428,12 @@ function migrateScope(
 		? { next: norm.config, added: 0 }
 		: mergeGuardConfigPatch(norm.config, patch, { scope, strict: false, countScalarChanges: true });
 	const changes = norm.structuralChanges + applied.added;
+	const finalConfig: GuardConfig = changes > 0 || src.found ? { version: 2, ...applied.next } : applied.next;
 	return {
 		sourcePath: src.path,
 		sourceFound: src.found,
 		patch,
-		nextConfig: applied.next,
+		nextConfig: finalConfig,
 		normalized: norm.normalized,
 		changes,
 		dropped,
@@ -505,5 +498,53 @@ function countConverted(scope: MigrateScopeReport): number {
 		} else n += 1;
 	}
 	return n;
+}
+
+/**
+ * Create a backup of a regular config file before migration without clobbering
+ * existing backups or following symlinks. Uses `${path}.bak` when absent, or
+ * `${path}.bak.1`, `${path}.bak.2`, ... if a regular `.bak` already exists.
+ * Returns the backup path, or null when the source file does not exist.
+ */
+export function backupConfigFile(path: string): string | null {
+	try {
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink() || !stat.isFile()) {
+			throw new Error(`refusing to back up non-regular config file: ${path}`);
+		}
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw err;
+	}
+
+	const checkCandidate = (candidate: string): boolean => {
+		try {
+			const bstat = lstatSync(candidate);
+			if (bstat.isSymbolicLink() || !bstat.isFile()) {
+				throw new Error(`refusing to write backup over symlink or non-regular file: ${candidate}`);
+			}
+			return false; // regular file already exists
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+			throw err;
+		}
+	};
+
+	const baseBackup = `${path}.bak`;
+	if (checkCandidate(baseBackup)) {
+		copyFileSync(path, baseBackup, constants.COPYFILE_EXCL);
+		return baseBackup;
+	}
+	for (let i = 1; i <= 1000; i++) {
+		const candidate = `${baseBackup}.${i}`;
+		if (checkCandidate(candidate)) {
+			copyFileSync(path, candidate, constants.COPYFILE_EXCL);
+			return candidate;
+		}
+	}
+	const fallback = `${baseBackup}.${Date.now()}`;
+	checkCandidate(fallback);
+	copyFileSync(path, fallback, constants.COPYFILE_EXCL);
+	return fallback;
 }
 

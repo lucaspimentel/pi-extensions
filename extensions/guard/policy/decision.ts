@@ -109,6 +109,8 @@ export interface PolicyState {
 	 * only for the child write-denial reason (see childWriteDeniesWorkspace).
 	 */
 	inherited: boolean;
+	/** True when an OS sandbox marker (PI_GUARD_SANDBOX=1 / PI_YOLO=1) is active. */
+	sandbox?: boolean;
 }
 
 /** The async classifier strategy injected into resolveDecision (auto profile). */
@@ -129,8 +131,8 @@ export function maskArgumentVeto(argv: readonly string[], config: ResolvedGuardC
 		if (
 			isMaskedName(
 				base,
-				[...DEFAULT_MASK_PATTERNS, ...config.maskPatterns],
-				[...DEFAULT_MASK_EXCEPTIONS, ...config.maskExceptions],
+				[...DEFAULT_MASK_PATTERNS, ...config.secretMasks],
+				[...DEFAULT_MASK_EXCEPTIONS, ...config.secretMaskExceptions],
 			)
 		) {
 			return `command argument matches secret mask pattern (${base})`;
@@ -146,8 +148,8 @@ export function maskedReadPathReason(path: string, config: ResolvedGuardConfig):
 	if (
 		isMaskedName(
 			base,
-			[...DEFAULT_MASK_PATTERNS, ...config.maskPatterns],
-			[...DEFAULT_MASK_EXCEPTIONS, ...config.maskExceptions],
+			[...DEFAULT_MASK_PATTERNS, ...config.secretMasks],
+			[...DEFAULT_MASK_EXCEPTIONS, ...config.secretMaskExceptions],
 		)
 	) {
 		return `path matches secret mask pattern (${base})`;
@@ -250,7 +252,7 @@ function researchTierReason(analysis: ShellCommandAnalysis | null, config: Resol
 		pureAssignment: call.pureAssignment,
 		requiresRedirectAwareAllow: hasWritableRedirect(call.redirects, [], { cwd: config.cwd }),
 	}, config);
-	return tier === null ? null : `${tier} (research)`;
+	return tier === null ? null : `${tier} (readonly)`;
 }
 
 function cellAction(cell: "allow" | "prompt" | "deny" | "classify", what: string): Decision {
@@ -414,19 +416,18 @@ function evaluateHostShell(
 ): HostShellExplanation {
 	const { profile, config } = policy;
 	const shell = call.shell;
-	if (profile === "unrestricted") return { decision: { action: "allow", reason: "host shell: unrestricted profile allows everything" }, steps: [], breakdown: { available: false, reason: "the unrestricted profile allows everything; no breakdown is needed" } };
-	if (profile === "research") {
-		// Research takes the whole-command read-only tier. Allow rules never
+	if (profile === "readonly") {
+		// readonly takes the whole-command read-only tier. Allow rules never
 		// widen it, and no per-step breakdown is fabricated: the tier judges
 		// the whole command.
 		if (shell === "host-bash") {
-			const researchBreakdown: BreakdownReliability = { available: false, reason: "research runs a whole-command read-only-tier check" };
-			if (call.command.trim() === "") return { decision: { action: "deny", reason: "research: no command to prove read-only" }, steps: [], breakdown: researchBreakdown };
+			const readonlyBreakdown: BreakdownReliability = { available: false, reason: "readonly runs a whole-command read-only-tier check" };
+			if (call.command.trim() === "") return { decision: { action: "deny", reason: "readonly: no command to prove read-only" }, steps: [], breakdown: readonlyBreakdown };
 			const tier = researchTierReason(analysis, config);
-			if (tier !== null) return { decision: { action: "allow", reason: tier }, steps: [], breakdown: researchBreakdown };
-			return { decision: { action: "deny", reason: "research: only read-only-tier commands run" }, steps: [], breakdown: researchBreakdown };
+			if (tier !== null) return { decision: { action: "allow", reason: tier }, steps: [], breakdown: readonlyBreakdown };
+			return { decision: { action: "deny", reason: "readonly: only read-only-tier commands run" }, steps: [], breakdown: readonlyBreakdown };
 		}
-		return { decision: { action: "deny", reason: "host shell: denied in research (rules are ignored)" }, steps: [], breakdown: { available: false, reason: "research denies host execution regardless of steps" } };
+		return { decision: { action: "deny", reason: "host shell: denied in readonly (rules are ignored)" }, steps: [], breakdown: { available: false, reason: "readonly denies host execution regardless of steps" } };
 	}
 
 	if (config.hostShellRulesInvalid) {
@@ -560,7 +561,7 @@ export function explainHostShellCommand(
  * denies through classification), so this is an eligibility allow-list, not a
  * promise that each rung qualifies: yolo and unrestricted are never offered.
  */
-export const SWITCH_CANDIDATES: readonly Profile[] = ["allow-edits", "auto", "trusted"];
+export const SWITCH_CANDIDATES: readonly Profile[] = ["work"];
 
 /**
  * The computed profile-switch rungs for one host-shell call: the pinned
@@ -664,14 +665,14 @@ export function decideLocalRead(call: Extract<GuardCall, { kind: "local-read" }>
  */
 export function localWriteHardGate(path: string, policy: PolicyState): Decision | null {
 	const { profile, config } = policy;
-	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
+	if (profile === "readonly") return { action: "deny", reason: "local write: denied in readonly" };
 	if (makeIsProtectedPath(config)(path)) {
 		return cellAction(protectedPathCell(profile), `protected path ${path}`);
 	}
 	const cell = writeEditCell(profile);
-	if ((cell === "prompt" || cell === "roots" || cell === "classify") && !pathInsideWriteRoots(path, config)) {
+	if ((cell === "prompt" || cell === "roots") && !pathInsideWriteRoots(path, config)) {
 		if (cell === "prompt" && childWriteDeniesWorkspace(policy)) {
-			return { action: "prompt", reason: "write outside cwd and every write root; this subagent has no UI, so the write is denied: do not route the write through bash, and ask the parent session to switch to allow-edits or auto and re-dispatch" };
+			return { action: "prompt", reason: "write outside cwd and every write root; this subagent has no UI, so the write is denied" };
 		}
 		return { action: "prompt", reason: "write outside cwd and every write root" };
 	}
@@ -681,23 +682,19 @@ export function localWriteHardGate(path: string, policy: PolicyState): Decision 
 /** Decide a local write (write/edit with a path; memory/scratchpad without). */
 export function decideLocalWrite(call: Extract<GuardCall, { kind: "local-write" }>, policy: PolicyState): Decision {
 	const { profile } = policy;
-	if (profile === "research") return { action: "deny", reason: "local write: denied in research" };
+	if (profile === "readonly") return { action: "deny", reason: "local write: denied in readonly" };
 	// Local writes without a path (memory_write, scratchpad, ...) are allowed
-	// in every profile except research; pi's tool-call rendering shows them.
+	// in every profile except readonly; pi's tool-call rendering shows them.
 	if (call.path === undefined || call.path.trim() === "") {
-		return { action: "allow", reason: "local write without a path (allowed outside research)" };
+		return { action: "allow", reason: "local write without a path (allowed outside readonly)" };
 	}
 	const gate = localWriteHardGate(call.path, policy);
 	if (gate !== null) return gate;
 	const cell = writeEditCell(profile);
 	if (cell === "prompt") {
-		// default: every non-protected write/edit prompts, in-root or not. The
-		// dialog offers the switch to allow-edits for in-root targets.
-		const base = "write/edit requires approval in the default profile";
-		// A child's prompt has no UI to answer it, so the denial reason says so
-		// and the model does not route the write through bash.
+		const base = "write/edit requires approval";
 		if (childWriteDeniesWorkspace(policy)) {
-			return { action: "prompt", reason: `${base}; this subagent has no UI, so the write is denied: do not route the write through bash, and ask the parent session to switch to allow-edits or auto and re-dispatch` };
+			return { action: "prompt", reason: `${base}; this subagent has no UI, so the write is denied` };
 		}
 		return { action: "prompt", reason: base };
 	}
@@ -722,10 +719,9 @@ function decideRuleList<T extends { raw: string }>(opts: {
 	rules: { allow: readonly T[]; deny: readonly T[]; ask: readonly T[] };
 	matches: (rule: T) => boolean;
 	label: string;
-	fallbackCell: "allow" | "prompt" | "deny" | "classify";
+	fallbackCell: "allow" | "prompt" | "deny";
 	fallbackLabel: string;
 }): Decision {
-	if (opts.profile === "unrestricted") return { action: "allow", reason: `${opts.label}: unrestricted profile allows everything` };
 	if (opts.invalid) return { action: "deny", reason: opts.invalidReason };
 	for (const rule of opts.rules.deny) {
 		if (opts.matches(rule)) return { action: "deny", reason: `matched ${opts.label} deny rule '${rule.raw}'`, matchedRule: rule.raw };
@@ -734,7 +730,7 @@ function decideRuleList<T extends { raw: string }>(opts: {
 		if (opts.matches(rule)) return { action: "prompt", reason: `matched ${opts.label} ask rule '${rule.raw}'`, matchedRule: rule.raw, provenance: "explicit-ask" };
 	}
 	if (opts.profile === "yolo") return { action: "allow", reason: `${opts.label}: yolo allows everything else` };
-	if (opts.profile !== "research") {
+	if (opts.profile !== "readonly") {
 		for (const rule of opts.rules.allow) {
 			if (opts.matches(rule)) return { action: "allow", reason: `matched ${opts.label} allow rule '${rule.raw}'`, matchedRule: rule.raw };
 		}
@@ -761,7 +757,7 @@ function decideWebFetch(call: Extract<GuardCall, { kind: "web-fetch" }>, policy:
 function decideMcp(
 	call: Extract<GuardCall, { kind: "remote-read" | "remote-write" }>,
 	policy: PolicyState,
-	fallbackCell: "allow" | "prompt" | "deny" | "classify",
+	fallbackCell: "allow" | "prompt" | "deny",
 	fallbackLabel: string,
 ): Decision {
 	const { profile, config } = policy;

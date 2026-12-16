@@ -14,6 +14,8 @@ import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
 import { modelLabel } from "../../shared/model-selection.ts";
+import { findGitRoot } from "./paths.ts";
+export { findGitRoot };
 
 export type ClassifierVerdict = "allow" | "soft_deny" | "hard_deny" | "no_match";
 
@@ -145,28 +147,6 @@ export function resolveAgainstCwd(p: string, cwd: string): string {
 	if (isAbsolute) return norm;
 	const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
 	return `${base}/${norm.replace(/^\.\//, "")}`;
-}
-
-/**
- * Walk up from `start` looking for a `.git` entry and return the repository
- * root, or null when the path is not inside a git working tree. Pure fs
- * probing, no subprocess, so an untracked file inside a repo still counts as
- * "inside a git repository". `exists` is injected so tests need no real disk.
- */
-export function findGitRoot(start: string, exists: (p: string) => boolean = existsSync): string | null {
-	let dir = start.replace(/\\/g, "/").replace(/\/+$/, "");
-	if (!dir) return null;
-	// Iteration cap guards against pathological input; real trees are far shallower.
-	for (let i = 0; i < 64; i++) {
-		if (exists(`${dir}/.git`)) return dir;
-		if (/^[A-Za-z]:$/.test(dir)) return null;
-		const slash = dir.lastIndexOf("/");
-		if (slash < 0) return null;
-		const parent = dir.slice(0, slash);
-		if (!parent || parent === dir) return null;
-		dir = parent;
-	}
-	return null;
 }
 
 /**

@@ -149,7 +149,7 @@ export class GuardRuntime {
 
 	private hostPolicyKey(policy: PolicyState): string {
 		const config = policy.config;
-		return JSON.stringify([config.hostBash, config.bashValidators, config.writeRoots, config.model, config.classifierEnvironment, config.classifierAllow, config.classifierSoftDeny, config.classifierHardDeny]);
+		return JSON.stringify([config.hostBash, config.bashValidators, config.writeRoots]);
 	}
 
 	/** Stops the active execution; the runtime refuses further work afterwards. */

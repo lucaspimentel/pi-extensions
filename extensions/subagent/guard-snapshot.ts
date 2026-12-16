@@ -10,7 +10,7 @@
  * acknowledgment: every additional matching acknowledgment is refused, even
  * when identical, because multiple responses indicate an ambiguous or
  * duplicated responder configuration. Never reuse the asynchronous
- * research-transition acknowledgment protocol here.
+ * readonly-transition acknowledgment protocol here.
  *
  * Pure bus plumbing: no process.env access and no runtime guard imports beyond
  * the shared channel names and the profile type guard, so the child bootstrap

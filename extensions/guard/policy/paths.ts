@@ -5,8 +5,9 @@
  * Pure string logic; no filesystem access.
  */
 
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { posix, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 
 export interface PathNormalizationOptions {
 	/** Environment used to detect Git Bash, MSYS, or Cygwin. Defaults to process.env. */
@@ -172,4 +173,120 @@ export function isNoopCd(cmd: string, cwd: string, options: PathNormalizationOpt
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Walk up from `start` looking for a `.git` entry and return the repository
+ * root, or null when the path is not inside a git working tree. Pure fs
+ * probing, no subprocess, so an untracked file inside a repo still counts as
+ * "inside a git repository". `exists` is injected so tests need no real disk.
+ */
+export function findGitRoot(start: string, exists: (p: string) => boolean = existsSync): string | null {
+	let dir = start.replace(/\\/g, "/").replace(/\/+$/, "");
+	if (!dir) return null;
+	// Iteration cap guards against pathological input; real trees are far shallower.
+	for (let i = 0; i < 64; i++) {
+		if (exists(`${dir}/.git`)) return dir;
+		if (/^[A-Za-z]:$/.test(dir)) return null;
+		const slash = dir.lastIndexOf("/");
+		if (slash < 0) return null;
+		const parent = dir.slice(0, slash);
+		if (!parent || parent === dir) return null;
+		dir = parent;
+	}
+	return null;
+}
+
+/** True when `cwd` is inside a git working tree (fs-only `.git` walk). */
+export function inGitRepo(cwd: string, exists: (p: string) => boolean = existsSync): boolean {
+	return findGitRoot(cwd, exists) !== null;
+}
+
+const workspaceRootsCache = new Map<string, readonly string[]>();
+
+export function clearWorkspaceRootsCache(): void {
+	workspaceRootsCache.clear();
+}
+
+function addUniqueRoot(roots: string[], candidate: string, cwd: string): void {
+	const norm = normalizeMatchPath(candidate, cwd);
+	if (norm && !roots.includes(norm)) roots.push(norm);
+}
+
+/**
+ * Discover workspace roots for `cwd`: `[cwd]` plus, when `cwd` is inside a
+ * git repository, the repo root, main worktree, and all sibling git worktrees
+ * sharing the same git common directory. Pure fs probing (cached per `cwd`).
+ */
+export function discoverWorkspaceRoots(cwd: string): readonly string[] {
+	const cacheKey = normalizeMatchPath(cwd, cwd);
+	const cached = workspaceRootsCache.get(cacheKey);
+	if (cached) return cached;
+
+	const roots: string[] = [];
+	addUniqueRoot(roots, cwd, cwd);
+	try {
+		const realCwd = realpathSync(cwd);
+		addUniqueRoot(roots, realCwd, cwd);
+	} catch {
+		// Ignore missing/unresolvable cwd.
+	}
+
+	const gitRoot = findGitRoot(cwd);
+	if (gitRoot) {
+		addUniqueRoot(roots, gitRoot, cwd);
+		try {
+			const dotGit = join(gitRoot, ".git");
+			const stat = lstatSync(dotGit);
+			let commonDir: string | null = null;
+			if (stat.isDirectory()) {
+				commonDir = dotGit;
+			} else if (stat.isFile()) {
+				const raw = readFileSync(dotGit, "utf8");
+				const match = raw.match(/^gitdir:\s*(.+)$/im);
+				if (match) {
+					const gitDir = resolve(gitRoot, match[1].trim());
+					const commondirFile = join(gitDir, "commondir");
+					if (existsSync(commondirFile)) {
+						const relCommon = readFileSync(commondirFile, "utf8").trim();
+						commonDir = resolve(gitDir, relCommon);
+					} else {
+						commonDir = gitDir;
+					}
+				}
+			}
+			if (commonDir) {
+				if (basename(commonDir) === ".git") {
+					addUniqueRoot(roots, dirname(commonDir), cwd);
+				}
+				const worktreesDir = join(commonDir, "worktrees");
+				if (existsSync(worktreesDir)) {
+					for (const entry of readdirSync(worktreesDir)) {
+						const entryDir = join(worktreesDir, entry);
+						const gitdirFile = join(entryDir, "gitdir");
+						try {
+							if (!existsSync(gitdirFile)) continue;
+							const target = readFileSync(gitdirFile, "utf8").trim();
+							if (!target) continue;
+							const resolvedGitFile = resolve(entryDir, target);
+							if (basename(resolvedGitFile) !== ".git") continue;
+							const worktreeRoot = dirname(resolvedGitFile);
+							if (dirname(worktreeRoot) === worktreeRoot) continue;
+							if (!existsSync(worktreeRoot)) continue;
+							addUniqueRoot(roots, worktreeRoot, cwd);
+						} catch {
+							// Ignore unreadable/stale worktree entries.
+						}
+					}
+				}
+			}
+		} catch {
+			// Fall back to [cwd, gitRoot] on unreadable .git metadata.
+		}
+	}
+
+	const frozen = Object.freeze(roots);
+	if (workspaceRootsCache.size >= 128) workspaceRootsCache.clear();
+	workspaceRootsCache.set(cacheKey, frozen);
+	return frozen;
 }

@@ -346,7 +346,7 @@ test("deny decisions refuse with the cause and never open a dialog", async () =>
 		const cwd = tempDir("guard-req-access-deny-");
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
-		await setProfile(h, ctx, "research");
+		await setProfile(h, ctx, "readonly");
 		const calls: SelectCall[] = [];
 		scriptSelect(ctx, [], calls);
 		const hook = await h.handlers.tool_call[0]({ toolName: "request_read_access", input: { path: path.join(external, "data.txt") } }, ctx);
@@ -393,7 +393,7 @@ test("a nested call's read-grant deny reason carries the codemode origin suffix"
 		const cwd = tempDir("guard-req-access-nested-deny-");
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
-		await setProfile(h, ctx, "research");
+		await setProfile(h, ctx, "readonly");
 		const calls: SelectCall[] = [];
 		scriptSelect(ctx, [], calls);
 		const result = await tool(h).execute("parent/1", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
@@ -419,129 +419,6 @@ test("allow decisions still open the dialog and never grant automatically", posi
 		assert.equal(result.isError, true);
 		assert.match(resultText(result), /the request was not approved/);
 		assert.deepEqual(effectiveReadRoots(h), [], "no automatic grant");
-		await shutdownSession(h);
-	});
-});
-
-test("classifier failures fail closed with no dialog", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-cfail-");
-		const registry = classifierRegistry({ throwOnComplete: true });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [], calls);
-		const result = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
-		assert.equal(result.isError, true);
-		assert.match(resultText(result), /fails closed/);
-		assert.equal(calls.length, 0, "no dialog after a classifier failure");
-		assert.deepEqual(effectiveReadRoots(h), []);
-		await shutdownSession(h);
-	});
-});
-
-test("indeterminate classifier verdicts fail closed with no dialog", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-cgarbage-");
-		const registry = classifierRegistry({ responses: ["I have no opinion about this request."] });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [], calls);
-		const result = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
-		assert.equal(result.isError, true);
-		assert.match(resultText(result), /fails closed/);
-		assert.equal(calls.length, 0);
-		await shutdownSession(h);
-	});
-});
-
-// ── Real classifier plumbing ─────────────────────────────────────────────────
-
-test("the real classifier request carries the tool name and path, evaluates once per call, and an allow still opens the dialog", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-clf-");
-		const requestPath = path.join(external, "data.txt");
-		const registry = classifierRegistry({ responses: ["VERDICT: allow\nREASON: fixture read"] });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [undefined], calls);
-		await h.handlers.tool_call[0]({ toolName: "request_read_access", input: { path: requestPath } }, ctx);
-		const result = await tool(h).execute("id", { path: requestPath }, undefined, undefined, ctx);
-		assert.equal(registry.prompts.length, 1, "hook + execute share one evaluation via the classifier cache");
-		assert.match(registry.prompts[0], /request_read_access/);
-		assert.ok(registry.prompts[0].includes(JSON.stringify({ path: requestPath })), "the serialized request path reaches the classifier");
-		assert.equal(result.isError, true);
-		assert.equal(calls.length, 1, "an allow verdict still reaches the dialog");
-		assert.match(resultText(result), /the request was not approved/);
-		await shutdownSession(h);
-	});
-});
-
-test("the classifier follows the session model per call, a usable user pin overrides it, and an ignored pin falls back", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-clfmodel-");
-		const requestPath = path.join(external, "data.txt");
-		const registry = classifierRegistry({ responses: ["VERDICT: soft_deny\nREASON: fixture"] });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const hook = () => h.handlers.tool_call[0]({ toolName: "request_read_access", input: { path: requestPath } }, ctx);
-		await hook();
-		assert.deepEqual(registry.models.map((m) => m.id), ["fake-classifier"], "unpinned: the session model classifies");
-		ctx.model = OTHER_MODEL;
-		await hook();
-		assert.deepEqual(registry.models.map((m) => m.id), ["fake-classifier", "other-classifier"], "a model switch classifies again with the new model (no cross-model cache hit)");
-		await hook();
-		assert.equal(registry.models.length, 2, "the same model reuses its cached verdict");
-
-		mkdirSync(path.join(process.env.HOME!, ".pi", "agent"), { recursive: true });
-		writeFileSync(userConfigPath(), JSON.stringify({ model: "fake/fake-classifier" }));
-		await h.commandHandlers.get("guard")!("reload", ctx);
-		await hook();
-		assert.equal(registry.models.at(-1)?.id, "fake-classifier", "a usable pin overrides the session model");
-
-		writeFileSync(userConfigPath(), JSON.stringify({ model: "x/missing" }));
-		await h.commandHandlers.get("guard")!("reload", ctx);
-		const before = registry.models.length;
-		await hook();
-		assert.equal(registry.models.length, before + 1);
-		assert.equal(registry.models.at(-1)?.id, "other-classifier", "an ignored pin falls back to the session model");
-		await shutdownSession(h);
-	});
-});
-
-test("classifierEnvironment and classifierAllow reach the prompt without bypassing or blocking evaluation", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		mkdirSync(path.join(process.env.HOME!, ".pi", "agent"), { recursive: true });
-		writeFileSync(userConfigPath(), JSON.stringify({ classifierEnvironment: ["Trusted fixture domain: example.test"], classifierAllow: ["Reading fixture directories under the real home"] }));
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-clfcfg-");
-		const registry = classifierRegistry({ responses: ["VERDICT: allow\nREASON: fixture"] });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [undefined], calls);
-		const result = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
-		assert.equal(registry.prompts.length, 1, "the configured lists do not block evaluation");
-		assert.match(registry.prompts[0], /Trusted fixture domain: example\.test/);
-		assert.match(registry.prompts[0], /Reading fixture directories under the real home/);
-		assert.equal(calls.length, 1, "the configured lists do not bypass evaluation either");
-		assert.match(resultText(result), /the request was not approved/);
 		await shutdownSession(h);
 	});
 });
@@ -906,31 +783,3 @@ test("the one dialog gate serializes concurrent requests: the winner grants once
 	});
 });
 
-test("a stale captured runtime after the awaited decision refuses before any UI", async () => {
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-stale-");
-		const gate = deferred<void>();
-		const registry = classifierRegistry({ gate: gate.promise });
-		const ctx = harnessCtx(h, cwd, { registry });
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "auto");
-		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [], calls);
-		const pending = tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
-		await waitFor(() => registry.prompts.length === 1, 5000, 2);
-		// Replace the runtime (fresh session) while the decision is awaited:
-		// the captured runtime is disposed and no longer the live one.
-		await startSession(h, ctx);
-		gate.resolve();
-		const result = await pending;
-		assert.equal(result.isError, true);
-		// Either the replaced-runtime refusal or the new runtime's still-running
-		// init transition refusal: both fail closed before any UI.
-		assert.match(resultText(result), /No read grant: (the guard session changed|guard: policy transition in progress)/);
-		assert.equal(calls.length, 0, "no UI was opened");
-		assert.equal(existsSync(projectConfigPath(cwd)), false);
-		await shutdownSession(h);
-	});
-});
