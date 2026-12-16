@@ -1,9 +1,9 @@
 /** Guard v2 policy gate: enforces bash/powershell, read/write/edit, web_fetch, MCP, and enrolled structured tools. */
 import { ExtensionSelectorComponent, type AgentToolResult, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Type } from "typebox";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
 import { createGuardAskSelect } from "./ask-overlay.ts";
@@ -407,6 +407,41 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		return evaluateEffect({ kind: call.kind, tool: call.tool }, toEffectEvalContext(policy));
 	}
 
+	function resolvePhysicalWriteTarget(resolvedPath: string): string | null {
+		try {
+			return realpathSync(resolvedPath);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+		}
+		let cur = resolvedPath;
+		const tail: string[] = [];
+		for (let i = 0; i < 64; i++) {
+			try {
+				const realCur = realpathSync(cur);
+				return tail.length > 0 ? join(realCur, ...tail) : realCur;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException).code;
+				if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+				try {
+					const st = lstatSync(cur);
+					if (st.isSymbolicLink()) {
+						const linkTarget = readlinkSync(cur);
+						cur = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cur), linkTarget);
+						continue;
+					}
+				} catch {
+					// cur itself does not exist; step up to parent.
+				}
+				const parent = dirname(cur);
+				if (parent === cur) return null;
+				tail.unshift(basename(cur));
+				cur = parent;
+			}
+		}
+		return null;
+	}
+
 	function decisionForCall(call: GuardCall, policy: PolicyState, analysis: ShellCommandAnalysis | null): Decision {
 		switch (call.kind) {
 			case "host-shell": {
@@ -440,9 +475,23 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			case "local-write": {
 				if (call.path === undefined || call.path.trim() === "") {
 					if (policy.profile === "readonly") return { action: "deny", reason: "local write: denied in readonly" };
-					return { action: "allow", reason: "local write without a path (allowed outside readonly)" };
+					if (policy.profile === "yolo") return { action: "allow", reason: "local write without a path (allowed in yolo)" };
+					return { action: "prompt", reason: "local write without a path" };
 				}
-				return evaluateEffect({ kind: "write-reversible", path: call.path }, toEffectEvalContext(policy));
+				const evalCtx = toEffectEvalContext(policy);
+				const lexicalDecision = evaluateEffect({ kind: "write-reversible", path: call.path }, evalCtx);
+				const resolvedPath = isAbsolute(call.path) ? call.path : resolve(policy.cwd, call.path);
+				const realPath = resolvePhysicalWriteTarget(resolvedPath);
+				if (realPath === null) {
+					if (policy.profile === "readonly" || policy.profile === "yolo") return lexicalDecision;
+					return lexicalDecision.action === "deny"
+						? lexicalDecision
+						: { action: "prompt", reason: `local write: could not resolve target path (${call.path})` };
+				}
+				if (realPath === resolvedPath) return lexicalDecision;
+				const realDecision = evaluateEffect({ kind: "write-reversible", path: realPath }, evalCtx);
+				const rank = { allow: 0, prompt: 1, deny: 2 } as const;
+				return rank[realDecision.action] > rank[lexicalDecision.action] ? realDecision : lexicalDecision;
 			}
 			case "web-fetch":
 			case "remote-read":
@@ -1197,6 +1246,20 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			root: outcome.kind === "save-root" ? outcome.root : suggestedRoot,
 		}));
 		const root = outcome.kind === "save-root" ? validateReadRootSave(outcome.root, requestPath, ctx.cwd) : suggestedRoot;
+		if (outcome.kind === "grant-session") {
+			transition({ ...state! }, config!, ctx, {
+				epoch,
+				beforeCommit: () => {
+					if (configSignature(loadConfig(ctx.cwd)) !== prePromptSignature) {
+						throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", () => base("guard: config changed while waiting; nothing saved or executed"));
+					}
+					validateReadGrant(root, ctx.cwd);
+					sessionReadRoots = [...new Set([...sessionReadRoots, root])];
+					return config!;
+				},
+			});
+			return undefined;
+		}
 		const diskConfig = loadConfig(ctx.cwd);
 		const target = { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] };
 		commitConfigUpdate({
@@ -1207,10 +1270,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			expiredMessage: "guard: config changed while waiting; nothing saved or executed",
 			expiredBase: () => base("guard: config changed while waiting; nothing saved or executed"),
 			onLocked: (tx) => {
-				if (outcome.kind === "save-root") validateReadRootSave(root, requestPath, ctx.cwd);
-				else validateReadGrant(root, ctx.cwd);
-				if (outcome.kind === "grant-session") sessionReadRoots = [...new Set([...sessionReadRoots, root])];
-				else addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
+				validateReadRootSave(root, requestPath, ctx.cwd);
+				addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
 			},
 		});
 		return undefined;
@@ -1240,10 +1301,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			return { block: true, reason: reasonText };
 		}
 		const mapped = mapping.call;
-		if (mapped.kind !== "local-write" || mapped.path === undefined) return undefined;
-		const targetPath = mapped.path;
+		if (mapped.kind !== "local-write") return undefined;
+		const targetPath = mapped.path ?? "";
 		const workspaceScope = resolveWorkspaceScope(ctx.cwd);
-		const canSessionDirGrant = decision.reason.startsWith("write in non-git directory")
+		const canSessionDirGrant = targetPath.trim() !== ""
+			&& decision.reason.startsWith("write in non-git directory")
 			&& workspaceScope !== null
 			&& pathWithinScope(workspaceScope, targetPath, ctx.cwd);
 		const burstKey = formatBurstKey(toolName, [targetPath], decision.reason);
@@ -1640,6 +1702,21 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}));
 			assertSessionOperational();
 			const root = outcome.kind === "save-root" ? validateReadRootSave(outcome.root, requestPath, ctx.cwd) : suggestedRoot;
+			if (outcome.kind === "grant-session") {
+				transition({ ...state! }, config!, ctx, {
+					epoch,
+					beforeCommit: () => {
+						assertCallActive(signal);
+						if (configSignature(loadConfig(ctx.cwd)) !== prePromptSignature) {
+							throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or replayed", () => base("guard: config changed while waiting; nothing saved or replayed"));
+						}
+						validateReadGrant(root, ctx.cwd);
+						sessionReadRoots = [...new Set([...sessionReadRoots, root])];
+						return config!;
+					},
+				});
+				return { kind: "granted", scope: "session", root };
+			}
 			const diskConfig = loadConfig(ctx.cwd);
 			const target = { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] };
 			commitConfigUpdate({
@@ -1651,15 +1728,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				expiredMessage: "guard: config changed while waiting; nothing saved or replayed",
 				expiredBase: () => base("guard: config changed while waiting; nothing saved or replayed"),
 				onLocked: (tx) => {
-					if (outcome.kind === "save-root") validateReadRootSave(root, requestPath, ctx.cwd);
-					else validateReadGrant(root, ctx.cwd);
-					if (outcome.kind === "grant-session") sessionReadRoots = [...new Set([...sessionReadRoots, root])];
-					else addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
+					validateReadRootSave(root, requestPath, ctx.cwd);
+					addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
 				},
 			});
-			return outcome.kind === "grant-session"
-				? { kind: "granted", scope: "session", root }
-				: { kind: "granted", scope: outcome.scope, root, savedTo: configDestination(ctx, outcome.scope) };
+			return { kind: "granted", scope: outcome.scope, root, savedTo: configDestination(ctx, outcome.scope) };
 		} catch (err) {
 			const diagnostic = `Read grant refused: ${String(err)}${capabilityNote}`;
 			recordRefusal(ctx, () => base(diagnostic), err);

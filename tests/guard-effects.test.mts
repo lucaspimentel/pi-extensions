@@ -28,6 +28,10 @@ import {
 	type PolicyEffect,
 } from "../extensions/guard/policy/effects.ts";
 import {
+	isMaskedName,
+	nameMatchesPattern,
+} from "../extensions/guard/policy/names.ts";
+import {
 	clearWorkspaceRootsCache,
 	discoverWorkspaceRoots,
 	inGitRepo,
@@ -724,5 +728,62 @@ test("dirWriteAllowed only applies at the solo non-git-directory fallback for wr
 		);
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("secret masks and protected paths match case-insensitively on macOS/Windows", () => {
+	assert.equal(nameMatchesPattern(".env", ".ENV", true), true);
+	assert.equal(nameMatchesPattern("*.pem", "Server.PEM", true), true);
+	assert.equal(isMaskedName(".ENV", undefined, undefined, true), true);
+	assert.equal(isMaskedName("ID_RSA", undefined, undefined, true), true);
+	assert.equal(isMaskedName("Server.PEM", undefined, undefined, true), true);
+	assert.equal(isMaskedName(".ENV.EXAMPLE", undefined, undefined, true), false);
+
+	if (process.platform === "darwin" || process.platform === "win32") {
+		const cwd = "/tmp/ws-case";
+		const cfg = mergeConfig({}, {}, cwd);
+		assert.equal(evaluateEffect({ kind: "secret-read", path: `${cwd}/.ENV` }, makeCtx({ cwd, profile: "yolo", config: cfg })).action, "deny");
+		assert.equal(evaluateEffect({ kind: "secret-read", path: `${cwd}/Server.PEM` }, makeCtx({ cwd, profile: "yolo", config: cfg })).action, "deny");
+		const isProtected = makeIsProtectedPath(cfg, [cwd]);
+		assert.equal(isProtected(`${cwd}/.GIT/hooks/pre-commit`), true);
+		assert.equal(isProtected(`${cwd}/.PI/guard.local.json`), true);
+		assert.equal(isProtected(`${cwd}/agents.md`), true);
+	} else {
+		const winRoot = "C:/ws-case";
+		const cfg = mergeConfig({}, {}, winRoot);
+		const isProtected = makeIsProtectedPath(cfg, [winRoot]);
+		assert.equal(isProtected("C:/ws-case/.GIT/hooks/pre-commit"), true);
+		assert.equal(isProtected("C:/ws-case/.PI/guard.local.json"), true);
+		assert.equal(isProtected("C:/ws-case/agents.md"), true);
+	}
+});
+
+test("discoverWorkspaceRoots invalidates cache automatically when linked worktrees are added or removed", () => {
+	const base = makeTempDir("guard-wt-cache-");
+	try {
+		const mainDir = join(base, "main");
+		const wtDir = join(base, "wt-1");
+		mkdirSync(mainDir, { recursive: true });
+		execFileSync("git", ["init", "-q"], { cwd: mainDir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir });
+		writeFileSync(join(mainDir, "README.md"), "hi\n", "utf8");
+		execFileSync("git", ["add", "README.md"], { cwd: mainDir });
+		execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], { cwd: mainDir });
+
+		clearWorkspaceRootsCache();
+		const before = discoverWorkspaceRoots(mainDir);
+		assert.equal(before.includes(wtDir.replace(/\\/g, "/")), false);
+
+		execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtDir], { cwd: mainDir });
+		const realWt = realpathSync(wtDir).replace(/\\/g, "/");
+		const afterAdd = discoverWorkspaceRoots(mainDir);
+		assert.ok(afterAdd.includes(realWt), `expected newly added worktree ${realWt} in ${JSON.stringify(afterAdd)} without clearing cache`);
+
+		execFileSync("git", ["worktree", "remove", "-f", wtDir], { cwd: mainDir });
+		const afterRemove = discoverWorkspaceRoots(mainDir);
+		assert.equal(afterRemove.includes(realWt), false, "removed worktree should drop from cache without calling clearWorkspaceRootsCache()");
+	} finally {
+		rmSync(base, { recursive: true, force: true });
 	}
 });

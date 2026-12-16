@@ -37,41 +37,45 @@ export function makeIsProtectedPath(
 ): ProtectedPathPredicate {
 	const topLevel = new Set<string>([...PROTECTED_TOP_LEVEL, ...config.protectedPaths]);
 	const nested = new Set<string>(PROTECTED_NESTED_NAMES);
+	const topLevelLower = new Set<string>([...topLevel].map((s) => s.toLowerCase()));
+	const nestedLower = new Set<string>([...nested].map((s) => s.toLowerCase()));
 	const normalizedRoots = workspaceRoots.map((r) => normalizeMatchPath(r, config.cwd));
 	if (normalizedRoots.length === 0) normalizedRoots.push(normalizeMatchPath(config.cwd, config.cwd));
 
-	const isRelProtected = (rel: string): boolean => {
+	const isRelProtected = (rel: string, foldCase: boolean): boolean => {
 		const trimmedRel = rel.replace(/\/+$/, "");
 		if (!trimmedRel) return false;
 		const parts = trimmedRel.split("/").filter((p) => p.length > 0);
 		if (parts.length === 0) return false;
-		if (topLevel.has(parts[0])) return true;
+		if (foldCase ? topLevelLower.has(parts[0].toLowerCase()) : topLevel.has(parts[0])) return true;
 		for (let i = 1; i < parts.length; i++) {
-			if (nested.has(parts[i])) return true;
+			if (foldCase ? nestedLower.has(parts[i].toLowerCase()) : nested.has(parts[i])) return true;
 		}
 		return false;
 	};
 
 	const isWinPath = (p: string): boolean => /^[A-Za-z]:\//.test(p) || p.startsWith("//");
+	const platformCaseInsensitive = process.platform === "win32" || process.platform === "darwin";
 
 	const predicate = (path: string): boolean => {
 		const raw = (path ?? "").trim();
 		if (!raw) return false;
 		const abs = normalizeMatchPath(raw, config.cwd);
-		const caseInsensitive = isWinPath(abs);
+		const caseInsensitive = platformCaseInsensitive || isWinPath(abs);
 		const absComp = caseInsensitive ? abs.toLowerCase() : abs;
 		let matchedRoot = false;
 		for (const rootNorm of normalizedRoots) {
-			const rootComp = (caseInsensitive || isWinPath(rootNorm)) ? rootNorm.toLowerCase() : rootNorm;
+			const rootCaseInsensitive = caseInsensitive || isWinPath(rootNorm);
+			const rootComp = rootCaseInsensitive ? rootNorm.toLowerCase() : rootNorm;
 			const prefix = rootComp.endsWith("/") ? rootComp : `${rootComp}/`;
 			if (absComp === rootComp || absComp.startsWith(prefix)) {
 				matchedRoot = true;
 				const rel = absComp === rootComp ? "" : abs.slice(prefix.length);
-				if (isRelProtected(rel)) return true;
+				if (isRelProtected(rel, rootCaseInsensitive)) return true;
 			}
 		}
 		if (!matchedRoot) {
-			return isRelProtected(abs.replace(/^[A-Za-z]:\/+/, "").replace(/^\/+/, ""));
+			return isRelProtected(abs.replace(/^[A-Za-z]:\/+/, "").replace(/^\/+/, ""), caseInsensitive);
 		}
 		return false;
 	};

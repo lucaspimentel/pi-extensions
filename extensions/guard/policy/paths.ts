@@ -5,7 +5,7 @@
  * Pure string logic; no filesystem access.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 
@@ -202,7 +202,22 @@ export function inGitRepo(cwd: string, exists: (p: string) => boolean = existsSy
 	return findGitRoot(cwd, exists) !== null;
 }
 
-const workspaceRootsCache = new Map<string, readonly string[]>();
+interface CachedWorkspaceRoots {
+	roots: readonly string[];
+	worktreesDir: string | null;
+	worktreesMtimeMs: number | null;
+}
+
+const workspaceRootsCache = new Map<string, CachedWorkspaceRoots>();
+
+function worktreesDirMtime(dir: string | null): number | null {
+	if (dir === null) return null;
+	try {
+		return statSync(dir).mtimeMs;
+	} catch {
+		return null;
+	}
+}
 
 export function clearWorkspaceRootsCache(): void {
 	workspaceRootsCache.clear();
@@ -216,12 +231,15 @@ function addUniqueRoot(roots: string[], candidate: string, cwd: string): void {
 /**
  * Discover workspace roots for `cwd`: `[cwd]` plus, when `cwd` is inside a
  * git repository, the repo root, main worktree, and all sibling git worktrees
- * sharing the same git common directory. Pure fs probing (cached per `cwd`).
+ * sharing the same git common directory. Pure fs probing (cached per `cwd`,
+ * invalidated when `<commonDir>/worktrees` mtime changes).
  */
 export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 	const cacheKey = normalizeMatchPath(cwd, cwd);
 	const cached = workspaceRootsCache.get(cacheKey);
-	if (cached) return cached;
+	if (cached && worktreesDirMtime(cached.worktreesDir) === cached.worktreesMtimeMs) {
+		return cached.roots;
+	}
 
 	const roots: string[] = [];
 	addUniqueRoot(roots, cwd, cwd);
@@ -232,6 +250,8 @@ export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 		// Ignore missing/unresolvable cwd.
 	}
 
+	let worktreesDir: string | null = null;
+	let worktreesMtimeMs: number | null = null;
 	const gitRoot = findGitRoot(cwd);
 	if (gitRoot) {
 		addUniqueRoot(roots, gitRoot, cwd);
@@ -259,8 +279,9 @@ export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 				if (basename(commonDir) === ".git") {
 					addUniqueRoot(roots, dirname(commonDir), cwd);
 				}
-				const worktreesDir = join(commonDir, "worktrees");
-				if (existsSync(worktreesDir)) {
+				worktreesDir = join(commonDir, "worktrees");
+				worktreesMtimeMs = worktreesDirMtime(worktreesDir);
+				if (worktreesMtimeMs !== null) {
 					for (const entry of readdirSync(worktreesDir)) {
 						const entryDir = join(worktreesDir, entry);
 						const gitdirFile = join(entryDir, "gitdir");
@@ -287,6 +308,6 @@ export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 
 	const frozen = Object.freeze(roots);
 	if (workspaceRootsCache.size >= 128) workspaceRootsCache.clear();
-	workspaceRootsCache.set(cacheKey, frozen);
+	workspaceRootsCache.set(cacheKey, { roots: frozen, worktreesDir, worktreesMtimeMs });
 	return frozen;
 }

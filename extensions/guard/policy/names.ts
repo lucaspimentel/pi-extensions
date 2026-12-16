@@ -53,15 +53,17 @@ export const PROTECTED_NESTED_NAMES: readonly string[] = [
 	".git",
 ];
 
+const CASE_INSENSITIVE_PLATFORM = process.platform === "win32" || process.platform === "darwin";
 const patternRegexCache = new Map<string, RegExp>();
 
 /** Match a filename against a mask pattern: `*` is a wildcard, everything else literal. */
-export function nameMatchesPattern(pattern: string, name: string): boolean {
-	let re = patternRegexCache.get(pattern);
+export function nameMatchesPattern(pattern: string, name: string, caseInsensitive: boolean = CASE_INSENSITIVE_PLATFORM): boolean {
+	const key = `${caseInsensitive ? "i" : "s"}:${pattern}`;
+	let re = patternRegexCache.get(key);
 	if (!re) {
 		const escape = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		re = new RegExp(`^${pattern.split("*").map(escape).join("[^/]*")}$`);
-		patternRegexCache.set(pattern, re);
+		re = new RegExp(`^${pattern.split("*").map(escape).join("[^/]*")}$`, caseInsensitive ? "i" : "");
+		patternRegexCache.set(key, re);
 	}
 	return re.test(name);
 }
@@ -71,7 +73,13 @@ export function isMaskedName(
 	name: string,
 	patterns: readonly string[] = DEFAULT_MASK_PATTERNS,
 	exceptions: readonly string[] = DEFAULT_MASK_EXCEPTIONS,
+	caseInsensitive: boolean = CASE_INSENSITIVE_PLATFORM,
 ): boolean {
-	if (exceptions.includes(name)) return false;
-	return patterns.some((p) => nameMatchesPattern(p, name));
+	if (caseInsensitive) {
+		const lower = name.toLowerCase();
+		if (exceptions.some((e) => e.toLowerCase() === lower)) return false;
+	} else if (exceptions.includes(name)) {
+		return false;
+	}
+	return patterns.some((p) => nameMatchesPattern(p, name, caseInsensitive));
 }

@@ -76,14 +76,16 @@ function tokenSecretMaskReason(tok: string, config: ResolvedGuardConfig): string
 		candidate = tok.slice(eq + 1);
 	}
 	candidate = stripSurroundingQuotes(candidate);
-	if (!candidate || /[`$(){}|&;<>*?[\]]/.test(candidate)) return null;
+	if (!candidate || /[`$(){}|&;<>]/.test(candidate)) return null;
+	// Pure jq bracket filters like `.[0]`, `.[].key`, `.items[]`, `.items[].key` are not file globs.
+	if (candidate.startsWith(".[") || (/^\.[^/]*\[\]/.test(candidate))) return null;
 	const base = candidate.replace(/\\/g, "/").split("/").filter((p) => p.length > 0).pop() ?? candidate;
+	const patterns = [...DEFAULT_MASK_PATTERNS, ...config.secretMasks];
+	const exceptions = [...DEFAULT_MASK_EXCEPTIONS, ...config.secretMaskExceptions];
+	const strippedGlob = base.replace(/[*?]+$/, "");
 	if (
-		isMaskedName(
-			base,
-			[...DEFAULT_MASK_PATTERNS, ...config.secretMasks],
-			[...DEFAULT_MASK_EXCEPTIONS, ...config.secretMaskExceptions],
-		)
+		isMaskedName(base, patterns, exceptions)
+		|| (strippedGlob.length > 0 && strippedGlob !== base && isMaskedName(strippedGlob, patterns, exceptions))
 	) {
 		return `command argument matches secret mask pattern (${base})`;
 	}

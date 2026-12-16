@@ -9,7 +9,7 @@
 // Run: node --test tests/guard-request-access.test.mts
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -763,6 +763,35 @@ test("the one dialog gate serializes concurrent requests: the winner grants once
 		assert.equal(roots.filter((root) => root === external).length, 1, "no double grant");
 		assert.equal(existsSync(projectConfigPath(cwd)), false, "no duplicated write");
 		await shutdownSession(h);
+	});
+});
+
+test("grant-session succeeds without touching or locking guard.json on disk even when config dirs are read-only", posixGrantPaths, async () => {
+	const external = externalDir();
+	writeFileSync(path.join(external, "data.txt"), "granted-read");
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = tempDir("guard-req-access-readonly-dir-");
+		const projectDir = path.dirname(projectConfigPath(cwd));
+		const userDir = path.dirname(userConfigPath(process.env.HOME!));
+		mkdirSync(projectDir, { recursive: true });
+		mkdirSync(userDir, { recursive: true });
+		const ctx = harnessCtx(h, cwd);
+		await startSession(h, ctx);
+		chmodSync(projectDir, 0o555);
+		chmodSync(userDir, 0o555);
+		try {
+			const calls: SelectCall[] = [];
+			scriptSelect(ctx, ["Grant for session"], calls);
+			const result = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
+			assert.equal(result.isError, undefined, "grant-session must succeed without writing or locking disk config");
+			assert.match(resultText(result), /session scope/);
+			assert.ok(effectiveReadRoots(h).includes(external));
+		} finally {
+			chmodSync(projectDir, 0o755);
+			chmodSync(userDir, 0o755);
+			await shutdownSession(h);
+		}
 	});
 });
 

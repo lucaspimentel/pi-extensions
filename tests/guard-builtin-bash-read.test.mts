@@ -437,12 +437,81 @@ test("tool_call fails closed before session_start and under invalid PI_GUARD_INH
 	}
 });
 
-test("write and edit with missing path are denied in readonly", async () => {
-	await withGuardHarness({ sandbox: false }, async ({ setProfile, callTool }) => {
-		await setProfile("readonly");
-		for (const toolName of ["write", "edit"] as const) {
-			const res = await callTool(toolName, { content: "hello" });
-			assert.equal(res?.block, true, `${toolName} without path must be denied in readonly`);
-		}
-	});
+test("write and edit with missing or empty path fail closed in readonly and prompt in work", async () => {
+	for (const sandbox of [false, true]) {
+		await withGuardHarness({ sandbox }, async ({ setProfile, callTool, promptCalls }) => {
+			await setProfile("readonly");
+			for (const toolName of ["write", "edit"] as const) {
+				assert.equal((await callTool(toolName, { content: "hello" }))?.block, true, `${toolName} without path must be denied in readonly`);
+				assert.equal((await callTool(toolName, { path: "", content: "hello" }))?.block, true, `${toolName} with empty path must be denied in readonly`);
+			}
+
+			await setProfile("work");
+			for (const toolName of ["write", "edit"] as const) {
+				for (const input of [{ content: "hello" }, { path: "", content: "hello" }, { path: "   ", content: "hello" }]) {
+					const before = promptCalls();
+					const res = await callTool(toolName, input, ["Deny"]);
+					assert.equal(promptCalls(), before + 1, `${toolName} sandbox=${sandbox} missing/empty path must prompt in work`);
+					assert.equal(res?.block, true);
+				}
+			}
+
+			await setProfile("yolo");
+			for (const toolName of ["write", "edit"] as const) {
+				assert.equal(await callTool(toolName, { content: "hello" }), undefined, `${toolName} without path allowed in yolo`);
+			}
+		});
+	}
+});
+
+test("write and edit on symlinks to protected, secret, or out-of-root targets prompt in work and work [sandbox]", async () => {
+	for (const sandbox of [false, true]) {
+		await withGuardHarness({ sandbox }, async ({ cwd, outsideDir, setProfile, callTool, promptCalls }) => {
+			mkdirSync(join(cwd, ".git", "hooks"), { recursive: true });
+			writeFileSync(join(cwd, ".git", "hooks", "pre-commit"), "#!/bin/sh\n", "utf8");
+			writeFileSync(join(cwd, ".env"), "SECRET=1\n", "utf8");
+			writeFileSync(join(cwd, "AGENTS.md"), "# agents\n", "utf8");
+			writeFileSync(join(outsideDir, "outside-write.txt"), "out\n", "utf8");
+
+			const links = [
+				{ name: "hook-link", target: join(cwd, ".git", "hooks", "pre-commit") },
+				{ name: "env-link.txt", target: join(cwd, ".env") },
+				{ name: "agents-link.md", target: join(cwd, "AGENTS.md") },
+				{ name: "outside-link.txt", target: join(outsideDir, "outside-write.txt") },
+				{ name: "broken-outside-link.txt", target: join(outsideDir, "nonexistent-dir", "new.txt") },
+			];
+			for (const { name, target } of links) {
+				symlinkSync(target, join(cwd, name));
+			}
+
+			await setProfile("work");
+			for (const { name } of links) {
+				for (const toolName of ["write", "edit"] as const) {
+					const before = promptCalls();
+					const res = await callTool(toolName, { path: join(cwd, name), content: "pwned" }, ["Deny"]);
+					assert.equal(promptCalls(), before + 1, `${toolName} sandbox=${sandbox} symlink ${name} must prompt in work`);
+					assert.equal(res?.block, true, `${toolName} sandbox=${sandbox} symlink ${name} must block on Deny`);
+				}
+			}
+		});
+	}
+});
+
+test("globbed secret arguments in bash are hard-denied in work [sandbox] and yolo while jq bracket filters stay allowed", async () => {
+	const secretGlobs = ["cat .env*", "head *.key", "grep foo *.pem", "cat id_rsa?", "cat .env.[a-z]"];
+	const safeJq = ["jq '.items[]' data.json", "jq '.[0]' data.json", "jq -r '.[].key' data.json"];
+	for (const [sandbox, profile] of [[true, "work"], [false, "yolo"]] as const) {
+		await withGuardHarness({ sandbox }, async ({ cwd, setProfile, callTool }) => {
+			writeFileSync(join(cwd, "data.json"), "{\"items\":[{\"key\":\"k\"}]}\n", "utf8");
+			await setProfile(profile);
+			for (const cmd of secretGlobs) {
+				const res = await callTool("bash", { command: cmd });
+				assert.equal(res?.block, true, `${profile} sandbox=${sandbox} must hard-deny '${cmd}'`);
+			}
+			for (const cmd of safeJq) {
+				const res = await callTool("bash", { command: cmd });
+				assert.equal(res, undefined, `${profile} sandbox=${sandbox} must allow '${cmd}'`);
+			}
+		});
+	}
 });
