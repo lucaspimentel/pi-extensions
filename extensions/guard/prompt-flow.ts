@@ -301,35 +301,55 @@ function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
 	return namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd));
 }
 
+/** Generic default approval reasons omitted from the `Why:` footer. */
+const GENERIC_APPROVAL_REASONS = new Set([
+	"requires approval",
+	"bash requires approval",
+	"exec requires approval",
+	"remote-write requires approval",
+	"unallowlisted web_fetch",
+]);
+
 /**
- * The title lines before display formatting: a header, the adapter's summary,
- * and one indented row per effect with its kind, label and checked path (a
- * remote effect adds its exact subject on a continuation row, since no save
- * preview ever shows that subject). Paths are shortened to the cwd or home
- * prefix; subjects stay exact. The row cap counts rendered rows, so a remote
- * effect costs two, and the overflow line reports how many effects are hidden.
+ * The title lines before display formatting: a uniform `Allow <tool>?` header,
+ * a structured body (`Command:`/`Directory:` for single `local-exec`, `Action:`
+ * plus indented effect rows for all other structured calls), and a conditional
+ * `Why:` footer omitted for generic default approval reasons. Paths are
+ * shortened to the cwd or home prefix; subjects stay exact. The row cap counts
+ * rendered rows, so a remote effect costs two, and the overflow line reports
+ * how many effects are hidden.
  */
 function structuredTitleLines(input: StructuredTitleInput): string[] {
 	const { tool, headline, call, cwd } = input;
-	const lines = [`guard: ${tool}: ${headline}`, call.summary];
-	if (summaryNamesEffect(call, cwd)) return lines;
-	const width = call.effects.reduce((max, effect) => Math.max(max, effect.kind.length), 0);
-	let rows = 0;
-	let shown = 0;
-	for (const effect of call.effects) {
-		rows += effect.kind === "remote-write" ? 2 : 1;
-		if (rows > STRUCTURED_ROW_CAP) break;
-		shown++;
-		if (effect.kind === "remote-write") {
-			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label}`, `  ${" ".repeat(width)}  (${effect.subject})`);
-		} else if (effect.kind === "local-exec") {
-			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} (${effect.subject}) in ${displayPath(effect.path, cwd)}`);
-		} else {
-			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} ${displayPath(effect.path, cwd)}`);
-		}
+	if (call.effects.length === 1 && call.effects[0].kind === "local-exec") {
+		const [effect] = call.effects;
+		const lines = [`Allow ${tool}?`, "", "Command:", `  ${effect.subject}`];
+		const dir = displayPath(effect.path, cwd);
+		if (dir !== ".") lines.push(`Directory: ${dir}`);
+		if (!GENERIC_APPROVAL_REASONS.has(headline)) lines.push("", `Why: ${headline}`);
+		return lines;
 	}
-	const hidden = call.effects.length - shown;
-	if (hidden > 0) lines.push(`  ... ${hidden} more effects`);
+	const lines = [`Allow ${tool}?`, "", "Action:", `  ${call.summary}`];
+	if (!summaryNamesEffect(call, cwd)) {
+		const width = call.effects.reduce((max, effect) => Math.max(max, effect.kind.length), 0);
+		let rows = 0;
+		let shown = 0;
+		for (const effect of call.effects) {
+			rows += effect.kind === "remote-write" ? 2 : 1;
+			if (rows > STRUCTURED_ROW_CAP) break;
+			shown++;
+			if (effect.kind === "remote-write") {
+				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label}`, `  ${" ".repeat(width)}  (${effect.subject})`);
+			} else if (effect.kind === "local-exec") {
+				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} (${effect.subject}) in ${displayPath(effect.path, cwd)}`);
+			} else {
+				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} ${displayPath(effect.path, cwd)}`);
+			}
+		}
+		const hidden = call.effects.length - shown;
+		if (hidden > 0) lines.push(`  ... ${hidden} more effects`);
+	}
+	if (!GENERIC_APPROVAL_REASONS.has(headline)) lines.push("", `Why: ${headline}`);
 	return lines;
 }
 
@@ -445,7 +465,7 @@ export function executionPromptTitle(input: {
 			if (failingSub) lines.push("", "Failing step:", `  ${failingStepLine(failingSub)}`);
 		}
 	}
-	if (why !== unavailableReason) lines.push("", `Why: ${why}`);
+	if (why !== unavailableReason && !GENERIC_APPROVAL_REASONS.has(why)) lines.push("", `Why: ${why}`);
 	return lines.join("\n");
 }
 
@@ -940,14 +960,15 @@ export type WriteEditFlowOutcome =
 /** Title for the write/edit approval dialog. */
 export function writeEditPromptTitle(input: { toolName: string; path: string; decision: Decision }): string {
 	const label = input.toolName.toLowerCase() === "edit" ? "Edit" : "Write";
-	return [
+	const why = input.decision.headline ?? input.decision.reason;
+	const lines = [
 		`Allow ${label}?`,
 		"",
 		"Path:",
-		`  ${input.path}`,
-		"",
-		`Why: ${input.decision.reason}`,
-	].join("\n");
+		`  ${displayLine(input.path)}`,
+	];
+	if (!GENERIC_APPROVAL_REASONS.has(why)) lines.push("", displayLine(`Why: ${why}`));
+	return lines.join("\n");
 }
 
 /** Dependencies of runWriteEditPrompt beyond the IO surface. */
@@ -1135,14 +1156,15 @@ export function remoteRulePromptTitle(input: {
 	targetValue: string;
 	decision: Decision;
 }): string {
-	return [
+	const why = input.decision.headline ?? input.decision.reason;
+	const lines = [
 		displayLine(`Allow ${input.toolLabel}?`),
 		"",
 		displayLine(`${input.targetLabel}:`),
 		`  ${displayLine(input.targetValue)}`,
-		"",
-		displayLine(`Why: ${input.decision.reason}`),
-	].join("\n");
+	];
+	if (!GENERIC_APPROVAL_REASONS.has(why)) lines.push("", displayLine(`Why: ${why}`));
+	return lines.join("\n");
 }
 
 /**

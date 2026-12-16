@@ -220,6 +220,7 @@ export function executionIdentity(call: StructuredCall): string {
 export interface StructuredSafety {
 	action: "allow" | "prompt" | "deny";
 	reason: string;
+	headline?: string;
 	/** True when `effects.ts` evaluated the full v2 policy table (including profile/sandbox/rules). */
 	authoritative?: boolean;
 }
@@ -260,7 +261,7 @@ export function structuredEffectSafety(
 		toPolicyEffect(tool, effect),
 		toEffectEvalContext({ ...policy, interactive: true }, ruleOverride),
 	);
-	return { action: d.action, reason: d.reason, authoritative: true };
+	return { action: d.action, reason: d.reason, ...(d.headline !== undefined ? { headline: d.headline } : {}), authoritative: true };
 }
 
 /** Evaluate rules and safety gates for every effect of a structured call. */
@@ -289,8 +290,13 @@ export function decideStructuredCall(
 			throw new Error("invalid structured safety decision");
 		}
 		// Copy rather than return the injected object, so no extra field leaks in.
-		const decided: StructuredDecision = { action: safety.action, reason: safety.reason, headline: safety.reason };
-		if (safety.action === "deny") return decided;
+		const decided: StructuredDecision = { action: safety.action, reason: safety.reason, headline: safety.headline ?? safety.reason };
+		if (safety.action === "deny") {
+			if (denyMatched && safety.reason === ruleOverride?.ruleReason && safety.headline === undefined) {
+				return { action: "deny", reason: safety.reason, headline: "denied by a tool rule" };
+			}
+			return decided;
+		}
 		if (denyMatched) return { action: "deny", reason: `tool rule denies ${effect.subject}`, headline: "denied by a tool rule" };
 		if (safety.action === "prompt") {
 			if (askMatched) {

@@ -18,6 +18,7 @@ import {
 	collectSteering,
 	executionPromptTitle,
 	formatCommandBlock,
+	remoteRulePromptTitle,
 	runExecutionPrompt,
 	runReadGrantPrompt,
 	runRemoteRulePrompt,
@@ -42,6 +43,7 @@ import { explainHostShellCommand as explainHostShellCommandPolicy, type Decision
 import type { PolicyState } from "../extensions/guard/policy/effects.ts";
 import type { GuardCall } from "../extensions/guard/policy/state.ts";
 import { parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, planAllowSave as planAllowSavePolicy, planDenyRules as planDenyRulesPolicy, validateShellAllowSave as validateShellAllowSavePolicy, validateShellSave as validateShellSavePolicy } from "../extensions/guard/policy/save.ts";
+import { promptRecordLines } from "../extensions/guard/prompt-record.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 
 function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj"): ReturnType<typeof mergeConfig> {
@@ -192,7 +194,7 @@ test("the approval prompt renders the command, decision, and each reliable step"
 	assert.ok(title.includes("Full command:\n  echo a && curl https://example.com"), title);
 	assert.ok(title.includes("   [✓] echo a"), title);
 	assert.ok(title.includes(" » [?] curl https://example.com"), title);
-	assert.ok(title.includes("Why: "), title);
+	assert.ok(!title.includes("Why:"), title);
 });
 
 test("the breakdown cursor marks every prompting step, not one attributed step", async () => {
@@ -389,19 +391,29 @@ test("the Why line is dropped exactly when the breakdown line already printed it
 	const multi = titleFor("echo a && echo $(date)");
 	assert.ok(!multi.includes("Why:"), multi);
 	assert.ok(multi.includes("Failing step:\n  echo $(date)"), multi);
-	// A multi-step where a different step lost: the two reasons differ.
-	assert.ok(titleFor("curl https://example.com && echo $(date)").includes("Why: bash requires approval"));
-	// Pwsh: the breakdown sentence is fixed, so the reason is never a duplicate.
-	assert.ok(titleFor("Get-ChildItem -Path /tmp", {}, "pwsh").includes("Why: bash requires approval"));
+	// A multi-step where a different step lost with a generic default reason: Why is omitted.
+	assert.ok(!titleFor("curl https://example.com && echo $(date)").includes("Why:"));
+	// Pwsh with a generic default reason: Why is omitted.
+	assert.ok(!titleFor("Get-ChildItem -Path /tmp", {}, "pwsh").includes("Why:"));
+	// Active expansion / file redirects carry specific reasons, so Why is shown.
+	assert.ok(titleFor("echo hi > /tmp/out.txt").includes("Why: file redirect requires a redirect-aware allow rule"));
 	// A matching ask rule is its own reason, not the parse cause.
 	assert.ok(titleFor("for x in a b; do curl https://example.com; done", { ask: ["bash(for x in a b; do curl https://example.com; done)"] }).includes("Why: matched bash ask rule"));
 	// A nested codemode call keeps its origin suffix, which the breakdown line
-	// never carries, so its reason is not a duplicate either.
+	// never carries, so its reason is neither a duplicate nor generic.
 	const policy = makePolicy();
 	const command = "for x in a b; do curl https://example.com; done";
 	const explanation = explainHostShellCommand(shellCall(command), policy);
 	const nested = executionPromptTitle({ toolName: "bash", command, decision: { action: "prompt", reason: `${explanation.decision.reason} (from codemode script)` }, explanation, shell: "host-bash" });
 	assert.ok(nested.includes("(from codemode script)"), nested);
+	const nestedGeneric = executionPromptTitle({
+		toolName: "bash",
+		command: "curl https://example.com",
+		decision: { action: "prompt", reason: "bash requires approval (from codemode script)" },
+		explanation: explainHostShellCommand(shellCall("curl https://example.com"), policy),
+		shell: "host-bash",
+	});
+	assert.ok(nestedGeneric.includes("Why: bash requires approval (from codemode script)"), nestedGeneric);
 });
 
 test("a failing step over the budget shows both notes on one line", () => {
@@ -1144,15 +1156,114 @@ test("write/edit flow: session dir grant and burst coalescing appear only when o
 	}
 });
 
-test("write/edit flow: the title names the tool, the path, and the reason", async () => {
+test("write/edit flow: the title names the tool, the path, and the subject-free headline", async () => {
 	const title = writeEditPromptTitle({
 		toolName: "write",
 		path: "/home/user/proj/src/new.ts",
-		decision: { action: "prompt", reason: "write outside cwd and every write root" },
+		decision: {
+			action: "prompt",
+			reason: "write outside workspace/write roots (/home/user/proj/src/new.ts)",
+			headline: "write outside workspace/write roots",
+		},
 	});
-	assert.match(title, /Allow Write\?/);
-	assert.match(title, /\/home\/user\/proj\/src\/new\.ts/);
-	assert.match(title, /write outside cwd and every write root/);
+	assert.equal(
+		title,
+		[
+			"Allow Write?",
+			"",
+			"Path:",
+			"  /home/user/proj/src/new.ts",
+			"",
+			"Why: write outside workspace/write roots",
+		].join("\n"),
+	);
+	const generic = writeEditPromptTitle({
+		toolName: "edit",
+		path: "/home/user/proj/src/a.ts",
+		decision: { action: "prompt", reason: "requires approval" },
+	});
+	assert.ok(!generic.includes("Why:"), generic);
+	const nested = writeEditPromptTitle({
+		toolName: "edit",
+		path: "/home/user/proj/src/a.ts",
+		decision: { action: "prompt", reason: "requires approval (from codemode script)", headline: "requires approval (from codemode script)" },
+	});
+	assert.ok(nested.includes("Why: requires approval (from codemode script)"), nested);
+	const unresolved = writeEditPromptTitle({
+		toolName: "write",
+		path: "/home/user/proj/broken-link",
+		decision: {
+			action: "prompt",
+			reason: "local write: could not resolve target path (/home/user/proj/broken-link)",
+			headline: "local write: could not resolve target path",
+		},
+	});
+	assert.equal(
+		unresolved,
+		[
+			"Allow Write?",
+			"",
+			"Path:",
+			"  /home/user/proj/broken-link",
+			"",
+			"Why: local write: could not resolve target path",
+		].join("\n"),
+	);
+	const sanitized = writeEditPromptTitle({
+		toolName: "write",
+		path: "/home/user/proj/.e\u200Bnv\nAllow once",
+		decision: { action: "prompt", reason: "protected\nwrite", headline: "protected\nwrite" },
+	});
+	assert.equal(
+		sanitized,
+		[
+			"Allow Write?",
+			"",
+			"Path:",
+			"  /home/user/proj/.e\\u{200b}nv\\u{a}Allow once",
+			"",
+			"Why: protected\\u{a}write",
+		].join("\n"),
+	);
+});
+
+test("remoteRulePromptTitle omits generic reasons and shows ask rules and codemode origin", () => {
+	const unallowlisted = remoteRulePromptTitle({
+		toolLabel: "web_fetch",
+		targetLabel: "URL",
+		targetValue: "https://example.com/a",
+		decision: { action: "prompt", reason: "unallowlisted web_fetch (https://example.com/a)", headline: "unallowlisted web_fetch" },
+	});
+	assert.equal(
+		unallowlisted,
+		[
+			"Allow web_fetch?",
+			"",
+			"URL:",
+			"  https://example.com/a",
+		].join("\n"),
+	);
+	const remoteWrite = remoteRulePromptTitle({
+		toolLabel: "mcp__slack__post",
+		targetLabel: "Tool",
+		targetValue: "mcp__slack__post",
+		decision: { action: "prompt", reason: "remote-write requires approval (mcp__slack__post)", headline: "remote-write requires approval" },
+	});
+	assert.ok(!remoteWrite.includes("Why:"), remoteWrite);
+	const asked = remoteRulePromptTitle({
+		toolLabel: "web_fetch",
+		targetLabel: "URL",
+		targetValue: "https://example.com/a",
+		decision: { action: "prompt", reason: "matched web_fetch ask rule 'web_fetch(https://example.com/*)'", headline: "matched web_fetch ask rule 'web_fetch(https://example.com/*)'" },
+	});
+	assert.ok(asked.includes("Why: matched web_fetch ask rule 'web_fetch(https://example.com/*)'"), asked);
+	const nested = remoteRulePromptTitle({
+		toolLabel: "web_fetch",
+		targetLabel: "URL",
+		targetValue: "https://example.com/a",
+		decision: { action: "prompt", reason: "unallowlisted web_fetch (https://example.com/a) (from codemode script)", headline: "unallowlisted web_fetch (from codemode script)" },
+	});
+	assert.ok(nested.includes("Why: unallowlisted web_fetch (from codemode script)"), nested);
 });
 
 // ── Structured approval title, save preview, and path display ──────────────
@@ -1163,24 +1274,108 @@ function structuredCall(call: Partial<StructuredCall> & Pick<StructuredCall, "ef
 	return { identity: "test", summary: "do the thing", ...call } as StructuredCall;
 }
 
-test("a structured title renders the headline, the summary, and a row per effect", () => {
+test("a structured title renders Allow <tool>?, Action:, effect rows, and conditional Why:", () => {
 	const call = structuredCall({
 		summary: "copy ./a.txt to ./b.txt and push main to origin",
 		effects: [
 			{ kind: "local-read", path: `${STRUCTURED_CWD}/a.txt`, subject: `copy:read:${STRUCTURED_CWD}/a.txt`, label: "read" },
-			{ kind: "local-write", path: `${STRUCTURED_CWD}/b.txt`, subject: `copy:write:${STRUCTURED_CWD}/b.txt`, label: "write" },
+			{ kind: "local-write-reversible", path: `${STRUCTURED_CWD}/b.txt`, subject: `copy:write:${STRUCTURED_CWD}/b.txt`, label: "write" },
 			{ kind: "remote-write", subject: "push:main:origin:main", label: "push main to origin" },
 		],
 	});
 	assert.equal(
 		structuredPromptTitle({ tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD }),
 		[
-			"guard: test_tool: requires approval",
-			"copy ./a.txt to ./b.txt and push main to origin",
-			"  local-read    read ./a.txt",
-			"  local-write   write ./b.txt",
-			"  remote-write  push main to origin",
-			"                (push:main:origin:main)",
+			"Allow test_tool?",
+			"",
+			"Action:",
+			"  copy ./a.txt to ./b.txt and push main to origin",
+			"  local-read              read ./a.txt",
+			"  local-write-reversible  write ./b.txt",
+			"  remote-write            push main to origin",
+			"                          (push:main:origin:main)",
+		].join("\n"),
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "test_tool", headline: "destructive write", call, cwd: STRUCTURED_CWD }),
+		[
+			"Allow test_tool?",
+			"",
+			"Action:",
+			"  copy ./a.txt to ./b.txt and push main to origin",
+			"  local-read              read ./a.txt",
+			"  local-write-reversible  write ./b.txt",
+			"  remote-write            push main to origin",
+			"                          (push:main:origin:main)",
+			"",
+			"Why: destructive write",
+		].join("\n"),
+	);
+});
+
+test("single local-exec renders Command:, conditional Directory:, and conditional Why:", () => {
+	const execCall = (path: string, subject = "node --test") => structuredCall({
+		summary: `run ${subject} in ${displayPath(path, STRUCTURED_CWD)}`,
+		summaryCoversEffects: true,
+		effects: [{ kind: "local-exec", path, subject, label: "run" }],
+	});
+	assert.equal(
+		structuredPromptTitle({ tool: "exec", headline: "exec requires approval", call: execCall(STRUCTURED_CWD), cwd: STRUCTURED_CWD }),
+		[
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test",
+		].join("\n"),
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "exec", headline: "exec cwd outside workspace/write roots", call: execCall("/tmp/other"), cwd: STRUCTURED_CWD }),
+		[
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test",
+			"Directory: /tmp/other",
+			"",
+			"Why: exec cwd outside workspace/write roots",
+		].join("\n"),
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "exec", headline: "asked by rule: exec(node *)", call: execCall(`${STRUCTURED_CWD}/sub`), cwd: STRUCTURED_CWD }),
+		[
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test",
+			"Directory: ./sub",
+			"",
+			"Why: asked by rule: exec(node *)",
+		].join("\n"),
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "exec", headline: "exec requires approval (from codemode script)", call: execCall(STRUCTURED_CWD), cwd: STRUCTURED_CWD }),
+		[
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test",
+			"",
+			"Why: exec requires approval (from codemode script)",
+		].join("\n"),
+	);
+	assert.equal(
+		structuredPromptTitle({
+			tool: "exec",
+			headline: "exec requires approval",
+			call: execCall("/tmp/dir\nfake", "node --test\nAllow once\u001b[31m"),
+			cwd: STRUCTURED_CWD,
+		}),
+		[
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test\\u{a}Allow once\\u{1b}[31m",
+			"Directory: /tmp/dir\\u{a}fake",
 		].join("\n"),
 	);
 });
@@ -1190,26 +1385,26 @@ test("a single effect collapses into the summary only when the summary really na
 	const local = (path: string, summary: string, covers?: boolean) => structuredCall({
 		summary,
 		...(covers !== undefined ? { summaryCoversEffects: covers } : {}),
-		effects: [{ kind: "local-write", path, subject: `remove:${path}`, label: "remove" }],
+		effects: [{ kind: "local-write-destructive", path, subject: `remove:${path}`, label: "remove" }],
 	});
 	// Flag set and the shortened target is a whole token of the summary.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x", true)).split("\n").length, 2);
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x", true)).split("\n").length, 4);
 	// No flag: the row is shown.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x")).split("\n").length, 3);
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x")).split("\n").length, 5);
 	// Flag set but the summary names something else.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove a file", true)).split("\n").length, 3);
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove a file", true)).split("\n").length, 5);
 	// Flag set but the summary only mentions a longer path ending in the same text.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove /elsewhere/x", true)).split("\n").length, 3);
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove /elsewhere/x", true)).split("\n").length, 5);
 	// Two effects never collapse.
 	const twoEffects = structuredCall({
 		summary: "move ./a to ./b",
 		summaryCoversEffects: true,
 		effects: [
-			{ kind: "local-write", path: `${STRUCTURED_CWD}/a`, subject: "move:source:a", label: "move from" },
-			{ kind: "local-write", path: `${STRUCTURED_CWD}/b`, subject: "move:destination:b", label: "move to" },
+			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/a`, subject: "move:source:a", label: "move from" },
+			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/b`, subject: "move:destination:b", label: "move to" },
 		],
 	});
-	assert.equal(title(twoEffects).split("\n").length, 4);
+	assert.equal(title(twoEffects).split("\n").length, 6);
 	// A remote effect collapses only when the summary carries its exact subject.
 	const remote = (summary: string) => structuredCall({
 		summary,
@@ -1218,40 +1413,40 @@ test("a single effect collapses into the summary only when the summary really na
 	});
 	// A gh summary never carries the normalized subject, so no git or gh remote
 	// effect collapses in practice; the mechanism still requires the exact text.
-	assert.equal(title(remote("comment on comment:datadog/x#1")).split("\n").length, 2);
-	assert.equal(title(remote("comment on comment:datadog/x#10")).split("\n").length, 4);
-	assert.equal(title(remote("comment on datadog/x#1")).split("\n").length, 4);
+	assert.equal(title(remote("comment on comment:datadog/x#1")).split("\n").length, 4);
+	assert.equal(title(remote("comment on comment:datadog/x#10")).split("\n").length, 6);
+	assert.equal(title(remote("comment on datadog/x#1")).split("\n").length, 6);
 	// A raw target never matches inside a longer path.
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a.bak", true)).split("\n").length, 3);
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/ab", true)).split("\n").length, 3);
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a", true)).split("\n").length, 2);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a.bak", true)).split("\n").length, 5);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/ab", true)).split("\n").length, 5);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a", true)).split("\n").length, 4);
 	// A path with spaces still collapses, raw or shortened.
-	assert.equal(title(local("/elsewhere/my dir", "remove /elsewhere/my dir", true)).split("\n").length, 2);
-	assert.equal(title(local(`${STRUCTURED_CWD}/my dir`, "remove ./my dir", true)).split("\n").length, 2);
+	assert.equal(title(local("/elsewhere/my dir", "remove /elsewhere/my dir", true)).split("\n").length, 4);
+	assert.equal(title(local(`${STRUCTURED_CWD}/my dir`, "remove ./my dir", true)).split("\n").length, 4);
 	// A target holding a control character never collapses: the summary would
 	// have to show the escaped text, which is not the target.
 	const escaped = local(`${STRUCTURED_CWD}/a\u001bb`, `remove ./a\u001bb`, true);
-	assert.equal(title(escaped).split("\n").length, 3);
+	assert.equal(title(escaped).split("\n").length, 5);
 });
 
 test("the row cap counts rendered rows and reports an honest effect count", () => {
-	const title = (call: StructuredCall) => structuredPromptTitle({ tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD });
+	const title = (call: StructuredCall, headline = "requires approval") => structuredPromptTitle({ tool: "test_tool", headline, call, cwd: STRUCTURED_CWD });
 	const locals = (count: number) => structuredCall({
-		effects: Array.from({ length: count }, (_, i) => ({ kind: "local-write" as const, path: `${STRUCTURED_CWD}/f${i}`, subject: `stage:${i}`, label: "stage" })),
+		effects: Array.from({ length: count }, (_, i) => ({ kind: "local-write-destructive" as const, path: `${STRUCTURED_CWD}/f${i}`, subject: `stage:${i}`, label: "stage" })),
 	});
 	const eight = title(locals(8)).split("\n");
-	assert.equal(eight.length, 8, "header, summary, five rows, overflow");
-	assert.deepEqual(eight.slice(2, 7).map((line) => line.trim().split(/\s+/)[0]), ["local-write", "local-write", "local-write", "local-write", "local-write"]);
+	assert.equal(eight.length, 10, "header, blank, Action:, summary, five rows, overflow");
+	assert.deepEqual(eight.slice(4, 9).map((line) => line.trim().split(/\s+/)[0]), ["local-write-destructive", "local-write-destructive", "local-write-destructive", "local-write-destructive", "local-write-destructive"]);
 	assert.equal(eight.at(-1), "  ... 3 more effects");
 	assert.equal(title(locals(6)).split("\n").at(-1), "  ... 1 more effects", "always plural");
-	assert.equal(title(locals(STRUCTURED_ROW_CAP)).split("\n").length, STRUCTURED_ROW_CAP + 2, "no overflow line at the cap");
+	assert.equal(title(locals(STRUCTURED_ROW_CAP)).split("\n").length, STRUCTURED_ROW_CAP + 4, "no overflow line at the cap");
 	// A remote effect costs two rows: [local, remote, remote, local] shows three.
 	const mixed = structuredCall({
 		effects: [
-			{ kind: "local-write", path: `${STRUCTURED_CWD}/a`, subject: "a", label: "stage" },
+			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/a`, subject: "a", label: "stage" },
 			{ kind: "remote-write", subject: "r1", label: "push" },
 			{ kind: "remote-write", subject: "r2", label: "push" },
-			{ kind: "local-write", path: `${STRUCTURED_CWD}/b`, subject: "b", label: "stage" },
+			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/b`, subject: "b", label: "stage" },
 		],
 	});
 	assert.equal(title(mixed).split("\n").at(-1), "  ... 1 more effects");
@@ -1263,35 +1458,40 @@ test("the row cap counts rendered rows and reports an honest effect count", () =
 		],
 	});
 	assert.equal(title(remotes).split("\n").at(-1), "  ... 1 more effects");
-	// Every title stays inside the documented line bound.
-	for (const count of [1, 5, 6, 12]) assert.ok(title(locals(count)).split("\n").length <= 8);
+	// Every title stays inside the documented line bound (12 max with Why:), and promptRecordLines caps to 8.
+	for (const count of [1, 5, 6, 12]) {
+		assert.ok(title(locals(count), "destructive write").split("\n").length <= 12);
+		const display = structuredPromptDisplay({ tool: "test_tool", headline: "destructive write", call: locals(count), cwd: STRUCTURED_CWD });
+		assert.ok(promptRecordLines(display).split("\n").length <= 8);
+	}
 });
 
 test("each structured line is windowed to the shared budget", () => {
 	const long = `${STRUCTURED_CWD}/${"d/".repeat(500)}f.txt`;
 	const call = structuredCall({
 		summary: "remove a very long path",
-		effects: [{ kind: "local-write", path: long, subject: `remove:${long}`, label: "remove" }],
+		effects: [{ kind: "local-write-destructive", path: long, subject: `remove:${long}`, label: "remove" }],
 	});
 	const lines = structuredPromptTitle({ tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD }).split("\n");
-	assert.equal(lines.length, 3);
-	assert.ok(lines[2].length <= COMMAND_TRUNCATE_BUDGET, `row is ${lines[2].length} chars`);
-	assert.match(lines[2], /more chars/);
-	assert.match(lines[2], /f\.txt$/);
-	assert.equal(lines[0], "guard: test_tool: requires approval");
-	assert.equal(lines[1], "remove a very long path");
+	assert.equal(lines.length, 5);
+	assert.ok(lines[4].length <= COMMAND_TRUNCATE_BUDGET, `row is ${lines[4].length} chars`);
+	assert.match(lines[4], /more chars/);
+	assert.match(lines[4], /f\.txt$/);
+	assert.equal(lines[0], "Allow test_tool?");
+	assert.equal(lines[2], "Action:");
+	assert.equal(lines[3], "  remove a very long path");
 });
 
 test("control, zero-width, newline, and bidi characters are escaped instead of forging dialog lines", () => {
 	const hostile = `${STRUCTURED_CWD}/a\n  ... 0 more effects\n\u001b[2J\r\u202e\u2028\t\u200b\ufeff\u061c\u00ad\ud800b`;
 	const call = structuredCall({
 		summary: `remove ${hostile}`,
-		effects: [{ kind: "local-write", path: hostile, subject: `remove:${hostile}`, label: "remove\tnow" }],
+		effects: [{ kind: "local-write-destructive", path: hostile, subject: `remove:${hostile}`, label: "remove\tnow" }],
 	});
 	const title = structuredPromptTitle({ tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD });
 	// Line separators are the dialog's own; nothing inside a line may be a control or format char.
 	const lines = title.split("\n");
-	assert.equal(lines.length, 3);
+	assert.equal(lines.length, 5);
 	for (const line of lines) assert.doesNotMatch(line, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uD800-\uDFFF]/u);
 	assert.match(title, /\\u\{a\}/);
 	assert.match(title, /\\u\{1b\}\[2J/);
@@ -1319,12 +1519,12 @@ test("the prompt record keeps the structured title unescaped but shortened", () 
 	const path = `${STRUCTURED_CWD}/a\u001bb`;
 	const call = structuredCall({
 		summary: "remove a file",
-		effects: [{ kind: "local-write", path, subject: `remove:${path}`, label: "remove" }],
+		effects: [{ kind: "local-write-destructive", path, subject: `remove:${path}`, label: "remove" }],
 	});
 	const input = { tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD };
 	assert.match(structuredPromptTitle(input), /\.\/a\\u\{1b\}b/);
 	assert.match(structuredPromptDisplay(input), /\.\/a\u001bb/);
-	assert.equal(structuredPromptDisplay(input).split("\n").length, 3);
+	assert.equal(structuredPromptDisplay(input).split("\n").length, 5);
 });
 
 test("the save preview lists the rule strings and keeps the independence sentence", () => {

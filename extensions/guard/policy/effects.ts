@@ -69,6 +69,7 @@ export interface EffectEvalContext {
 export interface EffectDecision {
 	action: "allow" | "prompt" | "deny";
 	reason: string;
+	headline?: string;
 	nonInteractive?: true;
 }
 
@@ -145,6 +146,7 @@ function finalize(decision: EffectDecision, interactive: boolean): EffectDecisio
 		return {
 			action: "deny",
 			reason: `${decision.reason} (non-interactive session)`,
+			...(decision.headline !== undefined ? { headline: decision.headline } : {}),
 			nonInteractive: true,
 		};
 	}
@@ -209,7 +211,7 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 	// exempted by secretMaskExceptions.
 	if (effect.kind === "secret-read") {
 		if (isPathSecretMasked(effect.path, ctx.config, ctx.cwd)) {
-			return { action: "deny", reason: `secret-read blocked by secret mask (${effect.path})` };
+			return { action: "deny", reason: `secret-read blocked by secret mask (${effect.path})`, headline: "secret-read blocked by secret mask" };
 		}
 		// Exempted via secretMaskExceptions: treat as normal read.
 		return rawEvaluateEffect({ kind: "read", path: effect.path, ruleAction, ruleReason }, ctx);
@@ -217,16 +219,16 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 
 	if (effect.kind === "read") {
 		if (isPathSecretMasked(effect.path, ctx.config, ctx.cwd)) {
-			return { action: "deny", reason: `secret-read blocked by secret mask (${effect.path})` };
+			return { action: "deny", reason: `secret-read blocked by secret mask (${effect.path})`, headline: "secret-read blocked by secret mask" };
 		}
 		if (ruleAction === "deny") return { action: "deny", reason: ruleReason ?? "denied by rule" };
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "read allowed in yolo" };
 		if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
 		if (pathInsideAllowedRoots(effect.path, ctx.cwd, readRoots)) {
 			return { action: "allow", reason: "read inside workspace/read roots" };
 		}
-		return { action: "prompt", reason: `read outside workspace/read roots (${effect.path})` };
+		return { action: "prompt", reason: `read outside workspace/read roots (${effect.path})`, headline: "read outside workspace/read roots" };
 	}
 
 	if (effect.kind === "write-reversible" || effect.kind === "write-destructive") {
@@ -234,17 +236,17 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		if (ctx.profile === "readonly") {
 			return { action: "deny", reason: `${effect.kind} denied in readonly` };
 		}
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: `${effect.kind} allowed in yolo` };
 
 		// work profile (solo or sandbox)
 		const protectedHit = isProtected(effect.path) || isPathSecretMasked(effect.path, ctx.config, ctx.cwd);
 		if (protectedHit) {
-			return { action: "prompt", reason: `protected path write (${effect.path})` };
+			return { action: "prompt", reason: `protected path write (${effect.path})`, headline: "protected path write" };
 		}
 		const inWriteRoots = pathInsideAllowedRoots(effect.path, ctx.cwd, writeRoots);
 		if (!inWriteRoots) {
-			return { action: "prompt", reason: `write outside workspace/write roots (${effect.path})` };
+			return { action: "prompt", reason: `write outside workspace/write roots (${effect.path})`, headline: "write outside workspace/write roots" };
 		}
 		if (ctx.sandbox) {
 			return { action: "allow", reason: `${effect.kind} allowed in sandbox` };
@@ -253,7 +255,7 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 			return { action: "allow", reason: ruleReason ?? "allowed by rule" };
 		}
 		if (effect.kind === "write-destructive") {
-			return { action: "prompt", reason: `destructive write (${effect.path})` };
+			return { action: "prompt", reason: `destructive write (${effect.path})`, headline: "destructive write" };
 		}
 		const inRepo = ctx.inGitRepo ?? probeInGitRepo(ctx.cwd);
 		if (inRepo) {
@@ -262,16 +264,16 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		if (ctx.dirWriteAllowed?.(effect.path)) {
 			return { action: "allow", reason: "reversible write allowed by session directory grant" };
 		}
-		return { action: "prompt", reason: `write in non-git directory (${effect.path})` };
+		return { action: "prompt", reason: `write in non-git directory (${effect.path})`, headline: "write in non-git directory" };
 	}
 
 	if (effect.kind === "remote-read") {
 		if (ruleAction === "deny") return { action: "deny", reason: ruleReason ?? "denied by rule" };
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "remote-read allowed in yolo" };
 		if (effect.unallowlistedWebFetch) {
 			if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
-			return { action: "prompt", reason: `unallowlisted web_fetch (${effect.url ?? effect.tool})` };
+			return { action: "prompt", reason: `unallowlisted web_fetch (${effect.url ?? effect.tool})`, headline: "unallowlisted web_fetch" };
 		}
 		return { action: "allow", reason: `remote-read allowed (${effect.tool})` };
 	}
@@ -279,10 +281,10 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 	if (effect.kind === "remote-write") {
 		if (ruleAction === "deny") return { action: "deny", reason: ruleReason ?? "denied by rule" };
 		if (ctx.profile === "readonly") return { action: "deny", reason: `remote-write denied in readonly (${effect.tool})` };
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "remote-write allowed in yolo" };
 		if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
-		return { action: "prompt", reason: `remote-write requires approval (${effect.tool})` };
+		return { action: "prompt", reason: `remote-write requires approval (${effect.tool})`, headline: "remote-write requires approval" };
 	}
 
 	if (effect.kind === "bash") {
@@ -290,7 +292,7 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 			return { action: "deny", reason: "bash argument matches secret mask" };
 		}
 		if (ruleAction === "deny") return { action: "deny", reason: ruleReason ?? "denied by rule" };
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (effect.readOnlyTier) {
 			return { action: "allow", reason: "bash read-only tier" };
 		}
@@ -317,16 +319,16 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		if (execRule?.action === "deny") return { action: "deny", reason: execRule.reason };
 		if (ruleAction === "deny") return { action: "deny", reason: ruleReason ?? "denied by rule" };
 		if (ctx.profile === "readonly") return { action: "deny", reason: "exec denied in readonly" };
-		if (execRule?.action === "ask") return { action: "prompt", reason: execRule.reason };
-		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
+		if (execRule?.action === "ask") return { action: "prompt", reason: execRule.reason, headline: execRule.reason };
+		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "exec allowed in yolo" };
 		if (effect.cwd !== undefined && !pathInsideAllowedRoots(effect.cwd, ctx.cwd, writeRoots)) {
-			return { action: "prompt", reason: `exec cwd outside workspace/write roots (${effect.cwd})` };
+			return { action: "prompt", reason: `exec cwd outside workspace/write roots (${effect.cwd})`, headline: "exec cwd outside workspace/write roots" };
 		}
 		if (execRule?.action === "allow") return { action: "allow", reason: execRule.reason };
 		if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
 		if (ctx.sandbox) return { action: "allow", reason: "exec allowed in sandbox" };
-		return { action: "prompt", reason: `exec requires approval (${effect.commandLine})` };
+		return { action: "prompt", reason: `exec requires approval (${effect.commandLine})`, headline: "exec requires approval" };
 	}
 
 	// meta

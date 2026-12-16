@@ -463,11 +463,17 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		answers.push("Allow once");
 		assert.equal(await call({ source: join(cwd, "a"), destination: join(cwd, "b") }), undefined);
 		const title = titles[0];
-		assert.match(title.split("\n")[0], /^guard: test_copy: destructive write /);
-		assert.equal(title.split("\n")[1], `copy ${join(cwd, "a")} to ${join(cwd, "b")}`);
 		const lines = title.split("\n");
-		assert.ok(lines.some((l) => l.trim() === `local-read               read .${sep}a`), title);
-		assert.ok(lines.includes(`  local-write-destructive  write .${sep}b`), title);
+		assert.deepEqual(lines, [
+			"Allow test_copy?",
+			"",
+			"Action:",
+			`  copy ${join(cwd, "a")} to ${join(cwd, "b")}`,
+			`  local-read               read .${sep}a`,
+			`  local-write-destructive  write .${sep}b`,
+			"",
+			"Why: destructive write",
+		]);
 		assert.doesNotMatch(title, /Effects:/);
 		assert.doesNotMatch(title, /[{}]/);
 		const record = entries.at(-1);
@@ -531,9 +537,39 @@ test("a record is written for a deny and a headless refusal with the title that 
 		assert.equal(denied.block, true);
 		assert.match(denied.reason, /tool rule denies/);
 		assert.equal(entries.at(-1).outcome, "deny");
-		assert.match(entries.at(-1).display.split("\n")[0], /^guard: test_copy: tool rule denies /);
+		assert.equal(entries.at(-1).display.split("\n")[0], "Allow test_copy?");
+		assert.match(entries.at(-1).display, /Why: denied by a tool rule/);
 		assert.match(entries.at(-1).reason, /tool rule denies/);
 	});
+});
+
+test("nested codemode structured prompts show (from codemode script) in Why: even for generic decisions", async () => {
+	const execLikeAdapter = (input: any, cwd: string) => ({
+		identity: JSON.stringify(input),
+		summary: `run ${input.command} in .`,
+		summaryCoversEffects: true,
+		effects: [{ kind: "local-exec" as const, path: cwd, subject: input.command, label: "run" }],
+	});
+	await harness(async ({ api, ctx, entries, executed }) => {
+		const titles: string[] = [];
+		ctx.ui.select = async (title: string) => { titles.push(title); return "Allow once"; };
+		await executeStructured(api, "exec", "parent/1", { command: "node --test" }, ctx, undefined, async (snapshot) => {
+			executed.push(snapshot);
+		});
+		assert.equal(executed.length, 1);
+		assert.deepEqual(titles[0].split("\n"), [
+			"Allow exec?",
+			"",
+			"Command:",
+			"  node --test",
+			"",
+			"Why: exec requires approval (from codemode script)",
+		]);
+		const record = entries.at(-1);
+		assert.equal(record.outcome, "allow-once");
+		assert.equal(record.fromCodemode, true);
+		assert.equal(record.reason, "exec requires approval (node --test)");
+	}, execLikeAdapter, undefined, "exec");
 });
 
 test("a structured call with no summary fails closed before any dialog", async () => {

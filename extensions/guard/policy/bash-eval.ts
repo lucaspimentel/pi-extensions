@@ -29,6 +29,7 @@ export type DecisionAction = "allow" | "prompt" | "deny";
 export interface Decision {
 	action: DecisionAction;
 	reason: string;
+	headline?: string;
 	nonInteractive?: true;
 	provenance?: "explicit-ask" | "fallback";
 	matchedRule?: string;

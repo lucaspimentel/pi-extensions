@@ -46,8 +46,12 @@ import { makeIsProtectedPath } from "../extensions/guard/policy/protected.ts";
 import { readGrantSuggestion } from "../extensions/guard/policy/read-grants.ts";
 import { mcpPrefillRule, parseTopLevelRule, webFetchAllowPrefill } from "../extensions/guard/policy/rules.ts";
 
+function normSlash(p: string): string {
+	return p.replace(/\\/g, "/");
+}
+
 function makeTempDir(prefix: string): string {
-	return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+	return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 function makeCtx(overrides: Partial<EffectEvalContext> = {}): EffectEvalContext {
@@ -254,6 +258,84 @@ test("exec rules (deny > ask > allow) evaluate via evaluateEffect", () => {
 	assert.equal(evaluateEffect({ kind: "exec", commandLine: "node --test a.test.mts" }, makeCtx({ cwd, profile: "readonly", config: cfg })).action, "deny");
 });
 
+test("evaluateEffect populates subject-free headline while keeping full subject in reason", () => {
+	const cwd = "/tmp/ws";
+	const cases: Array<{ name: string; effect: PolicyEffect; ctx?: Partial<EffectEvalContext>; expectedHeadline: string; subjectFragment: string }> = [
+		{
+			name: "secret-read mask deny",
+			effect: { kind: "secret-read", path: `${cwd}/.env` },
+			expectedHeadline: "secret-read blocked by secret mask",
+			subjectFragment: `${cwd}/.env`,
+		},
+		{
+			name: "read out of roots",
+			effect: { kind: "read", path: "/tmp/other/a.ts" },
+			expectedHeadline: "read outside workspace/read roots",
+			subjectFragment: "/tmp/other/a.ts",
+		},
+		{
+			name: "protected path write",
+			effect: { kind: "write-destructive", path: `${cwd}/.git/config` },
+			expectedHeadline: "protected path write",
+			subjectFragment: `${cwd}/.git/config`,
+		},
+		{
+			name: "write out of roots",
+			effect: { kind: "write-reversible", path: "/tmp/other/a.ts" },
+			expectedHeadline: "write outside workspace/write roots",
+			subjectFragment: "/tmp/other/a.ts",
+		},
+		{
+			name: "destructive write",
+			effect: { kind: "write-destructive", path: `${cwd}/src/a.ts` },
+			expectedHeadline: "destructive write",
+			subjectFragment: `${cwd}/src/a.ts`,
+		},
+		{
+			name: "write in non-git directory",
+			effect: { kind: "write-reversible", path: `${cwd}/src/a.ts` },
+			ctx: { inGitRepo: false },
+			expectedHeadline: "write in non-git directory",
+			subjectFragment: `${cwd}/src/a.ts`,
+		},
+		{
+			name: "unallowlisted web_fetch",
+			effect: { kind: "remote-read", tool: "web_fetch", url: "https://example.com/x", unallowlistedWebFetch: true },
+			expectedHeadline: "unallowlisted web_fetch",
+			subjectFragment: "https://example.com/x",
+		},
+		{
+			name: "remote-write default prompt",
+			effect: { kind: "remote-write", tool: "gh_write" },
+			expectedHeadline: "remote-write requires approval",
+			subjectFragment: "gh_write",
+		},
+		{
+			name: "exec cwd out of roots",
+			effect: { kind: "exec", commandLine: "node -v", cwd: "/tmp/other" },
+			expectedHeadline: "exec cwd outside workspace/write roots",
+			subjectFragment: "/tmp/other",
+		},
+		{
+			name: "exec default prompt",
+			effect: { kind: "exec", commandLine: "node --test" },
+			expectedHeadline: "exec requires approval",
+			subjectFragment: "node --test",
+		},
+	];
+	for (const c of cases) {
+		const res = evaluateEffect(c.effect, makeCtx({ cwd, ...c.ctx }));
+		assert.equal(res.headline, c.expectedHeadline, c.name);
+		assert.ok(res.reason.includes(c.subjectFragment), `${c.name}: reason should retain subject (${res.reason})`);
+		assert.equal(res.headline.includes(c.subjectFragment), false, `${c.name}: headline must be subject-free (${res.headline})`);
+	}
+	// Non-interactive collapse preserves headline.
+	const collapsed = evaluateEffect({ kind: "exec", commandLine: "node --test" }, makeCtx({ cwd, interactive: false }));
+	assert.equal(collapsed.action, "deny");
+	assert.equal(collapsed.headline, "exec requires approval");
+	assert.equal(collapsed.nonInteractive, true);
+});
+
 test("parseTopLevelRule rejects legacy prefixes and accepts canonical lowercase + exec", () => {
 	for (const legacy of ["HostBash(ls)", "Bash(ls)", "Pwsh(ls)", "WebFetch(https://a.com)", "Mcp(foo)"]) {
 		const res = parseTopLevelRule(legacy);
@@ -288,12 +370,12 @@ test("discoverWorkspaceRoots finds sibling git worktrees without spawning and pr
 		assert.equal(inGitRepo(base), false);
 
 		const rootsFromMain = discoverWorkspaceRoots(mainRepo);
-		assert.ok(rootsFromMain.includes(mainRepo));
-		assert.ok(rootsFromMain.includes(wt1));
+		assert.ok(rootsFromMain.includes(normSlash(mainRepo)));
+		assert.ok(rootsFromMain.includes(normSlash(wt1)));
 
 		const rootsFromWt = discoverWorkspaceRoots(wt1);
-		assert.ok(rootsFromWt.includes(mainRepo));
-		assert.ok(rootsFromWt.includes(wt1));
+		assert.ok(rootsFromWt.includes(normSlash(mainRepo)));
+		assert.ok(rootsFromWt.includes(normSlash(wt1)));
 
 		// Protected paths in sibling worktrees are caught.
 		const cfg = mergeConfig({}, {}, mainRepo);
@@ -512,9 +594,9 @@ test("discoverWorkspaceRoots rejects malicious gitdir (/.git) and non-existent w
 		clearWorkspaceRootsCache();
 		const roots = discoverWorkspaceRoots(mainRepo);
 		assert.equal(roots.includes("/"), false);
-		assert.equal(roots.includes(join(base, "does-not-exist")), false);
-		assert.equal(roots.includes(base), false);
-		assert.ok(roots.includes(mainRepo));
+		assert.equal(roots.includes(normSlash(join(base, "does-not-exist"))), false);
+		assert.equal(roots.includes(normSlash(base)), false);
+		assert.ok(roots.includes(normSlash(mainRepo)));
 	} finally {
 		clearWorkspaceRootsCache();
 		rmSync(base, { recursive: true, force: true });
@@ -776,7 +858,7 @@ test("discoverWorkspaceRoots invalidates cache automatically when linked worktre
 		assert.equal(before.includes(wtDir.replace(/\\/g, "/")), false);
 
 		execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtDir], { cwd: mainDir });
-		const realWt = realpathSync(wtDir).replace(/\\/g, "/");
+		const realWt = normSlash(realpathSync.native(wtDir));
 		const afterAdd = discoverWorkspaceRoots(mainDir);
 		assert.ok(afterAdd.includes(realWt), `expected newly added worktree ${realWt} in ${JSON.stringify(afterAdd)} without clearing cache`);
 

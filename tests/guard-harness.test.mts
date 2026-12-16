@@ -1135,7 +1135,8 @@ test("session allow is scoped to the granting workspace and its descendants; ano
 		await h.handlers.session_tree[0]({}, ctx);
 		const sibling = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [], { selector: (component: any) => component.handleInput("\x1b") });
 		await assert.rejects(execBash(h, "touch guard-scope-probe", ctx), /denied/);
-		assert.match(sibling[0].text, /Why: /, "the sibling command prompts: the origin grant is dormant here");
+		assert.match(sibling[0].text, /Allow Bash\?/, "the sibling command prompts: the origin grant is dormant here");
+		assert.match(sibling[0].text, /touch guard-scope-probe/, "the sibling prompt shows the command");
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
 		const list = h.notifications.join("\n");

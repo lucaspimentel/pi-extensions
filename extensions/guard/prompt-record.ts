@@ -129,7 +129,7 @@ export function promptRecordText(text: string): string {
  */
 export const PROMPT_RECORD_SUBJECT_LIMIT = 4000;
 
-/** Line bound for a structured `display`: header, summary, row cap, and overflow. */
+/** Line bound for a structured `display` in `guard-prompt-v2` records (full `effects` and `reason` remain in their own fields). */
 export const PROMPT_RECORD_DISPLAY_LINES = STRUCTURED_ROW_CAP + 3;
 
 /**

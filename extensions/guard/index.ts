@@ -42,7 +42,13 @@ function originSuffix(nested: boolean): string {
 }
 
 function withCodemodeOrigin(decision: Decision, nested: boolean): Decision {
-	return nested ? { ...decision, reason: `${decision.reason}${originSuffix(nested)}` } : decision;
+	if (!nested) return decision;
+	const suffix = originSuffix(nested);
+	return {
+		...decision,
+		reason: `${decision.reason}${suffix}`,
+		...(decision.headline !== undefined ? { headline: `${decision.headline}${suffix}` } : {}),
+	};
 }
 
 function callIsNested(toolCallId?: string, parentToolCallId?: string): boolean {
@@ -493,7 +499,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					if (policy.profile === "readonly" || policy.profile === "yolo") return lexicalDecision;
 					return lexicalDecision.action === "deny"
 						? lexicalDecision
-						: { action: "prompt", reason: `local write: could not resolve target path (${call.path})` };
+						: { action: "prompt", reason: `local write: could not resolve target path (${call.path})`, headline: "local write: could not resolve target path" };
 				}
 				if (realPath === resolvedPath) return lexicalDecision;
 				const realDecision = evaluateEffect({ kind: "write-reversible", path: realPath }, evalCtx);
@@ -740,7 +746,12 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const policy = policyFor(ctx);
 			const decision = evaluate(policy);
 			const nested = callIsNested(toolCallId);
-			const titleInput = { tool, headline: decision.headline, call: original, cwd };
+			const titleInput = {
+				tool,
+				headline: nested ? `${decision.headline}${originSuffix(nested)}` : decision.headline,
+				call: original,
+				cwd,
+			};
 			const base = (): PromptRecordBase => ({
 				tool,
 				class: "structured",

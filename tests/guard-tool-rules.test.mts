@@ -288,9 +288,12 @@ test("structured decisions keep the subject in the reason and drop it from the h
 	assert.deepEqual(decideStructuredCall("copy", call, mergeConfig({}, {}, "/work"), safe), { action: "prompt", reason: "structured tool requires approval: write:b", headline: "requires approval" });
 	assert.deepEqual(decideStructuredCall("copy", call, asked, safe), { action: "prompt", reason: "tool rule asks for read:a", headline: "a tool rule asks for approval" });
 	assert.deepEqual(decideStructuredCall("copy", call, denied, safe), { action: "deny", reason: "tool rule denies read:a", headline: "denied by a tool rule" });
-	// A safety reason is the explanation, so it is the headline verbatim.
+	// A safety reason is the explanation, so it is the headline verbatim when headline is omitted.
 	const safety = decideStructuredCall("copy", call, allowed, () => ({ action: "prompt", reason: "protected path .git/config" }));
 	assert.deepEqual(safety, { action: "prompt", reason: "protected path .git/config", headline: "protected path .git/config" });
+	// When safety supplies a subject-free headline, decideStructuredCall forwards it.
+	const safetyWithHeadline = decideStructuredCall("copy", call, allowed, () => ({ action: "prompt", reason: "protected path write (/work/.git/config)", headline: "protected path write" }));
+	assert.deepEqual(safetyWithHeadline, { action: "prompt", reason: "protected path write (/work/.git/config)", headline: "protected path write" });
 	const invalid = mergeConfig({ allow: "bad" } as any, {}, "/work");
 	assert.equal(invalid.toolRulesInvalid, true);
 	assert.deepEqual(decideStructuredCall("copy", call, invalid, safe), { action: "deny", reason: "invalid rule configuration", headline: "invalid rule configuration" });
