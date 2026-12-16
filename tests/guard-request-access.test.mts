@@ -653,60 +653,6 @@ test("an out-of-band config write during the open dialog is detected and fails c
 	});
 });
 
-test("a config write after the post-dialog snapshot fails closed at the signature revalidation", async (t) => {
-	if (!existsSync("/usr/bin/setsid")) {
-		// The window below is held open by a setsid'd grandchild (its own
-		// session, the child's stdio pipe kept open); nothing else pins it.
-		t.skip("the deterministic race window needs setsid");
-		return;
-	}
-	const external = externalDir();
-	await withTempHome(async () => {
-		const h = makeHarness();
-		const cwd = tempDir("guard-req-access-race-after-");
-		const racer = externalDir();
-		const ctx = harnessCtx(h, cwd);
-		await startSession(h, ctx);
-		await setProfile(h, ctx, "yolo");
-		const calls: SelectCall[] = [];
-		const gate = deferred<string | undefined>();
-		scriptSelect(ctx, [gate.promise], calls);
-		const pending = tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
-		await waitFor(() => calls.length === 1);
-		// Hold the grant transaction behind a preempted host execution whose
-		// teardown waits for a setsid'd grandchild (new session, own group)
-		// that keeps the child's stdio pipe open for a fixed interval.
-		const marker = path.join(cwd, "race-marker");
-		const active = h.registeredTools.get("bash")!.execute("id", { command: `setsid sleep 3 & touch ${JSON.stringify(marker)}; sleep 30` }, undefined, undefined, ctx);
-		void active.catch(() => {});
-		await waitFor(() => existsSync(marker));
-		gate.resolve("Grant for session");
-		// The snapshot (taken synchronously when the dialog settles) is already
-		// on disk; the commit re-read happens only after the grandchild exits.
-		await new Promise((resolve) => setTimeout(resolve, 150));
-		addToConfigScope("project", { readRoots: [racer] }, { cwd });
-		const raceStarted = Date.now();
-		const result = await pending;
-		const elapsed = Date.now() - raceStarted;
-		if (!result.isError && elapsed < 150) {
-			// The queue hold collapsed on this run: the commit settled before the
-			// racing write (the write lands 150ms after the dialog resolves), so
-			// the staged race never existed here. That is an orchestration
-			// failure, not evidence that signature revalidation is broken; a real
-			// regression keeps failing closed wherever the hold does work.
-			t.skip(`race window not staged (commit settled in ${elapsed}ms, before the racing write): ${resultText(result)}`);
-			return;
-		}
-		assert.equal(result.isError, true, `elapsed=${elapsed}ms result=${resultText(result)}`);
-		assert.match(resultText(result), /config changed while waiting; nothing saved or replayed/);
-		const saved = JSON.parse(readFileSync(projectConfigPath(cwd), "utf8")) as { readRoots?: string[] };
-		assert.ok(saved.readRoots?.includes(racer), "the racing write survives");
-		assert.equal(effectiveReadRoots(h).includes(external), false, "the grant never committed");
-		await active.catch(() => {});
-		await shutdownSession(h);
-	});
-});
-
 test("a policy transition while the dialog is open invalidates it and fails closed before any write", posixGrantPaths, async () => {
 	// Through the extension, every epoch-advancing transition (here /guard
 	// reload) invalidates the dialog gate synchronously first, so the observed

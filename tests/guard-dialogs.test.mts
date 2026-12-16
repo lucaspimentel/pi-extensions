@@ -1176,11 +1176,12 @@ test("a policy transition and shutdown restore the spinner when they settle an o
 });
 
 test("stale and queued requests produce no visibility changes; queued cancellation never restores under an open selector", async () => {
+	// Grantable fixture must live under the real home, never /tmp (reserved for read grants on Linux).
+	const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), ".guard-dialogs-ext-")));
+	tempDirs.push(ext);
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-spinner-queue-");
-		const ext = path.join(os.homedir(), "ext");
-		fs.mkdirSync(ext, { recursive: true });
 		writeAskRule(cwd, "echo asked");
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
@@ -1495,11 +1496,12 @@ test("ctrl+] hides the approval overlay while the decision stays pending", async
 });
 
 test("aborting the call while the approval overlay is hidden still cleans up", async () => {
+	// Grantable fixture must live under the real home, never /tmp (reserved for read grants on Linux).
+	const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), ".guard-dialogs-ext-")));
+	tempDirs.push(ext);
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-overlay-abort-");
-		const ext = path.join(os.homedir(), "ext");
-		fs.mkdirSync(ext, { recursive: true });
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const log: string[] = [];
