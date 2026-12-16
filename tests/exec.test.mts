@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
@@ -345,7 +345,7 @@ test("Guard STRUCTURED_ADAPTERS enforces readonly, work solo/sandbox, yolo, out-
 		assert.equal(soloOk.content[0].text, "ok\n");
 
 		// 3. work (solo): save allow rule persists to project config and auto-allows subsequent calls
-		answers.push("Save allow (project)", "Confirm");
+		answers.push("Save allow (project)");
 		const savedRes = await tool.execute("tc-save", { command: "git", args: ["status"] }, undefined, undefined, ctx);
 		assert.equal(savedRes.content[0].text, "ok\n");
 		const cfg = JSON.parse(readFileSync(projectConfigPath(cwd), "utf8"));
@@ -366,12 +366,13 @@ test("Guard STRUCTURED_ADAPTERS enforces readonly, work solo/sandbox, yolo, out-
 			rmSync(outside, { recursive: true, force: true });
 		}
 
-		// 5. work (solo): save deny rule blocks
-		answers.push("Save deny (project)", "Confirm");
+		// 5. work (solo): Deny (steer) blocks, and configured deny rule blocks
+		answers.push("Deny (steer)");
 		await assert.rejects(
 			() => tool.execute("tc-deny-save", { command: "cargo", args: ["build"] }, undefined, undefined, ctx),
-			/structured deny rule saved/,
+			/structured call denied/,
 		);
+		writeFileSync(projectConfigPath(cwd), JSON.stringify({ allow: ["exec(git status)"], deny: ["exec(cargo build)"] }));
 		await assert.rejects(
 			() => tool.execute("tc-deny-hit", { command: "cargo", args: ["build"] }, undefined, undefined, ctx),
 			/denied by rule/,

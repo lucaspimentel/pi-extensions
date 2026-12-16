@@ -101,7 +101,7 @@ import {
 import { DialogCancelledError } from "./dialogs.ts";
 
 const HIDE_KEY = "ctrl+]";
-const HINT_LABEL = `${HIDE_KEY} hide/show`;
+const HINT_LABEL = `1-9 quick-select \u00b7 ${HIDE_KEY} hide/show`;
 
 /** Structural subset of the host theme used by guard's overlay stages. */
 export interface GuardAskTheme {
@@ -140,7 +140,7 @@ export function dialogBlockedStatus(title: string): GuardBlockedStatus {
  * and Pi's overlay mode) and is what gates the inline-first presentation;
  * `onTerminalInput` is what the overlay's raw hide/show toggle needs. */
 export interface GuardAskUI {
-	select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined>;
+	select(title: string, options: string[], opts?: { signal?: AbortSignal; blockedKind?: "permission" | "question" | "auth" }): Promise<string | undefined>;
 	custom<T>(
 		factory: (
 			tui: TUI,
@@ -506,7 +506,7 @@ function buildSelectorStage(
 	options: string[],
 	stage: { settle(value: string | undefined): void; rowsFor(): number; presentation: GuardStagePresentation },
 ): Component & { dispose(): void; invalidate(): void } {
-	const { matchesKey, ExtensionSelectorComponent } = deps;
+	const { matchesKey, isKeyRelease, isKeyRepeat, ExtensionSelectorComponent } = deps;
 	// Resolved live from the presentation and the current mode: a host that
 	// swaps its renderer must not keep advertising keys the new one swallows.
 	const pageKeys = (): GuardPageKeys => guardPageKeys(stage.presentation, tui.mode);
@@ -643,6 +643,13 @@ function buildSelectorStage(
 				detailOffset = Math.max(0, detailOffset + pageLines);
 				return;
 			}
+			if (/^[1-9]$/.test(data) && !isKeyRelease(data) && !isKeyRepeat(data)) {
+				const idx = Number(data) - 1;
+				if (idx < options.length) {
+					stage.settle(options[idx]);
+					return;
+				}
+			}
 			selector.handleInput(data);
 		},
 		dispose: (): void => {
@@ -666,16 +673,13 @@ function buildSelectorStage(
  * back to the plain signal-aware `ui.select` before anything is mounted.
  */
 export function createGuardAskSelect(deps: GuardAskOverlayDeps) {
-	const { isKeyRelease, isKeyRepeat } = deps;
-	void isKeyRelease;
-	void isKeyRepeat;
 	return function guardAskSelect(ui: GuardAskUI, title: string, options: string[], signal: AbortSignal): Promise<string | undefined> {
 		return runDialogStage<string | undefined>(ui, signal, {
 			build: (ctx) => buildSelectorStage(deps, ctx.tui, ctx.theme, title, options, ctx),
 			blocked: dialogBlockedStatus(title),
 			// Missing renderer capability: signal-aware native selector (the
 			// pre-existing fallback; never retried after a failure).
-			fallbackWhenUnusable: (fallbackUi, fallbackSignal) => fallbackUi.select(title, options, { signal: fallbackSignal }),
+			fallbackWhenUnusable: (fallbackUi, fallbackSignal) => fallbackUi.select(title, options, { signal: fallbackSignal, blockedKind: "permission" }),
 		});
 	};
 }

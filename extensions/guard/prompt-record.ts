@@ -285,3 +285,106 @@ export function writePromptRecord(build: () => PromptRecord, appendEntry: (custo
 		return false;
 	}
 }
+
+export interface PromptSummaryGroup {
+	tool: string;
+	outcome: PromptOutcome;
+	count: number;
+	subjects: string[];
+	reasons: string[];
+}
+
+export interface PromptSummary {
+	total: number;
+	byOutcome: Partial<Record<PromptOutcome, number>>;
+	byTool: Record<string, number>;
+	groups: PromptSummaryGroup[];
+	totalDialogMs: number;
+}
+
+/** Extract valid `guard-prompt-v2` records from session branch entries. */
+export function extractPromptRecords(entries: readonly unknown[]): PromptRecord[] {
+	const out: PromptRecord[] = [];
+	for (const entry of entries) {
+		if (typeof entry !== "object" || entry === null) continue;
+		const rec = entry as { type?: unknown; customType?: unknown; data?: unknown };
+		if (rec.type !== undefined && rec.type !== "custom") continue;
+		if (rec.customType !== GUARD_PROMPT_CUSTOM_TYPE) continue;
+		if (typeof rec.data !== "object" || rec.data === null) continue;
+		const data = rec.data as Partial<PromptRecord>;
+		if (typeof data.tool !== "string" || typeof data.outcome !== "string") continue;
+		out.push({
+			...(data as PromptRecord),
+			subjects: Array.isArray(data.subjects) ? data.subjects : [],
+		});
+	}
+	return out;
+}
+
+/** Aggregate prompt records by outcome, tool, and (tool, outcome) group. */
+export function summarizePromptRecords(records: readonly PromptRecord[]): PromptSummary {
+	const byOutcome: Partial<Record<PromptOutcome, number>> = {};
+	const byTool: Record<string, number> = {};
+	const groupMap = new Map<string, PromptSummaryGroup>();
+	let totalDialogMs = 0;
+
+	for (const record of records) {
+		byOutcome[record.outcome] = (byOutcome[record.outcome] ?? 0) + 1;
+		byTool[record.tool] = (byTool[record.tool] ?? 0) + 1;
+		if (typeof record.dialogMs === "number" && Number.isFinite(record.dialogMs)) {
+			totalDialogMs += Math.max(0, record.dialogMs);
+		}
+		const key = `${record.tool}\0${record.outcome}`;
+		let group = groupMap.get(key);
+		if (!group) {
+			group = { tool: record.tool, outcome: record.outcome, count: 0, subjects: [], reasons: [] };
+			groupMap.set(key, group);
+		}
+		group.count++;
+		if (Array.isArray(record.subjects)) {
+			for (const subject of record.subjects) {
+				if (typeof subject === "string" && subject && !group.subjects.includes(subject)) group.subjects.push(subject);
+			}
+		}
+		if (record.reason && !group.reasons.includes(record.reason)) group.reasons.push(record.reason);
+	}
+
+	const groups = [...groupMap.values()].sort((a, b) => (
+		b.count - a.count || a.tool.localeCompare(b.tool) || a.outcome.localeCompare(b.outcome)
+	));
+
+	return {
+		total: records.length,
+		byOutcome,
+		byTool,
+		groups,
+		totalDialogMs,
+	};
+}
+
+/** Format a PromptSummary into a human-readable multi-line report. */
+export function formatPromptSummary(summary: PromptSummary): string {
+	if (summary.total === 0) return "guard: no prompt records in this session.";
+	const outcomes = Object.entries(summary.byOutcome)
+		.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0) || a[0].localeCompare(b[0]))
+		.map(([k, v]) => `${k}=${v}`)
+		.join(", ");
+	const tools = Object.entries(summary.byTool)
+		.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+		.map(([k, v]) => `${k}=${v}`)
+		.join(", ");
+	const lines = [
+		`guard: ${summary.total} prompt record(s) (${summary.totalDialogMs}ms total dialog time)`,
+		`outcomes: ${outcomes}`,
+		`tools: ${tools}`,
+	];
+	for (const group of summary.groups.slice(0, 10)) {
+		const sample = group.subjects[0] ?? group.reasons[0] ?? "";
+		const suffix = sample ? `: ${promptRecordText(sample)}` : "";
+		lines.push(`  ${group.tool} [${group.outcome}] x${group.count}${suffix}`);
+	}
+	if (summary.groups.length > 10) {
+		lines.push(`  ... ${summary.groups.length - 10} more group(s)`);
+	}
+	return lines.join("\n");
+}

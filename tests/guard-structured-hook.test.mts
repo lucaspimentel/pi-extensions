@@ -158,12 +158,10 @@ test("config changes during approval refuse the call", async () => {
 
 test("concurrent configuration edit cancels a reviewed save", async () => {
 	await harness(async ({ call, ctx, cwd }) => {
-		let stage = 0;
 		ctx.ui.select = async () => {
-			if (stage++ === 0) return "Save deny (project)";
 			mkdirSync(join(cwd, ".pi"), { recursive: true });
 			writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ marker: "concurrent" }));
-			return "Confirm";
+			return "Save allow (project)";
 		};
 		assert.equal((await call({ source: join(cwd, "a"), destination: join(cwd, "b") })).block, true);
 		assert.deepEqual(JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8")), { marker: "concurrent" });
@@ -173,16 +171,14 @@ test("concurrent configuration edit cancels a reviewed save", async () => {
 test("an interprocess revocation after the final comparison refuses a structured save under the lock", async () => {
 	await harness(async ({ call, ctx, cwd, home, executed, commands }) => {
 		await commands.get("guard")("profile allow-edits", ctx);
-		let stage = 0;
 		let holder: ReturnType<typeof lockHolder> | undefined;
 		ctx.ui.select = async () => {
-			if (stage++ === 0) return "Save allow (project)";
 			holder = lockHolder(home, cwd);
 			await Promise.race([
 				once(holder.child.stdout, "data"),
 				holder.done.then(() => { throw new Error("holder exited before locking"); }),
 			]);
-			return "Confirm";
+			return "Save allow (project)";
 		};
 		const blocked = await call({ path: join(cwd, "file") });
 		await holder!.done;
@@ -199,15 +195,15 @@ test("an interprocess revocation after the final comparison refuses a structured
 test("exact allow save survives reload and does not cover a different subject", async () => {
 	await harness(async ({ call, answers, cwd, handlers, ctx }) => {
 		const path = join(cwd, "literal*?");
-		answers.push("Save allow (project)", "Confirm");
+		answers.push("Save allow (project)");
 		assert.equal(await call({ path }), undefined);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
 		assert.equal(stored.allow.length, 1);
 		assert.match(stored.allow[0], /^test_copy\(\/\^.*\$\/\)$/);
 		await handlers.session_start[0]({}, ctx);
-		answers.push("Deny");
+		answers.push("Deny (steer)");
 		assert.equal(await call({ path }), undefined);
-		assert.deepEqual(answers, ["Deny"]);
+		assert.deepEqual(answers, ["Deny (steer)"]);
 		assert.equal((await call({ path: join(cwd, "literalXXX") })).block, true);
 	}, writeAdapter);
 });
@@ -239,14 +235,39 @@ test("structured handoff passes the authorized PolicyState grant to execute", as
 });
 
 test("deny persistence writes exact rules and blocks subsequent call", async () => {
-	await harness(async ({ call, answers, cwd }) => {
+	await harness(async ({ call, answers, cwd, ctx }) => {
 		const input = { source: join(cwd, "a*"), destination: join(cwd, "b?") };
-		answers.push("Save deny (project)", "Confirm");
-		assert.equal((await call(input)).block, true);
+		const stages: Array<{ component: any }> = [];
+		const fakeTui = { terminal: { columns: 120, rows: 40 }, requestRender() {}, hasOverlay: () => false };
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push({ component });
+		});
+		const waitForStages = async (count: number) => {
+			for (let i = 0; i < 200 && stages.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+			if (stages.length < count) throw new Error(`only ${stages.length} of ${count} stages mounted`);
+		};
+		const pending = call(input);
+		await waitForStages(1);
+		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
+		stages[0].component.handleInput("\r");
+		await waitForStages(2);
+		stages[1].component.handleInput("\u001b[B");
+		stages[1].component.handleInput("\u001b[B");
+		stages[1].component.handleInput("\r");
+		await waitForStages(3);
+		stages[2].component.handleInput("\r");
+		await waitForStages(4);
+		stages[3].component.handleInput("\r");
+		assert.equal((await pending).block, true);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
 		assert.equal(stored.deny.length, 2);
 		assert.match(stored.deny[0], /^test_copy\(\/\^read:.*\$\/\)$/);
 		assert.match(stored.deny[1], /^test_copy\(\/\^write:.*\$\/\)$/);
+		ctx.ui.custom = undefined;
 		answers.push("Allow once");
 		const blocked = await call(input);
 		assert.equal(blocked.block, true);
@@ -395,7 +416,7 @@ test("listeners accessing the global registry cannot forge a grant or mutate the
 test("structured decisions and prompt records describe authorization", async () => {
 	await harness(async ({ call, answers, cwd, entries, emitted, ctx }) => {
 		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
-		answers.push("Allow once", "Deny");
+		answers.push("Allow once", "Deny (steer)");
 		assert.equal(await call(input), undefined);
 		assert.equal((await call(input)).block, true);
 		ctx.hasUI = false;
@@ -423,7 +444,7 @@ test("remote configured allows authorize across non-research profiles and remote
 			if (profile === "work") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
-				assert.deepEqual(options, ["Allow once", "Deny"], `unruled remote dialog must never offer saves in ${profile}`);
+				assert.deepEqual(options, ["Allow once", "Allow for this session", "Deny (steer)"], `unruled remote dialog must never offer saves in ${profile}`);
 			} else if (profile === "yolo") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
@@ -462,18 +483,39 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 });
 
 test("the save preview lists rule strings instead of JSON", async () => {
-	await harness(async ({ call, ctx, cwd, answers, entries }) => {
-		const titles: string[] = [];
-		ctx.ui.select = async (title: string, options: string[]) => { titles.push(title); return answers.shift() ?? options[0]; };
-		answers.push("Save allow (project)", "Cancel", "Deny");
-		await call({ source: join(cwd, "a"), destination: join(cwd, "b") });
-		const preview = titles[1];
-		assert.match(preview, /^Save allow \(project\) to /);
+	await harness(async ({ call, ctx, cwd, entries }) => {
+		const stages: Array<{ component: any }> = [];
+		const fakeTui = { terminal: { columns: 120, rows: 40 }, requestRender() {}, hasOverlay: () => false };
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push({ component });
+		});
+		const waitForStages = async (count: number) => {
+			for (let i = 0; i < 200 && stages.length < count; i++) await new Promise((r) => setTimeout(r, 5));
+			if (stages.length < count) throw new Error(`only ${stages.length} of ${count} stages mounted`);
+		};
+		const renderStage = (idx: number) => stages[idx].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
+		const pending = call({ source: join(cwd, "a"), destination: join(cwd, "b") });
+		await waitForStages(1);
+		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
+		stages[0].component.handleInput("\r");
+		await waitForStages(2);
+		stages[1].component.handleInput("\r");
+		await waitForStages(3);
+		stages[2].component.handleInput("\r");
+		await waitForStages(4);
+		const preview = renderStage(3);
+		assert.match(preview, /Save allow \(project\) to /);
 		assert.match(preview, /These rules match each effect independently/);
-		assert.ok(preview.split("\n").some((line) => line === `  test_copy(read:${join(cwd, "a")})`), preview);
-		assert.ok(preview.split("\n").some((line) => line === `  test_copy(write:${join(cwd, "b")})`), preview);
+		assert.ok(preview.split("\n").some((line: string) => line.trim() === `test_copy(read:${join(cwd, "a")})`), preview);
+		assert.ok(preview.split("\n").some((line: string) => line.trim() === `test_copy(write:${join(cwd, "b")})`), preview);
 		assert.doesNotMatch(preview, /Effects:/);
 		assert.doesNotMatch(preview, /Exact rules:/);
+		stages[3].component.handleInput("\u001b");
+		await pending;
 		assert.equal(entries.at(-1).outcome, "deny-once");
 	});
 });
@@ -558,7 +600,7 @@ test("adapter names outside Tool(...) grammar still work with Allow once and off
 			return "Allow once";
 		};
 		assert.equal(await call({ path: join(cwd, "a") }), undefined);
-		assert.deepEqual(seenOptions, ["Allow once", "Deny"]);
+		assert.deepEqual(seenOptions, ["Allow once", "Deny (steer)"]);
 		assert.equal(executed.length, 1);
 	}, writeAdapter, undefined, "my-tool");
 });
@@ -585,40 +627,40 @@ test("TUI editor save flow validates edits, saves a glob to top-level allow, and
 
 		const pending = call({ path: join(cwd, "sub", "one") });
 		await waitForStages(1);
-		// Selector: Down twice -> "Save allow (project)"
-		stages[0].component.handleInput("\u001b[B");
-		stages[0].component.handleInput("\u001b[B");
+		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
 		stages[0].component.handleInput("\r");
-
-		// Editor stage 1: submit wrong tool "bash(*)", expect warning + preserved text.
 		await waitForStages(2);
-		stages[1].component.handleInput("\x15"); // Ctrl+U clears prefilled line
-		sendText(stages[1].component, "bash(*)");
 		stages[1].component.handleInput("\r");
 
+		// Editor stage 1: submit wrong tool "bash(*)", expect warning + preserved text.
 		await waitForStages(3);
-		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
-		assert.match(renderStage(2), /bash\(\*\)/, "invalid edit preserved text in reopened editor");
-
-		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
-		stages[2].component.handleInput("\x15");
-		sendText(stages[2].component, `test_copy(${join(cwd, "other/*")})`);
+		stages[2].component.handleInput("\x15"); // Ctrl+U clears prefilled line
+		sendText(stages[2].component, "bash(*)");
 		stages[2].component.handleInput("\r");
 
 		await waitForStages(4);
+		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
+		assert.match(renderStage(3), /bash\(\*\)/, "invalid edit preserved text in reopened editor");
+
+		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
+		stages[3].component.handleInput("\x15");
+		sendText(stages[3].component, `test_copy(${join(cwd, "other/*")})`);
+		stages[3].component.handleInput("\r");
+
+		await waitForStages(5);
 		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("would not allow the complete call")));
 
 		// Editor stage 3: submit valid glob covering sub/* -> preview -> Confirm.
 		const globRule = `test_copy(${join(cwd, "sub/*")})`;
-		stages[3].component.handleInput("\x15");
-		sendText(stages[3].component, globRule);
-		stages[3].component.handleInput("\r");
+		stages[4].component.handleInput("\x15");
+		sendText(stages[4].component, globRule);
+		stages[4].component.handleInput("\r");
 
-		await waitForStages(5);
-		assert.match(renderStage(4), /Save allow \(project\) to/);
-		assert.ok(renderStage(4).includes(globRule));
-		assert.match(renderStage(4), /not limited to the exact effect shown/);
-		stages[4].component.handleInput("\r"); // Confirm
+		await waitForStages(6);
+		assert.match(renderStage(5), /Save allow \(project\) to/);
+		assert.ok(renderStage(5).includes(globRule));
+		assert.match(renderStage(5), /not limited to the exact effect shown/);
+		stages[5].component.handleInput("\r"); // Confirm
 
 		assert.equal(await pending, undefined);
 		assert.equal(executed.length, 1);

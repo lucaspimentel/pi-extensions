@@ -20,8 +20,12 @@ interface Entry {
 	state: "queued" | "open";
 	/** True once the caller's promise has settled (early or normally). */
 	settled: boolean;
-	/** Settles the caller's promise early while the request is still queued. */
+	/** Optional burst coalescing key. */
+	burstKey?: string;
+	/** Settles the caller's promise early with a rejection while the request is still queued. */
 	settleEarly: ((error: unknown) => void) | null;
+	/** Settles the caller's promise early with a value while the request is still queued. */
+	resolveEarly: ((value: unknown) => void) | null;
 	/** Removes listeners and gate ownership; idempotent. */
 	release: () => void;
 }
@@ -43,6 +47,17 @@ function callerAbortReason(signal: AbortSignal): unknown {
 	return new DialogCancelledError("guard: dialog cancelled: call aborted");
 }
 
+export function formatBurstKey(tool: string, subjects: readonly string[], reason: string): string {
+	return JSON.stringify([tool, [...subjects], reason]);
+}
+
+export interface DialogBurstContext {
+	/** Number of currently queued unsettled requests with the same burstKey. */
+	matchingCount(): number;
+	/** Early-resolve up to maxCount (or all, when omitted) currently queued unsettled requests with the same burstKey. */
+	resolveMatchingQueued<U>(value: U, maxCount?: number): number;
+}
+
 export interface DialogGateOptions {
 	/**
 	 * The owning operation's signal. The gate never aborts this controller;
@@ -50,6 +65,8 @@ export interface DialogGateOptions {
 	 * and through the dialog signal while open.
 	 */
 	signal?: AbortSignal;
+	/** Optional key for coalescing identical queued prompts. */
+	burstKey?: string;
 }
 
 export class DialogGate {
@@ -87,14 +104,16 @@ export class DialogGate {
 	 * resolves after cancellation has an obsolete answer: the caller gets the
 	 * cancellation error instead.
 	 */
-	run<T>(options: DialogGateOptions = {}, body: (signal: AbortSignal) => Promise<T>): Promise<T> {
+	run<T>(options: DialogGateOptions = {}, body: (signal: AbortSignal, burst: DialogBurstContext) => Promise<T>): Promise<T> {
 		const caller = options.signal;
 		if (caller?.aborted) return Promise.reject(callerAbortReason(caller));
 		const entry: Entry = {
 			controller: new AbortController(),
 			state: "queued",
 			settled: false,
+			burstKey: options.burstKey,
 			settleEarly: null,
+			resolveEarly: null,
 			release: () => {},
 		};
 		let resolveCaller!: (value: T) => void;
@@ -107,6 +126,8 @@ export class DialogGate {
 		entry.release = release;
 		// Invalidation uses this to settle a still-queued caller promptly.
 		entry.settleEarly = (error) => rejectCaller(error);
+		// Burst coalescing uses this to early-resolve a still-queued matching caller.
+		entry.resolveEarly = (value) => resolveCaller(value as T);
 		const onCallerAbort = (): void => {
 			// Never touch the caller-owned controller; only our private one.
 			const reason = callerAbortReason(caller as AbortSignal);
@@ -120,11 +141,38 @@ export class DialogGate {
 		};
 		caller?.addEventListener("abort", onCallerAbort, { once: true });
 		this.pending.add(entry);
+		const burst: DialogBurstContext = {
+			matchingCount: (): number => {
+				if (entry.burstKey === undefined) return 0;
+				let count = 0;
+				for (const candidate of this.pending) {
+					if (candidate !== entry && candidate.state === "queued" && !candidate.settled && candidate.burstKey === entry.burstKey) {
+						count++;
+					}
+				}
+				return count;
+			},
+			resolveMatchingQueued: <U>(value: U, maxCount?: number): number => {
+				if (entry.burstKey === undefined) return 0;
+				if (maxCount !== undefined && maxCount <= 0) return 0;
+				let count = 0;
+				for (const candidate of [...this.pending]) {
+					if (maxCount !== undefined && count >= maxCount) break;
+					if (candidate !== entry && candidate.state === "queued" && !candidate.settled && candidate.burstKey === entry.burstKey) {
+						candidate.settled = true;
+						candidate.release();
+						candidate.resolveEarly?.(value);
+						count++;
+					}
+				}
+				return count;
+			},
+		};
 		const turn = this.tail.then(async () => {
-			if (entry.settled) return; // cancelled while queued: caller already settled
+			if (entry.settled) return; // cancelled or resolved while queued: caller already settled
 			entry.state = "open";
 			try {
-				const value = await body(entry.controller.signal);
+				const value = await body(entry.controller.signal, burst);
 				// An answer arriving after cancellation is obsolete; reject it.
 				if (entry.controller.signal.aborted) throw entry.controller.signal.reason;
 				resolveCaller(value);

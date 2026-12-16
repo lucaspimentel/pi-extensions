@@ -18,6 +18,8 @@ import {
 	GUARD_PROMPT_CUSTOM_TYPE,
 	PROMPT_RECORD_SUBJECT_LIMIT,
 	buildPromptRecord,
+	extractPromptRecords,
+	formatPromptSummary,
 	promptActionFor,
 	promptCallSubjects,
 	promptCallText,
@@ -27,6 +29,7 @@ import {
 	refusalOutcomeFor,
 	refusalReason,
 	RuntimeNotReadyError,
+	summarizePromptRecords,
 	writePromptRecord,
 	type PromptRecord,
 } from "../extensions/guard/prompt-record.ts";
@@ -346,7 +349,7 @@ test("a write/edit prompt records its answer and its dialog time", () => withTem
 	const h = makeHarness();
 	const workspace = makeTempDir("guard-record-cwd-");
 	const target = path.join(makeTempDir("guard-record-out-"), "probe.txt");
-	const ctx = harnessCtx(h, workspace, { select: ["Deny once"] });
+	const ctx = harnessCtx(h, workspace, { select: ["Deny (steer)"] });
 	await startSession(h, ctx);
 	const blocked = await toolCall(h, { toolName: "write", toolCallId: "call_write_1", input: { file_path: target, content: "x" } }, ctx);
 	assert.equal(blocked?.block, true);
@@ -378,7 +381,7 @@ test("a headless write/edit prompt records headless-deny", () => withTempHome(as
 
 test("a bash prompt records its answer, then blocks the call", () => withTempHome(async () => {
 	const h = makeHarness();
-	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"), { select: ["Deny once"] });
+	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"), { select: ["Deny (steer)"] });
 	await startSession(h, ctx);
 	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_exec_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
 	assert.equal(blocked?.block, true);
@@ -488,3 +491,45 @@ test("a failed write warns once per session and never changes enforcement", () =
 	assert.equal(h.entries.length, 0);
 	assert.equal(h.notifications.filter((message) => /could not record a prompt entry/.test(message)).length, 1);
 }));
+
+test("extractPromptRecords, summarizePromptRecords, and formatPromptSummary aggregate branch entries", () => {
+	const r1 = buildPromptRecord({
+		tool: "bash", class: "host-shell", kind: "host-shell", action: "prompt",
+		subjects: ["npm test"], display: "npm test", reason: "asks",
+		profile: "work", fromCodemode: false, toolCallId: "c1",
+	}, "allow-once", { dialogMs: 100 });
+	const r2 = buildPromptRecord({
+		tool: "bash", class: "host-shell", kind: "host-shell", action: "prompt",
+		subjects: ["npm test"], display: "npm test", reason: "asks",
+		profile: "work", fromCodemode: false, toolCallId: "c2",
+	}, "allow-once", { dialogMs: 250 });
+	const r3 = buildPromptRecord({
+		tool: "write", class: "local-write", kind: "local-write", action: "prompt",
+		subjects: ["/tmp/x.txt"], display: "/tmp/x.txt", reason: "non-git",
+		profile: "work", fromCodemode: false, toolCallId: "c3",
+	}, "deny-once", { dialogMs: 50 });
+
+	const extracted = extractPromptRecords([
+		{ type: "message", role: "user", content: "hi" },
+		{ type: "custom", customType: "other", data: { tool: "bash", outcome: "allow-once" } },
+		{ type: "custom", customType: GUARD_PROMPT_CUSTOM_TYPE, data: r1 },
+		{ type: "custom", customType: GUARD_PROMPT_CUSTOM_TYPE, data: r2 },
+		{ type: "custom", customType: GUARD_PROMPT_CUSTOM_TYPE, data: r3 },
+	]);
+	assert.equal(extracted.length, 3);
+
+	const summary = summarizePromptRecords(extracted);
+	assert.equal(summary.total, 3);
+	assert.equal(summary.totalDialogMs, 400);
+	assert.deepEqual(summary.byOutcome, { "allow-once": 2, "deny-once": 1 });
+	assert.deepEqual(summary.byTool, { bash: 2, write: 1 });
+	assert.equal(summary.groups[0].tool, "bash");
+	assert.equal(summary.groups[0].count, 2);
+
+	const formatted = formatPromptSummary(summary);
+	assert.match(formatted, /3 prompt record\(s\) \(400ms total dialog time\)/);
+	assert.match(formatted, /bash \[allow-once\] x2: npm test/);
+	assert.match(formatted, /write \[deny-once\] x1: \/tmp\/x\.txt/);
+
+	assert.equal(formatPromptSummary(summarizePromptRecords([])), "guard: no prompt records in this session.");
+});

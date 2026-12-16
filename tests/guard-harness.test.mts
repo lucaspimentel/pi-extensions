@@ -638,19 +638,19 @@ test("explicit asks offer once/deny only; fallback saves exact effective rules",
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		let offered: string[] = [];
-		ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny once"; };
+		ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny (steer)"; };
 		await assert.rejects(execBash(h, "echo asked", ctx), /denied/);
-		assert.deepEqual(offered, ["Allow once", "Deny once"], "capability-limited hosts keep once actions only");
+		assert.deepEqual(offered, ["Allow once", "Deny (steer)"], "capability-limited hosts keep once actions only");
 		assert.ok(!offered.some((o) => o.startsWith("Switch to")), "an explicit ask still prompts under trusted, so no rung qualifies");
-		// With owned stages, the explicit ask still permits deny saves but never
-		// allow saves, and the whole-call exact rule saves through editor+preview.
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save deny for project"
+		// With owned stages, the explicit ask still permits deny saves via Edit rule...
+		// but never allow saves, and the whole-call exact rule saves through editor+preview.
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1, 0]); // "Edit rule..." -> "Save deny (project)"
 		await assert.rejects(execBash(h, "echo asked", ctx), /denied/);
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview"]);
-		assert.doesNotMatch(overlays[0].text, /Save allow for/, "explicit ask never offers allow saves");
-		assert.match(overlays[3].text, /Confirm deny save \(project\)/);
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "editor", "preview"]);
+		assert.doesNotMatch(overlays[0].text, /Save allow/, "explicit ask never offers allow saves");
+		assert.match(overlays[4].text, /Confirm deny save \(project\)/);
 		assert.deepEqual(JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")).deny, ["bash(/^echo asked$/)"]);
-		const saveOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save allow for project"
+		const saveOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // 1-keypress "Save allow (project)"
 		const result = await execBash(h, "touch guard-harness-probe", ctx);
 		assert.equal(saveOverlays[0].kind, "selector");
 		assert.equal(result.structuredContent.exit_code, 0);
@@ -668,11 +668,10 @@ test("compound suggestions are hidden unless the complete call is authorized", a
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		let offered: string[] = [];
-		ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny once"; };
+		ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny (steer)"; };
 		await assert.rejects(execBash(h, "touch guard-harness-probe; touch guard-harness-probe-2", ctx), /denied/);
-		// Saves stay hidden on a capability-limited host, but the computed
-		// profile switch is not a save, so it is still offered (D1).
-		assert.deepEqual(offered, ["Allow once", "Deny once"]);
+		assert.ok(offered.includes("Allow once") && offered.includes("Deny (steer)"));
+		assert.ok(!offered.includes("Edit rule..."));
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -687,10 +686,10 @@ test("an inherited session is never offered the computed switch", async () => {
 			const ctx = harnessCtx(h, cwd);
 			await h.handlers.session_start[0]({}, ctx);
 			let offered: string[] = [];
-			ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny once"; };
+			ctx.ui.select = async (_title?: string, options?: string[]) => { offered = options ?? []; return "Deny (steer)"; };
 			await assert.rejects(execBash(h, "touch guard-harness-probe", ctx), /denied/);
 			assert.ok(!offered.some((o) => o.startsWith("Switch to")), `a child cannot escalate through the dialog: ${offered.join(", ")}`);
-			assert.deepEqual(offered, ["Allow once", "Deny once"]);
+			assert.ok(offered.includes("Allow once") && offered.includes("Deny (steer)"));
 		});
 	});
 });
@@ -764,8 +763,8 @@ test("enforced write/edit: allow once runs, deny once blocks with steering, esc 
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, allowCtx);
 		const result = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, allowCtx);
 		assert.equal(result, undefined, "allow once lets the call run");
-		// Deny once with a steering instruction.
-		const denyCtx = harnessCtx(h, cwd, "Deny once", "write the test first instead");
+		// Deny (steer) with a steering instruction.
+		const denyCtx = harnessCtx(h, cwd, "Deny (steer)", "write the test first instead");
 		const denied = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, denyCtx);
 		assert.deepEqual(denied, { block: true, reason: "guard: write/edit denied" });
 		assert.deepEqual(h.steering, [{ text: "write the test first instead", deliverAs: "steer" }]);
@@ -793,7 +792,7 @@ test("enforced write/edit: out-of-root and protected prompts never offer the swi
 		};
 		const outOfRoot = await observers[0]({ toolName: "edit", input: { path: "/etc/hosts" } }, ctx);
 		assert.deepEqual(outOfRoot, { block: true, reason: "guard: write/edit denied" });
-		assert.ok(seen[0].includes("Deny once"));
+		assert.ok(seen[0].includes("Deny (steer)"));
 		
 		const protectedWrite = await observers[0]({ toolName: "edit", input: { path: path.join(cwd, "AGENTS.md") } }, ctx);
 		assert.deepEqual(protectedWrite, { block: true, reason: "guard: write/edit denied" });
@@ -863,17 +862,17 @@ test("per-step allow save: partial commit re-prompts with the saved step allowed
 		await h.handlers.session_start[0]({}, ctx);
 		// Default picker action toggles the highlighted (preselected) first step
 		// off, so only the second prompting step is saved.
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2, 0]);
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 1, 0]); // "Edit rule..." -> "Save allow (project)" -> "Allow once"
 		const result = await execBash(h, COMPOUND, ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the compound command executed after the second dialog");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview", "selector"], "a fresh approval dialog followed the partial save");
-		assert.match(overlays[1].text, /Select the steps to allow \(project\)/, "the picker opened over the breakdown steps");
-		assert.match(overlays[1].text, /◉ touch guard-harness-probe/, "prompting steps start preselected");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "editor", "preview", "selector"], "a fresh approval dialog followed the partial save");
+		assert.match(overlays[2].text, /Select the steps to allow \(project\)/, "the picker opened over the breakdown steps");
+		assert.match(overlays[2].text, /◉ touch guard-harness-probe/, "prompting steps start preselected");
 		const saved = savedRules(cwd);
 		assert.deepEqual(saved, ["bash(touch guard-harness-probe-2)"], "exactly the selected step's rule was saved");
 		// The fresh dialog recomputes the breakdown: the saved step is allowed context.
-		assert.ok(overlays[4].text.includes("[✓] touch guard-harness-probe-2"), "the saved step now shows as allowed", overlays[4].text);
-		assert.ok(overlays[4].text.includes("» [?] touch guard-harness-probe"), "the unselected step still prompts");
+		assert.ok(overlays[5].text.includes("[✓] touch guard-harness-probe-2"), "the saved step now shows as allowed", overlays[5].text);
+		assert.ok(overlays[5].text.includes("» [?] touch guard-harness-probe"), "the unselected step still prompts");
 		const saveNotices = h.notifications.filter((n) => /saved \d+ allow rule/.test(n));
 		assert.equal(saveNotices.length, 1, "exactly one save notification");
 		assert.match(saveNotices[0], /saved 1 allow rule\(s\) for project \(/);
@@ -889,10 +888,10 @@ test("per-step allow save: full coverage commits once, executes, and omits the s
 		const cwd = makeTempDir("guard-perstep-full-");
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // "Save allow for project"
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]); // 1-keypress "Save allow (project)"
 		const result = await execBash(h, "touch guard-harness-probe", ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the call executed without a further prompt");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "editor", "preview"], "a single prompting step skips the picker and no second dialog opens");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector"], "1-keypress save executes without a second dialog");
 		assert.deepEqual(savedRules(cwd), ["bash(touch guard-harness-probe)"]);
 		const saveNotices = h.notifications.filter((n) => /saved \d+ allow rule/.test(n));
 		assert.equal(saveNotices.length, 1);
@@ -907,10 +906,10 @@ test("per-step allow save: picker esc returns to the menu; Allow once then execu
 		const cwd = makeTempDir("guard-perstep-picker-esc-");
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2, 0], { picker: (c) => c.handleInput("\x1b") });
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 1, 0], { picker: (c) => c.handleInput("\x1b") });
 		const result = await execBash(h, COMPOUND, ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "Allow once executed after returning to the menu");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "selector"], "the menu was reopened after the picker esc");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "selector"], "the menu was reopened after the picker esc");
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "nothing was written");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -922,10 +921,10 @@ test("per-step allow save: editor cancellation mid-loop allows once and saves no
 		const cwd = makeTempDir("guard-perstep-editor-esc-");
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2], { editor: (c) => c.handleInput("\x1b") });
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 1], { editor: (c) => c.handleInput("\x1b") });
 		const result = await execBash(h, COMPOUND, ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the documented allow-once fallback still applies");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor"]);
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "editor"]);
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "nothing was saved");
 		assert.equal(h.notifications.some((n) => /saved \d+/.test(n)), false, "no save notification");
 		await h.handlers.session_shutdown[0]({}, ctx);
@@ -939,14 +938,16 @@ test("per-step allow save: cancellation after the commit keeps the rule but neve
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		const abort = new AbortController();
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2], {
-			// Answer the first menu, then abort during the fresh dialog's selector:
-			// the saved rule persists, but the call never executes and no
-			// authorization is carried across.
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 1], {
+			// Answer the first menu ("Edit rule...") and second menu ("Save allow (project)"),
+			// then abort during the fresh dialog's selector.
 			selector: (component, index) => {
 				if (index === 0) {
-					// Two downs: "Allow once" -> "Allow for this session" -> "Save allow for project".
-					component.handleInput("\u001b[B");
+					for (let i = 0; i < 4; i++) component.handleInput("\u001b[B");
+					component.handleInput("\r");
+					return;
+				}
+				if (index === 1) {
 					component.handleInput("\u001b[B");
 					component.handleInput("\r");
 					return;
@@ -971,11 +972,14 @@ test("per-step allow save: an external policy change between iterations expires 
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		let secondSelector = false;
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2], {
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 1], {
 			selector: (component, index) => {
 				if (index === 0) {
-					// Two downs: "Allow once" -> "Allow for this session" -> "Save allow for project".
-					component.handleInput("\u001b[B");
+					for (let i = 0; i < 4; i++) component.handleInput("\u001b[B");
+					component.handleInput("\r");
+					return;
+				}
+				if (index === 1) {
 					component.handleInput("\u001b[B");
 					component.handleInput("\r");
 					return;
@@ -1011,9 +1015,8 @@ test("initial selector esc denies without saving or executing; deny saves now an
 		}
 		h.notifications.length = 0;
 		{
-			// Deny save: menu downs 5 to "Save deny for project", default picker
-			// and editor/preview actions, no steering input.
-			installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [5]);
+			// Deny save: "Edit rule..." (4) -> "Save deny (project)" (3).
+			installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 3]);
 			await assert.rejects(execBash(h, "touch guard-harness-probe", ctx), /denied/);
 			const denyNotices = h.notifications.filter((n) => /saved \d+ deny rule/.test(n));
 			assert.equal(denyNotices.length, 1, "the previously silent deny save now announces itself");
@@ -1034,14 +1037,12 @@ test("session allow grants memory-only rules, runs matching commands without a d
 		const cwd = makeTempDir("guard-session-allow-");
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
-		// Owned stages, so the session action is offered; menu downs 1 selects it.
+		// 1-keypress "Allow for this session" at index 1.
 		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]);
 		const result = await execBash(h, "touch guard-harness-probe", ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the granted call still executes");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "editor", "preview"], "a single prompting step skips the picker");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector"]);
 		assert.match(overlays[0].text, /Allow for this session/, "the session action is offered");
-		assert.match(overlays[2].text, /Confirm allow for this session\?/);
-		assert.match(overlays[2].text, /Destination: this session only/);
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "no project config was written");
 		assert.equal(fs.existsSync(userConfigPath(process.env.HOME!)), false, "no user config was written");
 		const notices = h.notifications.filter((n) => /granted for this session/.test(n));
@@ -1050,7 +1051,7 @@ test("session allow grants memory-only rules, runs matching commands without a d
 		// The same command now runs with no dialog at all.
 		const again = await execBash(h, "touch guard-harness-probe", ctx);
 		assert.equal(again.structuredContent.exit_code, 0);
-		assert.equal(overlays.length, 3, "no further dialog opened");
+		assert.equal(overlays.length, 1, "no further dialog opened");
 		// /guard list reports the session rules separately from the persistent ones.
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
@@ -1077,7 +1078,7 @@ test("session allow survives tree navigation, reloads, and profile changes, and 
 		await h.handlers.session_start[0]({}, ctx);
 		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]);
 		await execBash(h, "touch guard-session-probe", ctx);
-		assert.equal(overlays.length, 3);
+		assert.equal(overlays.length, 1);
 		const runSilently = async (label: string) => {
 			const before = overlays.length;
 			const run = await execBash(h, "touch guard-session-probe", ctx);
@@ -1098,7 +1099,7 @@ test("session allow survives tree navigation, reloads, and profile changes, and 
 		await assert.rejects(execBash(h, "touch guard-session-probe", ctx), /denied/);
 		// The rejected call proves the rules are gone; the action itself stays
 		// available, since eligibility is about creating a grant, not about having one.
-		assert.match(afterFresh[0].text, /Save allow for project/, "persistent saves are offered again");
+		assert.match(afterFresh[0].text, /Save allow \(project\)/, "persistent saves are offered again");
 		assert.match(afterFresh[0].text, /Allow for this session/, "a new session grant can still be created");
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
@@ -1119,14 +1120,14 @@ test("session allow is scoped to the granting workspace and its descendants; ano
 		await h.handlers.session_start[0]({}, ctx);
 		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]);
 		await execBash(h, "touch guard-scope-probe", ctx);
-		assert.equal(overlays.length, 3);
+		assert.equal(overlays.length, 1);
 		// A descendant workspace keeps the grant active (session_tree reloads the
 		// config for the new cwd and rebuilds the runtime policy).
 		ctx.cwd = descendant;
 		await h.handlers.session_tree[0]({}, ctx);
 		const inDescendant = await execBash(h, "touch guard-scope-probe", ctx);
 		assert.equal(inDescendant.structuredContent.exit_code, 0);
-		assert.equal(overlays.length, 3, "a descendant runs silently");
+		assert.equal(overlays.length, 1, "a descendant runs silently");
 		// A sibling workspace is out of scope: the command prompts again and the
 		// session action is no longer eligible there (the current policy allows it,
 		// so no allow plan exists).
@@ -1145,7 +1146,7 @@ test("session allow is scoped to the granting workspace and its descendants; ano
 		await h.handlers.session_tree[0]({}, ctx);
 		const back = await execBash(h, "touch guard-scope-probe", ctx);
 		assert.equal(back.structuredContent.exit_code, 0);
-		assert.equal(overlays.length, 3, "the origin runs silently again");
+		assert.equal(overlays.length, 1, "the origin runs silently again");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -1158,7 +1159,7 @@ test("session rules never leak into a persistent save", async () => {
 		await h.handlers.session_start[0]({}, ctx);
 		const sessionOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]); // "Allow for this session"
 		await execBash(h, "touch guard-session-probe-one", ctx);
-		assert.equal(sessionOverlays.length, 3);
+		assert.equal(sessionOverlays.length, 1);
 		// Byte-level isolation: neither scope wrote anything for the session grant.
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "the project config is untouched by the session grant");
 		assert.equal(fs.existsSync(userConfigPath(process.env.HOME!)), false, "the user config is untouched by the session grant");
@@ -1185,7 +1186,7 @@ test("the session action is hidden when the granting workspace identity cannot b
 		fs.rmdirSync(cwd);
 		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [], { selector: (component: any) => component.handleInput("\x1b") });
 		await assert.rejects(execBash(h, "touch guard-session-probe-unresolved", ctx), /denied/);
-		assert.match(overlays[0].text, /Save allow for project/, "persistent allow saves stay offered");
+		assert.match(overlays[0].text, /Save allow \(project\)/, "persistent allow saves stay offered");
 		assert.doesNotMatch(overlays[0].text, /Allow for this session/, "the session action is hidden");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -1197,7 +1198,7 @@ test("session allow fails closed when the workspace identity disappears before t
 		const cwd = makeTempDir("guard-session-vanish-");
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1], {
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 0], {
 			// Remove the workspace while the editor is open: the commit-time identity
 			// re-resolution must fail closed, granting and executing nothing.
 			editor: (component: any) => {
@@ -1209,7 +1210,7 @@ test("session allow fails closed when the workspace identity disappears before t
 			execBash(h, "touch guard-session-probe-vanish", ctx),
 			/workspace identity could not be resolved/,
 		);
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "editor", "preview"], "the interaction completed before the commit failed");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "editor", "preview"], "the interaction completed before the commit failed");
 		assert.equal(h.notifications.some((n) => /granted for this session/.test(n)), false, "no grant was announced");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
@@ -1222,13 +1223,16 @@ test("aborting a session grant after its commit keeps the rules but never execut
 		const ctx = harnessCtx(h, cwd);
 		await h.handlers.session_start[0]({}, ctx);
 		const abort = new AbortController();
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1], {
-			// The first menu grants the session rules for a compound command with a
-			// partial selection (second step only); the fresh dialog that follows is
-			// aborted, so the committed grant persists but nothing executes.
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 0], {
+			// The first menu opens "Edit rule...", second opens "Allow for this session"
+			// with a partial selection (second step only); the fresh dialog is aborted.
 			selector: (component: any, index: number) => {
 				if (index === 0) {
-					component.handleInput("\u001b[B"); // "Allow for this session"
+					for (let i = 0; i < 4; i++) component.handleInput("\u001b[B");
+					component.handleInput("\r");
+					return;
+				}
+				if (index === 1) {
 					component.handleInput("\r");
 					return;
 				}
@@ -1244,7 +1248,7 @@ test("aborting a session grant after its commit keeps the rules but never execut
 			execBash(h, COMPOUND, ctx, abort.signal),
 			/abort|cancel|expired/,
 		);
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview", "selector"], "the grant committed, then the fresh dialog opened before the abort");
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "editor", "preview", "selector"], "the grant committed, then the fresh dialog opened before the abort");
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "nothing was written to disk");
 		h.notifications.length = 0;
 		await h.commandHandlers.get("guard")!("list", ctx);
@@ -1262,11 +1266,11 @@ test("session allow: a partial grant re-prompts and the second dialog completes 
 		// First menu: "Allow for this session". The picker's default action toggles
 		// the preselected first step off, so only the second prompting step is
 		// granted; the fresh dialog then answers "Allow once" (index 0).
-		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1, 0]);
+		const overlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [4, 0, 0]);
 		const result = await execBash(h, COMPOUND, ctx);
 		assert.equal(result.structuredContent.exit_code, 0, "the compound command executed after the second dialog");
-		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "picker", "editor", "preview", "selector"], "a fresh approval dialog followed the partial grant");
-		assert.ok(overlays[4].text.includes("» [?] touch guard-harness-probe"), "the unselected step still prompts in the fresh breakdown", overlays[4].text);
+		assert.deepEqual(overlays.map((o) => o.kind), ["selector", "selector", "picker", "editor", "preview", "selector"], "a fresh approval dialog followed the partial grant");
+		assert.ok(overlays[5].text.includes("» [?] touch guard-harness-probe"), "the unselected step still prompts in the fresh breakdown", overlays[5].text);
 		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "the grant stayed in memory");
 		const notices = h.notifications.filter((n) => /granted for this session/.test(n));
 		assert.equal(notices.length, 1, "exactly one grant notification");
@@ -1277,7 +1281,7 @@ test("session allow: a partial grant re-prompts and the second dialog completes 
 		assert.match(h.notifications.join("\n"), /session rules in force here: bash\(touch guard-harness-probe-2\)/);
 		const standalone = await execBash(h, "touch guard-harness-probe-2", ctx);
 		assert.equal(standalone.structuredContent.exit_code, 0, "the granted step runs on its own");
-		assert.equal(overlays.length, 5, "the granted rule needs no dialog");
+		assert.equal(overlays.length, 6, "the granted rule needs no dialog");
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
@@ -1318,26 +1322,25 @@ test("enforced web_fetch and MCP: allow/deny/prompt, interactive saves, headless
 		assert.equal(mcpBlocked?.block, true);
 		assert.match(mcpBlocked?.reason ?? "", /matched MCP deny rule/);
 
-		// Unruled web_fetch with owned editor saves web_fetch(https://new.example.com/*) and allows subsequent calls.
-		const wfOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [1]); // "Save allow for project"
+		// Unruled web_fetch 1-keypress "Save allow (project)" at index 2 saves web_fetch(https://new.example.com/*).
+		const wfOverlays = installOwnedAutopilot(ctx as { ui: Record<string, unknown> }, [2]);
 		assert.equal(await toolCall({ toolName: "web_fetch", toolCallId: "wf-3", input: { url: "https://new.example.com/page" } }, ctx), undefined);
-		assert.deepEqual(wfOverlays.map((o) => o.kind), ["selector", "editor", "preview"]);
+		assert.deepEqual(wfOverlays.map((o) => o.kind), ["selector"]);
 		assert.ok(savedRules(cwd).includes("web_fetch(https://new.example.com/*)"));
 		assert.equal(await toolCall({ toolName: "web_fetch", toolCallId: "wf-4", input: { url: "https://new.example.com/other" } }, ctx), undefined);
-		assert.equal(wfOverlays.length, 3, "saved rule authorizes follow-up call without dialog");
+		assert.equal(wfOverlays.length, 1, "saved rule authorizes follow-up call without dialog");
 
-		// Unruled remote-write MCP with direct-confirm fallback saves deny rule with steering and blocks.
+		// Unruled remote-write MCP strictly omits persistent saves and Edit rule..., offers session allow and Deny (steer).
 		const mcpCtx = harnessCtx(h, cwd);
+		let mcpOptions: string[] = [];
 		mcpCtx.ui.select = async (_title?: string, options?: string[]) => {
-			if (options?.includes("Save deny for project")) return "Save deny for project";
-			if (options?.includes("Confirm")) return "Confirm";
-			return undefined;
+			mcpOptions = options ?? [];
+			return "Deny (steer)";
 		};
 		mcpCtx.ui.input = async () => "do not post to slack";
-		const mcpSaveDeny = await toolCall({ toolName: "mcp__slack__post_message", toolCallId: "mcp-3", input: { text: "hi" } }, mcpCtx);
-		assert.equal(mcpSaveDeny?.block, true);
-		const projectAfterMcp = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { deny?: string[] };
-		assert.ok(projectAfterMcp.deny?.includes("mcp__slack__post_message"));
+		const mcpDeny = await toolCall({ toolName: "mcp__slack__post_message", toolCallId: "mcp-3", input: { text: "hi" } }, mcpCtx);
+		assert.equal(mcpDeny?.block, true);
+		assert.deepEqual(mcpOptions, ["Allow once", "Allow for this session", "Deny (steer)"]);
 		assert.ok(h.steering.some((m) => m.text === "do not post to slack"));
 
 		// Headless mode denies unruled web_fetch and MCP prompts without dialog.
@@ -1356,7 +1359,7 @@ test("enforced web_fetch and MCP: allow/deny/prompt, interactive saves, headless
 		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		let offeredResearch: string[] = [];
 		ctx.ui = harnessCtx(h, cwd).ui;
-		ctx.ui.select = async (_title?: string, options?: string[]) => { offeredResearch = options ?? []; return "Deny once"; };
+		ctx.ui.select = async (_title?: string, options?: string[]) => { offeredResearch = options ?? []; return "Deny (steer)"; };
 		const researchWf = await toolCall({ toolName: "web_fetch", toolCallId: "wf-6", input: { url: "https://unruled.example.com/x" } }, ctx);
 		assert.equal(researchWf?.block, true);
 
@@ -1392,6 +1395,178 @@ test("harness: /guard migrate normalizes existing guard.json even without legacy
 		assert.equal("hostBash" in updated, false);
 		assert.equal("webFetchAllow" in updated, false);
 		assert.equal("toolClasses" in updated, false);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("burst coalescing: Allow all N queued resolves matching queued calls, revalidates, and records allow-once for each", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-burst-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseZero!: (choice: string) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			if (selectCalls === 1) {
+				return await new Promise<string>((resolve) => { releaseZero = resolve; });
+			}
+			assert.ok(options.includes("Allow all 1 queued"), `expected Allow all 1 queued in ${options.join(", ")}`);
+			return "Allow all 1 queued";
+		};
+		const p0 = execBash(h, "touch burst-blocker", ctx, undefined, "call-0");
+		await new Promise((r) => setTimeout(r, 10));
+		const p1 = execBash(h, "touch burst-probe", ctx, undefined, "call-1");
+		const p2 = execBash(h, "touch burst-probe", ctx, undefined, "call-2");
+		await new Promise((r) => setTimeout(r, 10));
+		releaseZero("Allow once");
+		const [r0, r1, r2] = await Promise.all([p0, p1, p2]);
+		assert.equal(r0.structuredContent.exit_code, 0);
+		assert.equal(r1.structuredContent.exit_code, 0);
+		assert.equal(r2.structuredContent.exit_code, 0);
+		assert.equal(selectCalls, 2, "p0 opened one dialog, and p1 coalesced p2 in one dialog");
+		const promptRecords = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.deepEqual(promptRecords.map((r) => r.outcome), ["allow-once", "allow-once", "allow-once"]);
+		assert.equal(promptRecords.length, 3);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("burst coalescing: burst-resolved waiter fails revalidation when config changes on disk while queued", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-burst-stale-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseZero!: (choice: string) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			if (selectCalls === 1) {
+				return await new Promise<string>((resolve) => { releaseZero = resolve; });
+			}
+			assert.ok(options.includes("Allow all 1 queued"), `expected Allow all 1 queued in ${options.join(", ")}`);
+			// Change config on disk while the burst dialog is open so policyEpoch advances on refreshConfigFromReloader.
+			fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+			fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ allow: ["bash(echo other)"] }), "utf8");
+			return "Allow all 1 queued";
+		};
+		const p0 = execBash(h, "touch burst-stale-blocker", ctx, undefined, "call-0");
+		await new Promise((r) => setTimeout(r, 10));
+		const p1 = execBash(h, "touch burst-stale-probe", ctx, undefined, "call-1");
+		const p2 = execBash(h, "touch burst-stale-probe", ctx, undefined, "call-2");
+		await new Promise((r) => setTimeout(r, 10));
+		releaseZero("Allow once");
+		assert.equal((await p0).structuredContent.exit_code, 0);
+		await assert.rejects(p1, /expired/);
+		await assert.rejects(p2, /expired/);
+		assert.equal(selectCalls, 2);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("burst coalescing: distinct pwsh and unparseable bash commands do not coalesce", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-burst-nocollide-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseZero!: (choice: string) => void;
+		let selectCalls = 0;
+		const seenOptions: string[][] = [];
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			seenOptions.push(options);
+			if (selectCalls === 1) {
+				return await new Promise<string>((resolve) => { releaseZero = resolve; });
+			}
+			return "Allow once";
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const p0 = execBash(h, "touch nocollide-blocker", ctx, undefined, "call-0");
+		await new Promise((r) => setTimeout(r, 10));
+		// Distinct pwsh commands (no bash AST analysis) must not share a burstKey.
+		const pwsh1 = toolCall({ toolName: "pwsh", toolCallId: "pwsh-1", input: { command: "Write-Host one" } }, ctx);
+		const pwsh2 = toolCall({ toolName: "pwsh", toolCallId: "pwsh-2", input: { command: "Write-Host two" } }, ctx);
+		// Distinct unparseable bash commands (incomplete analysis) must not share a burstKey.
+		const bad1 = toolCall({ toolName: "bash", toolCallId: "bad-1", input: { command: "if true; then echo one" } }, ctx);
+		const bad2 = toolCall({ toolName: "bash", toolCallId: "bad-2", input: { command: "if true; then echo two" } }, ctx);
+		await new Promise((r) => setTimeout(r, 10));
+		releaseZero("Allow once");
+		await p0;
+		await Promise.all([pwsh1, pwsh2, bad1, bad2]);
+		assert.equal(selectCalls, 5, "all 5 calls prompted separately without coalescing");
+		for (const opts of seenOptions) {
+			assert.ok(!opts.some((o) => o.startsWith("Allow all ")), `unexpected burst option in ${opts.join(", ")}`);
+		}
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("session-allow-exact grants byte-exact bash command without bypassing explicit ask", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-exact-bash-");
+		const ctx = harnessCtx(h, cwd, "Allow for this session");
+		await h.handlers.session_start[0]({}, ctx);
+		// Expansion-bearing command has no allowPlan, so "Allow for this session" uses exact grant.
+		const res1 = await execBash(h, "echo https://example.com/*", ctx);
+		assert.equal(res1.structuredContent.exit_code, 0);
+		// Second identical call runs without prompting.
+		let prompted = false;
+		(ctx.ui as Record<string, unknown>).select = async () => { prompted = true; return "Deny (steer)"; };
+		const res2 = await execBash(h, "echo https://example.com/*", ctx);
+		assert.equal(res2.structuredContent.exit_code, 0);
+		assert.equal(prompted, false);
+
+		// Explicit ask rule is never bypassed by an exact session grant.
+		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+		fs.writeFileSync(projectConfigPath(cwd), JSON.stringify({ ask: ["bash(echo https://example.com/*)"] }));
+		await h.commandHandlers.get("guard")!("reload", ctx);
+		await assert.rejects(execBash(h, "echo https://example.com/*", ctx), /denied/);
+		assert.equal(prompted, true);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("session-dir-allow grants non-git reversible writes for the workspace without bypassing protected paths", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-dir-grant-");
+		const ctx = harnessCtx(h, cwd, "Allow for this session");
+		await h.handlers.session_start[0]({}, ctx);
+		const toolCall = h.handlers["tool_call"][0];
+		// First reversible write in non-git dir prompts and grants dir write.
+		assert.equal(await toolCall({ toolName: "write", toolCallId: "w1", input: { file_path: path.join(cwd, "a.txt"), content: "hi" } }, ctx), undefined);
+		// Second reversible write in same non-git dir runs without prompting.
+		let prompted = false;
+		(ctx.ui as Record<string, unknown>).select = async () => { prompted = true; return "Deny (steer)"; };
+		assert.equal(await toolCall({ toolName: "write", toolCallId: "w2", input: { file_path: path.join(cwd, "b.txt"), content: "hi" } }, ctx), undefined);
+		assert.equal(prompted, false);
+		// Protected path still prompts.
+		const prot = await toolCall({ toolName: "write", toolCallId: "w3", input: { file_path: path.join(cwd, "AGENTS.md"), content: "hi" } }, ctx);
+		assert.equal(prot?.block, true);
+		assert.equal(prompted, true);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("/guard prompts summarizes guard-prompt-v2 entries from the current branch", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-prompts-cmd-");
+		const ctx = harnessCtx(h, cwd, "Allow once");
+		(ctx as Record<string, unknown>).sessionManager = {
+			getBranch: () => h.entries.map((e) => ({ type: "custom", customType: e.customType, data: e.data })),
+		};
+		await h.handlers.session_start[0]({}, ctx);
+		await execBash(h, "touch prompt-summary-probe", ctx, undefined, "p1");
+		h.notifications.length = 0;
+		await h.commandHandlers.get("guard")!("prompts", ctx);
+		const output = h.notifications.join("\n");
+		assert.match(output, /1 prompt record\(s\)/);
+		assert.match(output, /bash \[allow-once\] x1/);
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });

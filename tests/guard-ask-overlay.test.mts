@@ -125,6 +125,7 @@ test("a host without ui.custom falls back to the signal-aware native selector", 
 	assert.equal(await promise, undefined, "the fallback resolves through ui.select");
 	assert.equal(host.selectCalls.length, 1);
 	assert.equal((host.selectCalls[0].opts as { signal?: AbortSignal }).signal, controller.signal, "the native selector receives the dialog signal");
+	assert.equal((host.selectCalls[0].opts as { blockedKind?: string }).blockedKind, "permission", "the native selector receives blockedKind: permission");
 	assert.equal(host.inputHandlers.length, 0, "no raw listener is registered for a fallback");
 	assert.equal(host.mounts.length, 0, "no overlay is mounted for a fallback");
 });
@@ -702,4 +703,59 @@ test("real TUI: settling under a foreign overlay removes only the guard overlay"
 	assert.equal(tuiInstance.hasOverlayEntries, true, "the foreign overlay is still mounted");
 	foreign.hide();
 	assert.equal(tuiInstance.hasOverlayEntries, false, "only guard's overlay was removed");
+});
+
+test("1-keypress quick-select settles options[idx] and ignores release/repeat or out-of-range digits", async () => {
+	const { tui } = makeFakeTui();
+	const host = makeFakeUI(tui);
+	const controller = new AbortController();
+	const { promise } = open(host.ui, "guard: pick", ["Allow once", "Allow for this session", "Deny (steer)"], controller.signal);
+	await tick();
+	const rendered = host.mounts[0].component.render(80).join("\n");
+	assert.ok(rendered.includes(HIDE_HINT));
+	// Out-of-range digit does not settle.
+	host.mounts[0].component.handleInput("9");
+	// Digit 2 settles "Allow for this session".
+	host.mounts[0].component.handleInput("2");
+	assert.equal(await promise, "Allow for this session");
+});
+
+test("1-keypress quick-select is ignored when approvalDisabled (degraded/blocked) and for kitty release/repeat", async () => {
+	const rows = { value: 4 };
+	const { tui } = makeFakeTui(rows);
+	const host = makeFakeUI(tui);
+	const controller = new AbortController();
+	const { promise } = open(host.ui, longTitle(10), ["Allow once", "Deny (steer)"], controller.signal);
+	await tick();
+	// Terminal too short -> approvalDisabled: digit 1 must not settle.
+	host.mounts[0].component.handleInput("1");
+	host.mounts[0].component.handleInput(ESC);
+	assert.equal(await promise, undefined);
+
+	// Also verify kitty release/repeat are ignored even when approval is enabled.
+	const { tui: normalTui } = makeFakeTui({ value: 24 });
+	let keyMode: "release" | "repeat" | "press" = "release";
+	const stubAsk = createGuardAskSelect({
+		matchesKey,
+		isKeyRelease: () => keyMode === "release",
+		isKeyRepeat: () => keyMode === "repeat",
+		ExtensionSelectorComponent,
+	});
+
+	const host3 = makeFakeUI(normalTui);
+	const c3 = new AbortController();
+	const p3 = (stubAsk as (ui: unknown, title: string, options: string[], signal: AbortSignal) => Promise<string | undefined>)(
+		host3.ui,
+		"guard: pick",
+		["Allow once", "Deny (steer)"],
+		c3.signal,
+	);
+	await tick();
+	keyMode = "release";
+	host3.mounts[0].component.handleInput("1");
+	keyMode = "repeat";
+	host3.mounts[0].component.handleInput("1");
+	keyMode = "press";
+	host3.mounts[0].component.handleInput("2");
+	assert.equal(await p3, "Deny (steer)");
 });

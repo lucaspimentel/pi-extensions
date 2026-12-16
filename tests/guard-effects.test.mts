@@ -665,3 +665,64 @@ test("webFetchAllowPrefill and mcpPrefillRule format canonical allow prefills", 
 	assert.equal(mcpPrefillRule("mcp", { tool: "search" }), "mcp(search)");
 	assert.equal(mcpPrefillRule("mcp", {}), "mcp");
 });
+
+test("dirWriteAllowed only applies at the solo non-git-directory fallback for write-reversible", () => {
+	const cwd = makeTempDir("guard-dir-write-");
+	try {
+		const target = join(cwd, "note.txt");
+		const cfg = mergeConfig({}, {}, cwd);
+		// Allowed when dirWriteAllowed returns true on non-git reversible write.
+		const allowed = evaluateEffect(
+			{ kind: "write-reversible", path: target },
+			makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+		);
+		assert.equal(allowed.action, "allow");
+		assert.match(allowed.reason, /session directory grant/);
+
+		// Never bypasses write-destructive, protected paths, out-of-root, readonly, deny, or ask.
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-destructive", path: target },
+				makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"prompt",
+		);
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-reversible", path: join(cwd, "AGENTS.md") },
+				makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"prompt",
+		);
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-reversible", path: "/outside/other/file.txt" },
+				makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"prompt",
+		);
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-reversible", path: target },
+				makeCtx({ cwd, config: cfg, profile: "readonly", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"deny",
+		);
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-reversible", path: target, ruleAction: "ask" },
+				makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"prompt",
+		);
+		assert.equal(
+			evaluateEffect(
+				{ kind: "write-reversible", path: target, ruleAction: "deny" },
+				makeCtx({ cwd, config: cfg, profile: "work", sandbox: false, inGitRepo: false, dirWriteAllowed: () => true }),
+			).action,
+			"deny",
+		);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});

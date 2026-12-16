@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { DialogGate } from "../extensions/guard/dialogs.ts";
+import { DialogGate, formatBurstKey } from "../extensions/guard/dialogs.ts";
 import { homedir } from "node:os";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import guardExtension from "../extensions/guard/index.ts";
@@ -740,7 +740,7 @@ test("two approval prompts serialize: the second selector never replaces the fir
 		assert.equal(firstResult.structuredContent.exit_code, 0, "the approved call executes");
 		await selector.waitFor(2);
 		assert.equal(selector.opened.length, 2, "the queued approval opens only after the first settled");
-		selector.answer("Deny once");
+		selector.answer("Deny (steer)");
 		await assert.rejects(second, /denied/);
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(saved.hostBash?.allow?.length ?? 0, 0, "approvals never save rules");
@@ -947,12 +947,15 @@ test("a successful save completes and cancels other pending dialogs instead of i
 		const other = execBash(h, "touch guard-dialogs-probe", ctx);
 		void other.catch(() => {});
 		await tick();
-		owned.pressDown(); owned.pressDown(); // highlight "Save allow for project"
+		owned.pressDown(); owned.pressDown(); owned.pressDown(); owned.pressDown(); // highlight "Edit rule..."
 		owned.pressEnter();
 		await owned.waitForOverlays(2);
-		owned.pressEnter(); // submit the prefilled exact-rule bundle unchanged
+		owned.pressDown(); // "Save allow (project)" (after "Allow for this session")
+		owned.pressEnter();
 		await owned.waitForOverlays(3);
-		const preview = owned.overlays[2].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
+		owned.pressEnter(); // submit the prefilled exact-rule bundle unchanged
+		await owned.waitForOverlays(4);
+		const preview = owned.overlays[3].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
 		assert.match(preview, /Confirm allow save \(project\)/, "the separate preview opened");
 		assert.match(preview, /Destination: .*guard\.local\.json/, "the preview names the exact destination");
 		owned.pressEnter(); // Confirm is the first preview action
@@ -978,7 +981,7 @@ test("allowed executor work proceeds while another call awaits a dialog", async 
 		await selector.waitFor(1);
 		const allowed = await execBash(h, "echo ok", ctx);
 		assert.match(String(allowed.structuredContent.output), /ok/, "allowed work does not wait for the pending dialog");
-		selector.answer("Deny once");
+		selector.answer("Deny (steer)");
 		await assert.rejects(pending, /denied/);
 	});
 });
@@ -1336,7 +1339,7 @@ test("a failed visibility toggle around denial saves and executes nothing", asyn
 		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
-		selector.answer("Deny once");
+		selector.answer("Deny (steer)");
 		await assert.rejects(pending, /denied/);
 		assert.deepEqual(calls, ["hide", "restore"], "restoration is still attempted around a denial");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
@@ -1545,10 +1548,18 @@ test("an explicit ask rule offers deny saves but never allow saves", async () =>
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		const menu = owned.renderLast();
-		assert.match(menu, /Save deny for project/, "explicit ask permits deny saves");
-		assert.match(menu, /Save deny for user/);
-		assert.doesNotMatch(menu, /Save allow for/, "explicit ask never offers allow saves");
+		assert.match(menu, /Edit rule\.\.\./, "explicit ask permits rule editing for deny saves");
+		assert.doesNotMatch(menu, /Save allow/, "explicit ask never offers allow saves");
 		assert.doesNotMatch(menu, /Allow for this session/, "explicit ask never offers a session grant either");
+		owned.pressDown(); // "Edit rule..."
+		owned.pressEnter();
+		await owned.waitForOverlays(2);
+		const editMenu = owned.renderLast();
+		assert.match(editMenu, /Save deny \(project\)/, "explicit ask permits deny saves");
+		assert.match(editMenu, /Save deny \(user\)/);
+		assert.doesNotMatch(editMenu, /Save allow/, "explicit ask never offers allow saves in edit menu");
+		owned.pressEsc();
+		await owned.waitForOverlays(3);
 		owned.pressEsc();
 		await assert.rejects(pending, /denied/, "selector cancellation denies");
 		assert.equal(h.steering.length, 0, "selector cancellation skips steering");
@@ -1570,11 +1581,14 @@ test("a compound allow bundle saves per-step rules and runs the original command
 		assert.match(menu, /Breakdown:/, "the reliable breakdown is rendered");
 		assert.match(menu, /\[✓\] echo one/, "the tier-allowed step is shown");
 		assert.match(menu, / » \[\?\] touch compound-marker/, "the prompting step is shown");
-		owned.pressDown(); owned.pressDown(); // "Save allow for project"
+		for (let i = 0; i < 4; i++) owned.pressDown(); // "Edit rule..."
 		owned.pressEnter();
 		await owned.waitForOverlays(2);
-		owned.pressEnter(); // submit the prefilled bundle unchanged
+		owned.pressDown(); // "Save allow (project)" (after "Allow for this session")
+		owned.pressEnter();
 		await owned.waitForOverlays(3);
+		owned.pressEnter(); // submit the prefilled bundle unchanged
+		await owned.waitForOverlays(4);
 		const preview = owned.renderLast();
 		assert.match(preview, /each rule permits its matching step independently/, "the independent-grant effect is explicit");
 		owned.pressEnter(); // Confirm
@@ -1603,20 +1617,23 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		const pending = execBash(h, "curl https://guard-deny.example", ctx);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
-		for (let i = 0; i < 6; i++) owned.pressDown(); // "Save deny for user"
+		for (let i = 0; i < 4; i++) owned.pressDown(); // "Edit rule..."
+		owned.pressEnter();
+		await owned.waitForOverlays(2);
+		for (let i = 0; i < 4; i++) owned.pressDown(); // "Save deny (user)"
 		owned.pressEnter();
 		// The step picker opens with nothing preselected, even for one step.
-		await owned.waitForOverlays(2);
+		await owned.waitForOverlays(3);
 		const picker = owned.renderLast();
 		assert.match(picker, /Select the steps to deny/, "the picker opened");
 		assert.match(picker, /\u25cb curl https/, "nothing is preselected");
 		owned.pressSpace(); // select the step
 		owned.pressEnter(); // continue
-		await owned.waitForOverlays(3);
+		await owned.waitForOverlays(4);
 		const editor = owned.renderLast();
 		assert.match(editor, /bash\(\/\^curl https/, "the exact deny rule is prefilled");
 		owned.pressEnter(); // submit unchanged
-		await owned.waitForOverlays(4);
+		await owned.waitForOverlays(5);
 		assert.match(owned.renderLast(), /Confirm deny save \(user\)/, "the separate preview opened");
 		owned.pressEnter(); // Confirm
 		await assert.rejects(pending, /denied/, "the call is denied after the committed save");
@@ -1645,7 +1662,8 @@ test("aborting the owner while steering is open cancels the denial interaction a
 		const pending = execBash(h, "echo asked", ctx, controller.signal);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
-		owned.pressDown(); // "Deny once"
+		owned.pressDown(); // "Edit rule..."
+		owned.pressDown(); // "Deny (steer)"
 		owned.pressEnter();
 		await assert.rejects(pending, /abort|cancel/, "the aborted owner never falls back to a denial token");
 		assert.equal(h.steering.length, 0, "already-invalid ownership suppresses the steering handoff");
@@ -1671,7 +1689,7 @@ test("RPC keeps once actions and native signal-aware steering without editor req
 		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
-		selector.answer("Deny once");
+		selector.answer("Deny (steer)");
 		await assert.rejects(pending, /denied/);
 		assert.equal(h.steering.length, 1, "RPC steering uses the signal-aware native input");
 		assert.equal(h.steering[0].text, "use a mirror instead");
@@ -1679,4 +1697,96 @@ test("RPC keeps once actions and native signal-aware steering without editor req
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(saved.hostBash?.allow?.length ?? 0, 0, "RPC defers persistent saves");
 	});
+});
+
+test("gate: burst coalescing counts and resolves matching queued entries without touching non-matching ones", async () => {
+	const gate = new DialogGate();
+	const keyA = formatBurstKey("bash", ["echo a"], "asks");
+	const keyB = formatBurstKey("bash", ["echo b"], "asks");
+	let releaseFirst!: () => void;
+	const firstReady = new Promise<void>((r) => { releaseFirst = r; });
+
+	let observedCount = -1;
+	let resolvedCount = -1;
+	const ran: string[] = [];
+
+	const p1 = gate.run({ burstKey: keyA }, async (_sig, burst) => {
+		ran.push("p1");
+		await firstReady;
+		observedCount = burst.matchingCount();
+		resolvedCount = burst.resolveMatchingQueued("burst-ok");
+		return "primary-ok";
+	});
+	const p2 = gate.run({ burstKey: keyA }, async () => { ran.push("p2"); return "p2-body"; });
+	const p3 = gate.run({ burstKey: keyB }, async () => { ran.push("p3"); return "p3-body"; });
+	const p4 = gate.run({ burstKey: keyA }, async () => { ran.push("p4"); return "p4-body"; });
+
+	await tick();
+	releaseFirst();
+	assert.deepEqual(await Promise.all([p1, p2, p3, p4]), ["primary-ok", "burst-ok", "p3-body", "burst-ok"]);
+	assert.equal(observedCount, 2);
+	assert.equal(resolvedCount, 2);
+	assert.deepEqual(ran, ["p1", "p3"]);
+});
+
+test("gate: aborted queued waiter and invalidate() are excluded from burst matchingCount/resolveMatchingQueued, and maxCount caps resolution", async () => {
+	// 1. Aborted queued waiter is excluded and maxCount caps resolution.
+	{
+		const gate = new DialogGate();
+		const key = formatBurstKey("bash", ["echo a"], "asks");
+		let releaseFirst!: () => void;
+		const firstReady = new Promise<void>((r) => { releaseFirst = r; });
+
+		let observedCount = -1;
+		let resolvedCount = -1;
+		const ran: string[] = [];
+		const c2 = new AbortController();
+
+		const p1 = gate.run({ burstKey: key }, async (_sig, burst) => {
+			ran.push("p1");
+			await firstReady;
+			observedCount = burst.matchingCount();
+			resolvedCount = burst.resolveMatchingQueued("burst-ok", 1);
+			return "primary-ok";
+		});
+		const p2 = gate.run({ burstKey: key, signal: c2.signal }, async () => { ran.push("p2"); return "p2-body"; });
+		const p3 = gate.run({ burstKey: key }, async () => { ran.push("p3"); return "p3-body"; });
+		const p4 = gate.run({ burstKey: key }, async () => { ran.push("p4"); return "p4-body"; });
+
+		await tick();
+		c2.abort();
+		await assert.rejects(p2, /abort|cancel/);
+		releaseFirst();
+
+		assert.equal(await p1, "primary-ok");
+		assert.equal(await p3, "burst-ok");
+		assert.equal(await p4, "p4-body");
+		assert.equal(observedCount, 2, "aborted p2 was excluded from matchingCount");
+		assert.equal(resolvedCount, 1, "maxCount=1 resolved only p3 and left p4 to run its own dialog");
+		assert.deepEqual(ran, ["p1", "p4"]);
+	}
+
+	// 2. invalidate() excludes queued entries and aborts the open primary before resolveMatchingQueued.
+	{
+		const gate = new DialogGate();
+		const key = formatBurstKey("bash", ["echo a"], "asks");
+		let releaseFirst!: () => void;
+		const firstReady = new Promise<void>((r) => { releaseFirst = r; });
+
+		let observedAfterInvalidate = -1;
+		const p1 = gate.run({ burstKey: key }, async (_sig, burst) => {
+			await firstReady;
+			observedAfterInvalidate = burst.matchingCount();
+			return "primary-ok";
+		});
+		const p2 = gate.run({ burstKey: key }, async () => "p2-body");
+
+		await tick();
+		gate.invalidate("policy changed");
+		releaseFirst();
+
+		await assert.rejects(p1, /policy changed/);
+		await assert.rejects(p2, /policy changed/);
+		assert.equal(observedAfterInvalidate, 0, "invalidated queued waiter is excluded from matchingCount");
+	}
 });

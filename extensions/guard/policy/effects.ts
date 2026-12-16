@@ -29,6 +29,8 @@ export interface PolicyState {
 	inherited: boolean;
 	/** True when an OS sandbox marker (PI_GUARD_SANDBOX=1 / PI_YOLO=1) is active. */
 	sandbox?: boolean;
+	/** Optional session-scoped non-git directory write grant predicate. */
+	dirWriteAllowed?: (path: string) => boolean;
 }
 
 export type PolicyEffect = (
@@ -60,6 +62,8 @@ export interface EffectEvalContext {
 	/** Optional explicit rule verdict for this effect (deny > ask > allow). */
 	ruleAction?: "allow" | "ask" | "deny";
 	ruleReason?: string;
+	/** Optional session-scoped non-git directory write grant predicate. */
+	dirWriteAllowed?: (path: string) => boolean;
 }
 
 export interface EffectDecision {
@@ -70,7 +74,7 @@ export interface EffectDecision {
 
 export function toEffectEvalContext(
 	policy: PolicyState,
-	overrides?: Partial<Pick<EffectEvalContext, "workspaceRoots" | "inGitRepo" | "ruleAction" | "ruleReason">>,
+	overrides?: Partial<Pick<EffectEvalContext, "workspaceRoots" | "inGitRepo" | "ruleAction" | "ruleReason" | "dirWriteAllowed">>,
 ): EffectEvalContext {
 	return {
 		profile: policy.profile,
@@ -78,6 +82,7 @@ export function toEffectEvalContext(
 		interactive: policy.interactive,
 		cwd: policy.cwd,
 		config: policy.config,
+		dirWriteAllowed: policy.dirWriteAllowed,
 		...overrides,
 	};
 }
@@ -253,6 +258,9 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		const inRepo = ctx.inGitRepo ?? probeInGitRepo(ctx.cwd);
 		if (inRepo) {
 			return { action: "allow", reason: "reversible write inside git repository" };
+		}
+		if (ctx.dirWriteAllowed?.(effect.path)) {
+			return { action: "allow", reason: "reversible write allowed by session directory grant" };
 		}
 		return { action: "prompt", reason: `write in non-git directory (${effect.path})` };
 	}
