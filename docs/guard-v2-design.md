@@ -42,7 +42,7 @@ Three session-only profiles (down from seven); every session starts in `work` un
 | Profile | Cycle (`ctrl+alt+g`) | Footer | Intent |
 |---|---|---|---|
 | `readonly` | yes | `readonly` | Research and review: reads in roots and AST-proven read-only `bash`; all writes and remote writes denied. |
-| `work` *(default)* | yes | *(blank solo, `work [sandbox]` when sandboxed)* | Daily coding: reversible in-repo work is silent; destructive, out-of-root, protected, unknown `bash`, and remote writes prompt. |
+| `work` *(default)* | yes | `work` (`work [sandbox]`) | Daily coding: reversible in-repo work is silent; destructive, out-of-root, protected, unknown `bash`, and remote writes prompt. |
 | `yolo` | yes | `yolo` (`yolo [sandbox]`) | Unattended runs: explicit `deny`/`ask` rules and `secret-read` masks still enforce; everything else runs. |
 
 Cycle order: `readonly` -> `work` -> `yolo` -> `readonly`.

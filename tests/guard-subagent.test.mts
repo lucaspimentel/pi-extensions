@@ -511,7 +511,7 @@ test("an invalid inheritance blocks the session instead of initializing a defaul
 
 test("footer and list surface inheritance without changing ordinary sessions", () => {
 	const ordinary = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
-	assert.equal(footerLabel(ordinary), "", "ordinary default session is blank");
+	assert.equal(footerLabel(ordinary), "work", "ordinary default session shows work");
 	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true, inherited: { profile: "yolo" } });
 	assert.match(footerLabel(child), /inherited yolo/);
 });

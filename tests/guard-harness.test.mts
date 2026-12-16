@@ -241,7 +241,7 @@ test("harness: session_start initializes state, footer, and the profile event", 
 		const ctx = harnessCtx(h, cwd);
 		for (const handler of h.handlers["session_start"] ?? []) await handler({}, ctx);
 		const status = h.status.get("guard");
-		assert.equal(status, undefined, "the default profile shows no footer label");
+		assert.match(status ?? "", /guard: work/, "the default profile shows the work footer label");
 		const profileEvents = h.emitted.filter(([c]) => c === "guard:profile");
 		assert.equal(profileEvents.length, 1);
 		const payload = profileEvents[0][1] as {

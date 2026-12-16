@@ -253,7 +253,7 @@ test("profile cells match the design table", () => {
 		ALL_PROFILES.map((p) => writeEditCell(p)),
 		["deny", "roots", "allow"],
 	);
-	assert.equal(profileFooterLabel("work", false), "");
+	assert.equal(profileFooterLabel("work", false), "work");
 	assert.equal(profileFooterLabel("work", true), "work [sandbox]");
 	assert.equal(profileFooterLabel("yolo", true), "yolo [sandbox]");
 });
@@ -957,7 +957,7 @@ test("cycle order cycles and wraps", () => {
 
 test("footer composes the inherited marker and the profile label", () => {
 	const state = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
-	assert.equal(footerLabel(state), "", "default is blank");
+	assert.equal(footerLabel(state), "work", "default shows work");
 	state.profile = "yolo";
 	assert.equal(footerLabel(state), "yolo");
 });

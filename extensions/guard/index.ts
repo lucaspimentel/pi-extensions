@@ -169,7 +169,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	function updateFooter(ctx: ExtensionContext): void {
 		try {
 			const label = state ? footerLabel(state) : "";
-			ctx.ui.setStatus("guard", label ? ctx.ui.theme.fg(state?.profile === "yolo" ? "error" : "warning", `guard: ${label}`) : undefined);
+			const color = state?.inherited && "error" in state.inherited
+				? "error"
+				: state?.profile === "yolo"
+					? "error"
+					: state?.profile === "readonly"
+						? "warning"
+						: "dim";
+			ctx.ui.setStatus("guard", label ? ctx.ui.theme.fg(color, `guard: ${label}`) : undefined);
 		} catch { /* best effort */ }
 	}
 

@@ -9,7 +9,7 @@ Guard provides three session-only profiles; every session starts in `work` unles
 | Profile | Cycle (`ctrl+alt+g`) | Footer label | Intent |
 |---|---|---|---|
 | `readonly` | yes | `readonly` | Reads in roots and AST-proven read-only `bash`; all writes and remote writes denied. |
-| `work` *(default)* | yes | *(blank solo, `work [sandbox]` when sandboxed)* | Daily coding: reversible in-repo work is silent; destructive, out-of-root, protected, non-git, unknown `bash`, and remote writes prompt. |
+| `work` *(default)* | yes | `work` (`work [sandbox]`) | Daily coding: reversible in-repo work is silent; destructive, out-of-root, protected, non-git, unknown `bash`, and remote writes prompt. |
 | `yolo` | yes | `yolo` (`yolo [sandbox]`) | Unattended runs: explicit `deny`/`ask` rules and `secret-read` masks still enforce; everything else runs. |
 
 Cycle order (`ctrl+alt+g`, configurable via `cycleShortcut`): `readonly -> work -> yolo -> readonly`, with no confirmation on entering `yolo`.

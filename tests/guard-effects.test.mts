@@ -80,7 +80,7 @@ test("profileFooterLabel and nextProfile match Guard v2 ladder", () => {
 
 	assert.equal(profileFooterLabel("readonly", false), "readonly");
 	assert.equal(profileFooterLabel("readonly", true), "readonly");
-	assert.equal(profileFooterLabel("work", false), "");
+	assert.equal(profileFooterLabel("work", false), "work");
 	assert.equal(profileFooterLabel("work", true), "work [sandbox]");
 	assert.equal(profileFooterLabel("yolo", false), "yolo");
 	assert.equal(profileFooterLabel("yolo", true), "yolo [sandbox]");

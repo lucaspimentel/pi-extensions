@@ -115,12 +115,11 @@ export function metaCell(_profile: Profile): CellAction {
 
 /**
  * Footer label for a profile and sandbox state.
- * Solo "work" is blank: no footer noise.
  */
 export function profileFooterLabel(profile: Profile, sandbox = false): string {
 	switch (profile) {
 		case "readonly": return "readonly";
-		case "work": return sandbox ? "work [sandbox]" : "";
+		case "work": return sandbox ? "work [sandbox]" : "work";
 		case "yolo": return sandbox ? "yolo [sandbox]" : "yolo";
 	}
 }

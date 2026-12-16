@@ -178,7 +178,7 @@ export function profileEventPayload(state: GuardSessionState, config: ResolvedGu
 	return { profile: state.profile, readRoots: config.readRoots };
 }
 
-/** Footer label for the current state (blank in solo work). */
+/** Footer label for the current state. */
 export function footerLabel(state: GuardSessionState): string {
 	const parts: string[] = [];
 	if (state.inherited) {
