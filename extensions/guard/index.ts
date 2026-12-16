@@ -1204,7 +1204,13 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				requestPath = realRequest;
 			}
 		} catch { /* missing targets use lexical path */ }
-		const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
+		let suggestedRoot: string | undefined;
+		try {
+			suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
+		} catch {
+			// Reserved/ineligible root (e.g. /tmp on Linux): still allow one-shot approval.
+			suggestedRoot = undefined;
+		}
 		const prePromptSignature = configSignature(loadConfig(ctx.cwd));
 		const burstKey = formatBurstKey(toolName, [requestPath], decision.reason);
 		const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
@@ -1263,7 +1269,12 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			scope: outcome.kind === "grant-session" ? "session" : outcome.scope,
 			root: outcome.kind === "save-root" ? outcome.root : suggestedRoot,
 		}));
-		const root = outcome.kind === "save-root" ? validateReadRootSave(outcome.root, requestPath, ctx.cwd) : suggestedRoot;
+		const root = outcome.kind === "save-root"
+			? validateReadRootSave(outcome.root, requestPath, ctx.cwd)
+			: suggestedRoot;
+		if (!root) {
+			throw new Error("guard: no eligible read root available for grant");
+		}
 		if (outcome.kind === "grant-session") {
 			transition({ ...state! }, config!, ctx, {
 				epoch,

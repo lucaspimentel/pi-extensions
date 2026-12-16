@@ -244,7 +244,7 @@ export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 	const roots: string[] = [];
 	addUniqueRoot(roots, cwd, cwd);
 	try {
-		const realCwd = realpathSync(cwd);
+		const realCwd = realpathSync.native(cwd);
 		addUniqueRoot(roots, realCwd, cwd);
 	} catch {
 		// Ignore missing/unresolvable cwd.
@@ -295,6 +295,11 @@ export function discoverWorkspaceRoots(cwd: string): readonly string[] {
 							if (dirname(worktreeRoot) === worktreeRoot) continue;
 							if (!existsSync(worktreeRoot)) continue;
 							addUniqueRoot(roots, worktreeRoot, cwd);
+							try {
+								addUniqueRoot(roots, realpathSync.native(worktreeRoot), cwd);
+							} catch {
+								// Ignore unresolvable worktree realpath.
+							}
 						} catch {
 							// Ignore unreadable/stale worktree entries.
 						}

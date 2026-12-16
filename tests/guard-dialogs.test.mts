@@ -1128,11 +1128,12 @@ function registryFor(models: any[]): Record<string, any> {
 }
 
 test("aborting the execution signal of an open approval restores the spinner", async () => {
+	// Grantable fixture must live under the real home, never /tmp (reserved for read grants on Linux).
+	const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), ".guard-dialogs-ext-")));
+	tempDirs.push(ext);
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-spinner-abort-");
-		const ext = path.join(os.homedir(), "ext");
-		fs.mkdirSync(ext, { recursive: true });
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const log: string[] = [];

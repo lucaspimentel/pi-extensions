@@ -865,7 +865,7 @@ export interface ReadGrantPromptDeps {
 	/** Number of matching queued calls behind this prompt (for burst coalescing). */
 	queuedCount?: number;
 	requestPath: string;
-	suggestedRoot: string;
+	suggestedRoot?: string;
 	scopes: readonly ConfigScope[];
 	parseReadRoot(text: string): { ok: true; root: string } | { ok: false; error: string };
 	validateRoot(root: string): { ok: true } | { ok: false; error: string };
@@ -882,14 +882,13 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 	const { io, signal } = deps;
 	const editorAvailable = typeof io.editor === "function";
 	const toolLabel = deps.toolLabel ?? "request_read_access";
+	const suggestedRoot = deps.suggestedRoot || undefined;
 	const titleLines = [
 		`${toolLabel} requests read-only access${deps.originSuffix ?? ""}`,
 		"",
 		"Path:",
 		`  ${deps.requestPath}`,
-		"",
-		"Suggested root:",
-		`  ${deps.suggestedRoot}`,
+		...(suggestedRoot ? ["", "Suggested root:", `  ${suggestedRoot}`] : []),
 	];
 	if (!deps.allowOnce) {
 		titleLines.push("", "Nothing is re-run after a grant; re-run the read yourself");
@@ -900,8 +899,8 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 	const options = [
 		...(deps.allowOnce ? ["Allow once"] : []),
 		...(showBurst ? [allowAllQueuedLabel(queuedCount)] : []),
-		"Grant for session",
-		...(editorAvailable ? deps.scopes.map((scope) => `Save for ${scope}`) : []),
+		...(suggestedRoot ? ["Grant for session"] : []),
+		...(suggestedRoot && editorAvailable ? deps.scopes.map((scope) => `Save for ${scope}`) : []),
 		"Deny",
 	];
 	const answer = await io.select(title, options, signal);
@@ -909,15 +908,15 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 	if (answer === undefined) return { kind: "no-grant" };
 	if (deps.allowOnce && answer === "Allow once") return { kind: "allow-once" };
 	if (showBurst && answer === allowAllQueuedLabel(queuedCount)) return { kind: "allow-burst" };
-	if (answer === "Grant for session") return { kind: "grant-session" };
+	if (suggestedRoot && answer === "Grant for session") return { kind: "grant-session" };
 	if (answer === "Deny") {
 		return { kind: "deny", steering: await collectSteering(io, signal, `read request denied: ${deps.requestPath}`) };
 	}
-	if (answer.startsWith("Save for ")) {
+	if (suggestedRoot && answer.startsWith("Save for ")) {
 		const scope = answer.slice("Save for ".length) as ConfigScope;
 		const baseTitle = `Edit the read root to save (${scope})\nRequest path: ${deps.requestPath}\nOne plain directory path`;
 		if (!io.editor) throw new Error("guard: the editor stage is unavailable; root saves must not be offered");
-		let current = deps.suggestedRoot;
+		let current = suggestedRoot;
 		for (;;) {
 			const submitted = await io.editor(`${baseTitle}\n${ROOT_EDITOR_CONSEQUENCE}`, current, signal);
 			// Cancellation or an empty root submission grants nothing.
