@@ -592,10 +592,18 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const original = adaptStructuredCall(adapter, structuredClone(input), cwd);
 		const identity = executionIdentity(original);
 		const subjects = original.effects.map((effect) => effect.subject);
-		const withToolRules = (cfg: ResolvedGuardConfig, intent: "allow" | "deny", added: readonly ToolRule[]): ResolvedGuardConfig => ({
-			...cfg,
-			toolRules: { ...cfg.toolRules, [intent]: [...cfg.toolRules[intent], ...added] },
-		});
+		const withToolRules = (cfg: ResolvedGuardConfig, intent: "allow" | "deny", added: readonly ToolRule[]): ResolvedGuardConfig => {
+			if (tool === "exec") {
+				const rawRules = added.map((r) => (r.subject !== undefined ? `exec(${r.subject})` : "exec"));
+				const merged = withAddedTopLevelRules(cfg, intent, rawRules, { requireKind: "exec", label: "exec" });
+				if (!merged.ok) throw new Error(merged.error);
+				return merged.config;
+			}
+			return {
+				...cfg,
+				toolRules: { ...cfg.toolRules, [intent]: [...cfg.toolRules[intent], ...added] },
+			};
+		};
 		const remote = original.effects.some((effect) => effect.kind === "remote-write");
 		const canSave = !remote && isValidRuleToolName(tool);
 		const diskContents = () => [userConfigPath(), projectConfigPath(cwd)].map((path) => {
@@ -669,7 +677,9 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				if (!defaultRuleStrings) {
 					const uniqueSubjects = dedupe(subjects);
 					defaultRuleStrings = uniqueSubjects.map((subject) => formatExactToolRule(tool, subject));
-					defaultParsed = uniqueSubjects.map((subject) => ({ tool, subject, match: "exact" as const }));
+					const parsedDefaults = parseStructuredRuleLines(defaultRuleStrings.join("\n"), tool);
+					if (!parsedDefaults.ok) throw new Error(parsedDefaults.error);
+					defaultParsed = parsedDefaults.parsed;
 				}
 			}
 			const canSaveAllow = canSave && evaluate({ ...policy, config: withToolRules(policy.config, "allow", defaultParsed!) }).action === "allow";

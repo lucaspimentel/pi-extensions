@@ -324,6 +324,10 @@ export function saveToolRulesInTransaction(
 	const current = Array.isArray(existing[intent]) ? [...existing[intent]] : [];
 	for (const raw of rules) {
 		const parsed = parseTopLevelRule(raw);
+		if (parsed.ok && expectedTool === "exec" && parsed.kind === "exec") {
+			if (!current.includes(parsed.raw)) current.push(parsed.raw);
+			continue;
+		}
 		if (!parsed.ok || parsed.kind !== "structured") throw new Error(`invalid structured tool rule: ${String(raw)}`);
 		if (parsed.rule.tool !== expectedTool) {
 			throw new Error(`rule tool '${parsed.rule.tool}' does not match '${expectedTool}'`);

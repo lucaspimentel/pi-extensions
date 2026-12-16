@@ -370,11 +370,21 @@ export function parseToolRule(value: unknown): ToolRule | null {
 
 /** True when a structured tool rule string is provably limited to an exact match of one of the reference subjects. */
 export function isExactStructuredRule(line: string, references: readonly string[]): boolean {
-	const parsed = parseToolRule(line);
-	if (!parsed || parsed.subject === undefined) return false;
-	if (parsed.match === "exact") return true;
-	if (parsed.match === "regex") {
-		const body = parsed.subject.slice(1, -1);
+	const top = parseTopLevelRule(line);
+	if (!top.ok) return false;
+	if (top.kind === "exec") {
+		const pattern = top.rule.pattern;
+		if (pattern === undefined) return false;
+		if (pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")) {
+			const body = pattern.slice(1, -1);
+			return references.some((reference) => body === `^${escapeExactRegex(reference)}$`);
+		}
+		return !pattern.includes("*") && !pattern.includes("?");
+	}
+	if (top.kind !== "structured" || top.rule.subject === undefined) return false;
+	if (top.rule.match === "exact") return true;
+	if (top.rule.match === "regex") {
+		const body = top.rule.subject.slice(1, -1);
 		return references.some((reference) => body === `^${escapeExactRegex(reference)}$`);
 	}
 	return false;

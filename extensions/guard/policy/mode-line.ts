@@ -26,7 +26,7 @@ export const GUARD_GUIDELINES_SECTION = "guard_guidelines";
 
 /** Routing guidelines injected via before_agent_start so models prefer structured tools over raw shell. */
 export const GUARD_ROUTING_GUIDELINES = [
-	"Prefer structured tools over raw bash when available: use read/ffgrep/fffind/fs_list for file inspection, fs_manage for filesystem operations, git_read/git_write for git, and gh_read/gh_write for GitHub.",
+	"Prefer structured tools over raw bash when available: use read/ffgrep/fffind/fs_list for file inspection, fs_manage for filesystem operations, git_read/git_write for git, gh_read/gh_write for GitHub, and exec for direct non-shell commands.",
 	"Read GitHub and local git state with gh_read and git_read instead of shell commands: gh_read is allowed as a read, while a raw `gh api` read may prompt; fan several GitHub reads out from one codemode script when needed.",
 	"In work (solo) mode, bash commands that expand $VAR or $(...) are ineligible for persistent glob allow rules and prompt: inline known literal values when possible, and keep variables where they do real work.",
 ].join("\n");

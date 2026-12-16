@@ -230,6 +230,12 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			const capped = details?.output_truncated === true || details?.truncated === true || details?.windowed === true;
 			return one(`${lineCount(firstText(result.content))} lines${capped ? ", truncated" : ""}`);
 		}
+		case "exec": {
+			const capped = details?.truncated === true;
+			const text = firstText(result.content);
+			if (text === undefined || text === "") return one(capped ? "0 lines, truncated" : "done (0 lines)");
+			return one(`${lineCount(text)} lines${capped ? ", truncated" : ""}`);
+		}
 		case "read": {
 			if (hasImageBlock(result.content)) return one("image");
 			const truncation = asObject(details?.truncation);

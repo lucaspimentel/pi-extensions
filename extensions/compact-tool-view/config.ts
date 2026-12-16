@@ -43,6 +43,7 @@ export const DEFAULT_MODES: Record<string, Mode> = {
 	gh_write: "gist",
 	git_read: "gist",
 	git_write: "gist",
+	exec: "gist",
 	web_fetch: "gist",
 	web_search: "gist",
 	session_search: "gist",

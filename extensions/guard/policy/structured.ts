@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
 import { gitReadAdapter, gitWriteAdapter } from "../../git-read/adapters.ts";
 import { ghWriteAdapter } from "../../gh-read/adapters.ts";
+import { execAdapter } from "../../exec/adapters.ts";
 
 export const STRUCTURED_AUTHORIZATION = "guard:structured:authorize";
 
@@ -139,6 +140,7 @@ export const STRUCTURED_ADAPTERS: StructuredRegistry = new Map([
 	["git_read", gitReadAdapter],
 	["git_write", gitWriteAdapter],
 	["gh_write", ghWriteAdapter],
+	["exec", execAdapter],
 ]);
 
 export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, cwd: string): StructuredCall {

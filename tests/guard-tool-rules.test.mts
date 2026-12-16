@@ -223,8 +223,8 @@ test("formatExactToolRule round-trips special characters without broadening", ()
 	assert.equal(formatExactToolRule("git_write", "commit:/work/repo"), "git_write(commit:/work/repo)");
 });
 
-test("structured adapters reject malformed output and production enrolls the fs, git, and gh tools", () => {
-	assert.deepEqual([...STRUCTURED_ADAPTERS.keys()].sort(), ["fs_list", "fs_manage", "gh_write", "git_read", "git_write"]);
+test("structured adapters reject malformed output and production enrolls exec, fs, git, and gh tools", () => {
+	assert.deepEqual([...STRUCTURED_ADAPTERS.keys()].sort(), ["exec", "fs_list", "fs_manage", "gh_write", "git_read", "git_write"]);
 	const effect = { kind: "local-write", path: "/work/a", subject: "write:a", label: "write" };
 	const rejections: [unknown, RegExp][] = [
 		[null, /invalid structured call$/],

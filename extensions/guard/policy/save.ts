@@ -387,6 +387,21 @@ export function parseStructuredRuleLines(text: string, expectedTool: string): St
 		const parsed = parseTopLevelRule(line);
 		if (!parsed.ok) {
 			errors.push(`line ${index + 1}: ${parsed.error}`);
+		} else if (expectedTool === "exec" && parsed.kind === "exec") {
+			if (!seen.has(parsed.raw)) {
+				seen.add(parsed.raw);
+				rules.push(parsed.raw);
+				const pattern = parsed.rule.pattern;
+				const match =
+					pattern === undefined
+						? undefined
+						: pattern.length >= 2 && pattern.startsWith("/") && pattern.endsWith("/")
+							? "regex"
+							: pattern.includes("*") || pattern.includes("?")
+								? "glob"
+								: "exact";
+				parsedRules.push(pattern === undefined ? { tool: "exec" } : { tool: "exec", subject: pattern, match });
+			}
 		} else if (parsed.kind !== "structured" || parsed.rule.tool !== expectedTool) {
 			errors.push(`line ${index + 1}: rule tool must be ${expectedTool}`);
 		} else if (!seen.has(parsed.raw)) {

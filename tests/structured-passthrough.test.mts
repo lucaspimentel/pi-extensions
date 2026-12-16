@@ -9,10 +9,12 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import fsExtension from "../extensions/fs/index.ts";
+import execExtension from "../extensions/exec/index.ts";
 import ghReadExtension from "../extensions/gh-read/index.ts";
 import { setApiSpawnOverride } from "../extensions/gh-read/api-spawn.ts";
 import gitReadExtension from "../extensions/git-read/index.ts";
 import { executeStructured, structuredAuthorizationHandler } from "../extensions/guard/policy/structured.ts";
+import { setSpawnOverride } from "../extensions/shared/bounded-spawn.ts";
 
 const AUTHORIZER_KEY = Symbol.for("pi-extensions.guard.structuredAuthorizer.v1");
 
@@ -126,6 +128,38 @@ test("gh_write runs without Guard while keeping validation and outcome reporting
 		assert.equal(ok.details.outcome, "applied");
 	} finally {
 		setApiSpawnOverride(null);
+	}
+});
+
+test("exec runs without Guard while keeping escape-hatch validation", async () => {
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "passthrough-exec-")));
+	const { api, registered } = makePlainApi();
+	execExtension(api as any);
+	const execTool = registered.get("exec");
+	assert.ok(execTool, "execExtension must register exec");
+	const rejected = await execTool.execute("1", { command: "bash", args: ["-c", "echo hi"] }, undefined, undefined, { cwd });
+	assert.equal(rejected.isError, true);
+	assert.match(rejected.content[0].text, /use the bash tool/);
+
+	setSpawnOverride((() => {
+		const child = new EventEmitter() as any;
+		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
+		child.pid = 12345;
+		child.kill = () => true;
+		queueMicrotask(() => {
+			child.stdout.emit("data", Buffer.from("ok\n", "utf8"));
+			child.emit("close", 0, null);
+		});
+		return child;
+	}) as any);
+	try {
+		const ok = await execTool.execute("2", { command: "git", args: ["status"] }, undefined, undefined, { cwd });
+		assert.equal(ok.isError, undefined);
+		assert.equal(ok.content[0].text, "ok\n");
+	} finally {
+		setSpawnOverride(null);
+		rmSync(cwd, { recursive: true, force: true });
 	}
 });
 
