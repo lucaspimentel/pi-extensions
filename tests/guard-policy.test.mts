@@ -28,19 +28,20 @@ import {
 } from "../extensions/guard/policy/config.ts";
 import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, nameMatchesPattern } from "../extensions/guard/policy/names.ts";
 import {
-	decide as decidePolicy,
 	decideHostShellCommand as decideHostShellCommandPolicy,
-	isExfilCapableFetch,
 	maskArgumentVeto,
 	qualifyingSwitchRungs as qualifyingSwitchRungsPolicy,
-	resolveDecision as resolveDecisionPolicy,
-	sessionSearchRoot,
 	SWITCH_CANDIDATES,
-	type ClassifyStrategy,
 	type Decision,
-	type GuardCall,
+} from "../extensions/guard/policy/bash-eval.ts";
+import {
+	evaluateEffect,
+	isExfilCapableFetch,
+	sessionSearchRoot,
+	toEffectEvalContext,
 	type PolicyState,
-} from "../extensions/guard/policy/decision.ts";
+} from "../extensions/guard/policy/effects.ts";
+import { mcpRuleMatches, webFetchRuleMatches } from "../extensions/guard/policy/rules.ts";
 import { analyzeSync } from "./shellast-sync.mts";
 import {
 	ALL_PROFILES,
@@ -55,15 +56,15 @@ import {
 	type Profile,
 } from "../extensions/guard/policy/profiles.ts";
 import { makeIsProtectedPath } from "../extensions/guard/policy/protected.ts";
-import { hasTopLevelFileRedirect } from "../extensions/guard/policy/bashtier.ts";
+import { hasTopLevelFileRedirect, pathInsideAllowedRoots } from "../extensions/guard/policy/bashtier.ts";
 import {
 	cycleProfile,
 	createSessionState,
 	footerLabel,
 	mapToolCallToGuardCall,
 	setProfile,
+	type GuardCall,
 } from "../extensions/guard/policy/state.ts";
-import { classifierCacheKey, classifyAction, parseClassifierResponse, verdictToGuardAction } from "../extensions/guard/policy/classifier.ts";
 
 const tempDirs: string[] = [];
 function trackCleanup(dir: string) {
@@ -82,6 +83,8 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
 	return {
 		profile: "work",
+		profile: "work",
+		sandbox: false,
 		config: makeConfig({}, cwd),
 		cwd,
 		interactive: true,
@@ -94,20 +97,47 @@ function hostShell(command: string, shell: "host-bash" | "pwsh" = "host-bash"): 
 	return { kind: "host-shell", shell, command };
 }
 
-// Synchronous test façade over the async shell-ast analysis: shadow the real
-// evaluators so every pre-existing call site keeps working, the analysis is
-// sourced from the same adapter the production path uses.
+// Synchronous test façade over the Guard v2 policy evaluators.
 function decide(policy: PolicyState, call: GuardCall): Decision {
-	return decidePolicy(policy, call, call.kind === "host-shell" ? analyzeSync(call.command) : null);
+	if (call.kind === "host-shell") return decideHostShellCommandPolicy(call, policy, analyzeSync(call.command));
+	if (call.kind === "local-read") {
+		if (call.path === undefined) return { action: "allow", reason: "no path means cwd" };
+		if (call.tool === "session_excerpt" && pathInsideAllowedRoots(call.path, sessionSearchRoot(), [])) {
+			const d = evaluateEffect({ kind: "read", path: call.path }, toEffectEvalContext(policy, { workspaceRoots: [sessionSearchRoot()] }));
+			return d.action === "allow" ? { action: "allow", reason: "session excerpt inside the sessions directory" } : d;
+		}
+		return evaluateEffect({ kind: "read", path: call.path }, toEffectEvalContext(policy));
+	}
+	if (call.kind === "local-write") return evaluateEffect({ kind: "write-reversible", path: call.path ?? "" }, toEffectEvalContext(policy, { inGitRepo: true }));
+	if (call.kind === "web-fetch") {
+		const { config } = policy;
+		if (config.webFetchRulesInvalid) return { action: "deny", reason: "invalid web_fetch rule configuration" };
+		const deny = config.webFetchRules.deny.find((r) => webFetchRuleMatches(r, call.url));
+		const ask = !deny ? config.webFetchRules.ask.find((r) => webFetchRuleMatches(r, call.url)) : undefined;
+		const allow = !deny && !ask ? config.webFetchRules.allow.find((r) => webFetchRuleMatches(r, call.url)) : undefined;
+		const ruleAction = deny ? "deny" : ask ? "ask" : allow ? "allow" : undefined;
+		return evaluateEffect(
+			{ kind: "remote-read", tool: "web_fetch", url: call.url, unallowlistedWebFetch: isExfilCapableFetch(call.url, config) },
+			toEffectEvalContext(policy, { ruleAction }),
+		);
+	}
+	if (call.kind === "remote-read" || call.kind === "remote-write") {
+		const { config } = policy;
+		if (config.mcpRulesInvalid) return { action: "deny", reason: "invalid MCP rule configuration" };
+		const input = call.input ?? {};
+		const deny = config.mcpRules.deny.find((r) => mcpRuleMatches(r, call.tool, input));
+		const ask = !deny ? config.mcpRules.ask.find((r) => mcpRuleMatches(r, call.tool, input)) : undefined;
+		const allow = !deny && !ask ? config.mcpRules.allow.find((r) => mcpRuleMatches(r, call.tool, input)) : undefined;
+		const ruleAction = deny ? "deny" : ask ? "ask" : allow ? "allow" : undefined;
+		return evaluateEffect({ kind: call.kind, tool: call.tool }, toEffectEvalContext(policy, { ruleAction }));
+	}
+	return { action: "allow", reason: "meta" };
 }
 function decideHostShellCommand(call: Extract<GuardCall, { kind: "host-shell" }>, policy: PolicyState): Decision {
 	return decideHostShellCommandPolicy(call, policy, analyzeSync(call.command));
 }
 function qualifyingSwitchRungs(call: Extract<GuardCall, { kind: "host-shell" }>, policy: PolicyState): ReturnType<typeof qualifyingSwitchRungsPolicy> {
 	return qualifyingSwitchRungsPolicy(call, policy, analyzeSync(call.command));
-}
-function resolveDecision(policy: PolicyState, call: GuardCall, classify: ClassifyStrategy) {
-	return resolveDecisionPolicy(policy, call, classify, call.kind === "host-shell" ? analyzeSync(call.command) : null);
 }
 
 const tests: { name: string; fn: () => void | Promise<void> }[] = [];
@@ -391,8 +421,8 @@ test("web_fetch top-level allow/ask/deny precedence and strict research", () => 
 	assert.equal(decide(makePolicy({ config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "allow");
 	assert.equal(decide(makePolicy({ profile: "work", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "allow");
 	assert.equal(decide(makePolicy({ profile: "work", config: cfg }), { kind: "web-fetch", url: "https://other.example.com/" }).action, "prompt");
-	// Strict readonly: allow rules are ignored, deny/ask still apply.
-	assert.equal(decide(makePolicy({ profile: "readonly", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "prompt");
+	// Strict readonly: allowlisted web_fetch is a safe remote-read; unallowlisted prompts and deny still denies.
+	assert.equal(decide(makePolicy({ profile: "readonly", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/guide" }).action, "allow");
 	assert.equal(decide(makePolicy({ profile: "readonly", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "deny");
 	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/secret" }).action, "deny");
 	assert.equal(decide(makePolicy({ profile: "yolo", config: cfg }), { kind: "web-fetch", url: "https://docs.example.com/ask/other" }).action, "prompt");
@@ -489,12 +519,17 @@ test("research allows only read-only-tier bash commands, even with an allow rule
 		assert.equal(hostShell(command).action, "deny");
 		assert.equal(hostShell(command).reason, "readonly: no command to prove read-only");
 	}
-	// research ignores rules entirely, deny and ask included.
-	const ruled = makePolicy({
+	// readonly ignores allow/ask rules, while deny rules still deny.
+	const askRuled = makePolicy({
 		profile: "readonly",
-		config: makeConfig({ deny: ["bash(ls *)"], ask: ["bash(ls *)"] }),
+		config: makeConfig({ ask: ["bash(ls *)"] }),
 	});
-	assert.equal(decide(ruled, { kind: "host-shell", shell: "host-bash", command: "ls -la" }).action, "allow");
+	assert.equal(decide(askRuled, { kind: "host-shell", shell: "host-bash", command: "ls -la" }).action, "allow");
+	const denyRuled = makePolicy({
+		profile: "readonly",
+		config: makeConfig({ deny: ["bash(ls *)"] }),
+	});
+	assert.equal(decide(denyRuled, { kind: "host-shell", shell: "host-bash", command: "ls -la" }).action, "deny");
 	// pwsh never acquires the tier.
 	assert.equal(decide(policy, { kind: "host-shell", shell: "pwsh", command: "ls -la" }).action, "deny");
 });
@@ -525,20 +560,20 @@ test("tightened host tier vetoes: env/printenv, $ expansion, and mask arguments"
 	assert.equal(decideHost("work", "env").action, "prompt");
 	assert.equal(decideHost("work", "printenv").action, "prompt");
 	assert.equal(decideHost("work", "echo $GITHUB_TOKEN").action, "prompt");
-	assert.equal(decideHost("work", "cat .env").action, "prompt");
-	assert.equal(decideHost("work", "cat server.pem").action, "prompt");
+	assert.equal(decideHost("work", "cat .env").action, "deny");
+	assert.equal(decideHost("work", "cat server.pem").action, "deny");
 	// The mask veto is fed the unwrapped argv, not a subject string.
 	assert.equal(maskArgumentVeto(["cat", ".env.example"], makeConfig()), null, "built-in exceptions do not veto");
 	assert.equal(maskArgumentVeto(["cat", ".env.dev"], makeConfig({ secretMaskExceptions: [".env.dev"] })), null, "config exceptions do not veto");
 	assert.equal(maskArgumentVeto(["cat", ".env.dev"], makeConfig()), "command argument matches secret mask pattern (.env.dev)");
-	// The vetoes gate the tier only; the profile cell still applies (trusted
-	// allows, default prompts).
-	assert.equal(decideHost("yolo", "cat .env").action, "allow", "trusted cell allows; the veto only removes the tier's free pass");
-	// pwsh has no tier, so it lands on its cell instead.
+	// Mask arguments hard-deny even in yolo; tier-only vetoes (like env) still allow in yolo.
+	assert.equal(decideHost("yolo", "cat .env").action, "deny", "secret-mask argument hard-denies in yolo");
+	assert.equal(decideHost("yolo", "env").action, "allow", "tier-only veto allows in yolo");
+	// pwsh also enforces secret-mask argument vetoes, even in yolo.
 	assert.equal(
 		decide(makePolicy({ profile: "yolo" }), { kind: "host-shell", shell: "pwsh", command: "cat .env" }).action,
-		"allow",
-		"pwsh has no read-only tier; trusted cell allows",
+		"deny",
+		"pwsh secret-mask argument hard-denies in yolo",
 	);
 });
 
@@ -624,7 +659,7 @@ test("read-only tier widening: wrapper chains and env/nice now prove the inner c
 		assert.equal(decision.action, "allow", `${command}: expected the argv tier to allow; got ${decision.action} (${decision.reason})`);
 	}
 	// The wrapper does not launder a veto or a non-read-only inner command.
-	assert.equal(decideHost("work", "command cat .env").action, "prompt");
+	assert.equal(decideHost("work", "command cat .env").action, "deny");
 	assert.equal(decideHost("work", "command touch probe").action, "prompt");
 	assert.equal(decideHost("work", "command cat /etc/passwd").action, "prompt", "out-of-root path still declines");
 });
@@ -633,7 +668,7 @@ test("read-only tier vetoes and AST screens still fire: no new false allows", ()
 	assert.equal(decideHost("work", "env").action, "prompt");
 	assert.equal(decideHost("work", "printenv").action, "prompt");
 	assert.equal(decideHost("work", "command env ls").action, "prompt", "the env command word still vetoes when it is the unwrapped head");
-	assert.equal(decideHost("work", "cat .env").action, "prompt");
+	assert.equal(decideHost("work", "cat .env").action, "deny");
 	// The $ veto now comes from the analysis's hasParameterExpansion, which the
 	// adapter reports for arithmetic expansion and for params nested in braces.
 	assert.equal(decideHost("work", "echo $((1+2))").action, "prompt", "arithmetic expansion is a $ expansion");
@@ -824,56 +859,6 @@ test("protected-path predicate: top-level, nested, config extras, absolute and r
 	assert.equal(isProtected("AGENTS.md.bak"), false, "no suffix matching");
 	assert.equal(isProtected(""), false);
 	assert.equal(isProtected("deeply/nested/CLAUDE.md"), true, "nested at any depth");
-});
-
-// ── Classifier resolution ─────────────────────────────────────────────────────
-
-
-test("classifier primitives: response parsing and verdict mapping", () => {
-	assert.deepEqual(parseClassifierResponse("VERDICT: allow\nREASON: fine"), { verdict: "allow", reason: "fine" });
-	assert.deepEqual(parseClassifierResponse("VERDICT: HARD_DENY\nREASON: exfiltration"), { verdict: "hard_deny", reason: "exfiltration" });
-	assert.deepEqual(parseClassifierResponse("no verdict line"), { verdict: "no_match", reason: "" });
-	// soft_deny prompts when interactive and denies when not; hard_deny always denies.
-	assert.equal(verdictToGuardAction("soft_deny", false), "prompt");
-	assert.equal(verdictToGuardAction("soft_deny", true), "deny");
-	assert.equal(verdictToGuardAction("hard_deny", false), "deny");
-	assert.equal(verdictToGuardAction("hard_deny", true), "deny");
-	assert.equal(verdictToGuardAction("allow", false), "allow");
-	assert.equal(verdictToGuardAction("no_match", false), "fallthrough");
-});
-
-test("classifyAction caches and falls back safely on errors", async () => {
-	const cache = new Map();
-	let calls = 0;
-	const fakeComplete = async () => {
-		calls++;
-		return {
-			content: [{ type: "text", text: "VERDICT: allow\nREASON: ok" }],
-			stopReason: "stop",
-			usage: { input: 0, output: 0, totalTokens: 0, cost: { total: 0 } },
-			timestamp: Date.now(),
-			model: "m",
-			api: "anthropic",
-			provider: "anthropic",
-		} as any;
-	};
-	const cfg = { environment: [], allow: [], soft_deny: [], hard_deny: [] };
-	const r1 = await classifyAction(fakeComplete as any, { id: "m" } as any, "HostBash", { command: "ls" }, cfg, cache);
-	assert.equal(r1.verdict, "allow");
-	const r2 = await classifyAction(fakeComplete as any, { id: "m" } as any, "HostBash", { command: "ls" }, cfg, cache);
-	assert.equal(r2.verdict, "allow");
-	assert.equal(calls, 1, "cached verdict must not re-call the model");
-	const errCache = new Map();
-	const failing = async () => { throw new Error("boom"); };
-	const r3 = await classifyAction(failing as any, { id: "m" } as any, "HostBash", { command: "x" }, cfg, errCache);
-	assert.equal(r3.verdict, "no_match", "classifier failure falls back to no_match");
-	// The cache key carries the model that actually classifies: a mid-session
-	// model switch must not reuse another model's verdict.
-	const r4 = await classifyAction(fakeComplete as any, { provider: "other", id: "n" } as any, "HostBash", { command: "ls" }, cfg, cache);
-	assert.equal(r4.verdict, "allow");
-	assert.equal(calls, 2, "a different model is a cache miss");
-	assert.notEqual(classifierCacheKey("HostBash", { command: "ls" }, cfg, "a/m"), classifierCacheKey("HostBash", { command: "ls" }, cfg, "b/m"));
-	assert.equal(classifierCacheKey("HostBash", { command: "ls" }, cfg, "a/m"), classifierCacheKey("HostBash", { command: "ls" }, cfg, "a/m"));
 });
 
 // ── guard.json config ─────────────────────────────────────────────────────────

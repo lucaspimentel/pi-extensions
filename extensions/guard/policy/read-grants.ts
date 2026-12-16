@@ -1,5 +1,6 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname } from "node:path";
 import { isWithin, sensitiveHostPaths } from "./host-paths.ts";
 import { normalizeMatchPath } from "./paths.ts";
 
@@ -44,4 +45,26 @@ export function validateReadRootSave(rootInput: string, requestPath: string, wor
 		throw new Error(`The edited read root does not cover the requested path (${target})`);
 	}
 	return root;
+}
+
+/**
+ * Suggest the covering directory for an outside-root read target: the
+ * nearest existing directory of the target (walk up until a real directory
+ * is found). Purely path + fs probing; no writes.
+ */
+export function readGrantSuggestion(path: string, cwd: string): string {
+	const resolved = normalizeMatchPath(path, cwd);
+	try { if (statSync(resolved).isDirectory()) return resolved; } catch { /* missing targets use a covering parent */ }
+	let dir = dirname(resolved);
+	for (let i = 0; i < 32; i++) {
+		try {
+			if (existsSync(dir) && statSync(dir).isDirectory()) return dir;
+		} catch {
+			// Unreadable entry: keep walking up.
+		}
+		const parent = dirname(dir);
+		if (parent === dir) return dir;
+		dir = parent;
+	}
+	return dir;
 }

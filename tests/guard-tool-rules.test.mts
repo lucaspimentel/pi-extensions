@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mergeConfig, saveToolRulesInTransaction, withGuardConfigTransaction } from "../extensions/guard/policy/config.ts";
 import { canonicalizeRuleString, formatExactToolRule, mcpRuleMatches, parseToolRule, parseTopLevelRule, toolRuleMatches, parseRule, ruleMatches, webFetchRuleMatches } from "../extensions/guard/policy/rules.ts";
 import { adaptStructuredCall, decideStructuredCall, executionIdentity, STRUCTURED_ADAPTERS, structuredEffectSafety, type StructuredCall } from "../extensions/guard/policy/structured.ts";
-import { decideHostShellCommand, type PolicyState } from "../extensions/guard/policy/decision.ts";
+import { decideHostShellCommand } from "../extensions/guard/policy/bash-eval.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
 import type { Profile } from "../extensions/guard/policy/profiles.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -276,7 +277,7 @@ test("display fields are never read by authorization", () => {
 test("structured decisions keep the subject in the reason and drop it from the headline", () => {
 	const call = adaptStructuredCall(() => ({ identity: "copy", summary: "copy a to b", effects: [
 		{ kind: "local-read", path: "/work/a", subject: "read:a", label: "read" },
-		{ kind: "local-write", path: "/work/b", subject: "write:b", label: "write" },
+		{ kind: "local-write-destructive", path: "/work/b", subject: "write:b", label: "write" },
 	] }), {}, "/work");
 	const allowed = mergeConfig({ allow: ["copy(read:a)", "copy(write:b)"] }, {}, "/work");
 	const asked = mergeConfig({ allow: ["copy(write:b)"], ask: ["copy(read:a)"] }, {}, "/work");
@@ -298,11 +299,11 @@ test("structured decisions keep the subject in the reason and drop it from the h
 test("structured decisions aggregate safety and rule effects without bypassing gates", async () => {
 	const call = adaptStructuredCall(() => ({ identity: "copy", summary: "copy a to b", effects: [
 		{ kind: "local-read", path: "/work/a", subject: "read:a", label: "read" },
-		{ kind: "local-write", path: "/work/b", subject: "write:b", label: "write" },
+		{ kind: "local-write-destructive", path: "/work/b", subject: "write:b", label: "write" },
 	] }), {}, "/work");
 	const config = mergeConfig({ allow: ["copy(read:a)", "copy(write:b)"] }, {}, "/work");
 	assert.equal(decideStructuredCall("copy", call, config, () => ({ action: "allow", reason: "safe" })).action, "allow");
-	assert.equal(decideStructuredCall("copy", call, config, (effect) => ({ action: effect.kind === "local-write" ? "prompt" : "allow", reason: "gate" })).action, "prompt");
+	assert.equal(decideStructuredCall("copy", call, config, (effect) => ({ action: effect.kind === "local-write-destructive" ? "prompt" : "allow", reason: "gate" })).action, "prompt");
 	config.toolRules.ask.push({ tool: "copy", subject: "read:a", match: "exact" });
 	config.toolRules.deny.push({ tool: "copy", subject: "write:b", match: "exact" });
 	assert.equal(decideStructuredCall("copy", call, config, () => ({ action: "allow", reason: "safe" })).action, "deny");
@@ -314,7 +315,7 @@ test("structured decisions aggregate safety and rule effects without bypassing g
 
 test("cross-scope precedence: deny > ask > allow across user and project scopes", () => {
 	const call = adaptStructuredCall(() => ({ identity: "c", summary: "commit", summaryCoversEffects: true, effects: [
-		{ kind: "local-write", path: "/work", subject: "commit:/work", label: "commit" },
+		{ kind: "local-write-destructive", path: "/work", subject: "commit:/work", label: "commit" },
 	] }), {}, "/work");
 	const safe = () => ({ action: "allow" as const, reason: "safe" });
 	const userDenyProjectAllow = mergeConfig({ deny: ["git_write(commit:*)"] }, { allow: ["git_write(commit:/work)"] }, "/work");
@@ -329,7 +330,7 @@ test("cross-scope precedence: deny > ask > allow across user and project scopes"
 
 test("decideStructuredCall auto-allows safe local-read effects without an allow rule", () => {
 	const readCall = adaptStructuredCall(() => ({ identity: "read", summary: "list /work/a", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/work/a", subject: "ls:/work/a", label: "list" }] }), {}, "/work");
-	const writeCall = adaptStructuredCall(() => ({ identity: "write", summary: "create directory /work/b", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/work/b", subject: "mkdir:/work/b", label: "create directory" }] }), {}, "/work");
+	const writeCall = adaptStructuredCall(() => ({ identity: "write", summary: "remove /work/b", summaryCoversEffects: true, effects: [{ kind: "local-write-destructive", path: "/work/b", subject: "remove:/work/b", label: "remove" }] }), {}, "/work");
 	const empty = mergeConfig({}, {}, "/work");
 	assert.equal(decideStructuredCall("fs_list", readCall, empty, () => ({ action: "allow", reason: "safe" })).action, "allow");
 	assert.equal(decideStructuredCall("fs_manage", writeCall, empty, () => ({ action: "allow", reason: "safe" })).action, "prompt");
@@ -340,7 +341,7 @@ test("decideStructuredCall auto-allows safe local-read effects without an allow 
 	const withDeny = mergeConfig({ deny: ["fs_list(ls:/work/a)"] }, {}, "/work");
 	assert.equal(decideStructuredCall("fs_list", readCall, withDeny, () => ({ action: "allow", reason: "safe" })).action, "deny");
 
-	const withAllow = mergeConfig({ allow: ["fs_list(ls:/work/a)", "fs_manage(mkdir:/work/b)"] }, {}, "/work");
+	const withAllow = mergeConfig({ allow: ["fs_list(ls:/work/a)", "fs_manage(remove:/work/b)"] }, {}, "/work");
 	assert.equal(decideStructuredCall("fs_list", readCall, withAllow, () => ({ action: "prompt", reason: "outside read roots" })).action, "prompt");
 	assert.equal(decideStructuredCall("fs_manage", writeCall, withAllow, () => ({ action: "allow", reason: "safe" })).action, "allow");
 });
@@ -348,15 +349,16 @@ test("decideStructuredCall auto-allows safe local-read effects without an allow 
 test("structuredEffectSafety lets allow rules work in default/auto while keeping hard gates intact", () => {
 	const policyFor = (profile: Profile, cfg = mergeConfig({ allow: ["fs_manage", "fs_list", "git_write", "gh_write"] }, {}, "/work")): PolicyState => ({
 		profile,
+		sandbox: false,
 		config: cfg,
 		cwd: "/work",
 		interactive: true,
 		inherited: false,
 	});
 	const evalCall = (tool: string, call: StructuredCall, policy: PolicyState) =>
-		decideStructuredCall(tool, call, policy.config, (effect) => structuredEffectSafety(tool, effect, policy));
+		decideStructuredCall(tool, call, policy.config, (effect, ruleOverride) => structuredEffectSafety(tool, effect, policy, ruleOverride));
 
-	const inRootWrite = adaptStructuredCall(() => ({ identity: "w", summary: "mkdir", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/work/dir", subject: "mkdir:/work/dir", label: "mkdir" }] }), {}, "/work");
+	const inRootWrite = adaptStructuredCall(() => ({ identity: "w", summary: "mkdir", summaryCoversEffects: true, effects: [{ kind: "local-write-reversible", path: "/work/dir", subject: "mkdir:/work/dir", label: "mkdir" }] }), {}, "/work");
 	const remoteWrite = adaptStructuredCall(() => ({ identity: "r", summary: "comment", effects: [{ kind: "remote-write", subject: "pr_comment:o/r#1", label: "comment" }] }), {}, "/work");
 
 	// With allow rule: work/yolo allow in-root writes and remote writes; readonly still denies.
@@ -367,23 +369,24 @@ test("structuredEffectSafety lets allow rules work in default/auto while keeping
 	assert.equal(evalCall("fs_manage", inRootWrite, policyFor("readonly")).action, "deny");
 	assert.equal(evalCall("gh_write", remoteWrite, policyFor("readonly")).action, "deny");
 
-	// Without allow rule: unruled writes still prompt in work!
+	// Without allow rule: unruled destructive writes and remote writes still prompt in work!
 	const empty = mergeConfig({}, {}, "/work");
 	assert.equal(evalCall("fs_manage", inRootWrite, policyFor("work", empty)).action, "prompt", "unruled write in work");
 	assert.equal(evalCall("gh_write", remoteWrite, policyFor("work", empty)).action, "prompt", "unruled remote in work");
 
 	// Hard gates still hold even with tool-wide allow rules:
-	const protectedWrite = adaptStructuredCall(() => ({ identity: "p", summary: "edit .git", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/work/.git/config", subject: "remove:/work/.git/config", label: "remove" }] }), {}, "/work");
+	const protectedWrite = adaptStructuredCall(() => ({ identity: "p", summary: "edit .git", summaryCoversEffects: true, effects: [{ kind: "local-write-destructive", path: "/work/.git/config", subject: "remove:/work/.git/config", label: "remove" }] }), {}, "/work");
 	assert.equal(evalCall("fs_manage", protectedWrite, policyFor("work")).action, "prompt");
 
-	const outOfRootWrite = adaptStructuredCall(() => ({ identity: "o", summary: "mkdir outside", summaryCoversEffects: true, effects: [{ kind: "local-write", path: "/outside/dir", subject: "mkdir:/outside/dir", label: "mkdir" }] }), {}, "/work");
+	const outOfRootWrite = adaptStructuredCall(() => ({ identity: "o", summary: "mkdir outside", summaryCoversEffects: true, effects: [{ kind: "local-write-reversible", path: "/outside/dir", subject: "mkdir:/outside/dir", label: "mkdir" }] }), {}, "/work");
 	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("work")).action, "prompt");
 
 	const maskedRead = adaptStructuredCall(() => ({ identity: "m", summary: "stat .env", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/work/.env", subject: "stat:/work/.env", label: "stat" }] }), {}, "/work");
 	assert.equal(evalCall("fs_list", maskedRead, policyFor("work")).action, "deny");
 
 	const outOfRootRead = adaptStructuredCall(() => ({ identity: "or", summary: "ls outside", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/outside", subject: "ls:/outside", label: "list" }] }), {}, "/work");
-	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work")).action, "prompt");
+	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work", empty)).action, "prompt");
+	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work")).action, "allow");
 });
 
 test("shell rule matching retains optional space-star and case-insensitivity", () => {

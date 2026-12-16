@@ -16,9 +16,7 @@ import * as path from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 
 import guardExtension from "../extensions/guard/index.ts";
-import { classifyToolCall, isOwnedExecutor } from "../extensions/guard/policy/classes.ts";
-import { loadConfig, projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
-import { addToConfigScope } from "../extensions/guard/policy/suggest.ts";
+import { addToConfigScope, loadConfig, projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 
 // Owned-stage components need an initialized host theme.
 initTheme("dark", false);
@@ -284,11 +282,6 @@ test("request_read_access registers with the specified shape and a mutation-decl
 	assert.equal(typeof registered.execute, "function");
 });
 
-test("request_read_access is not an owned executor and defaults to the remote-write class", () => {
-	assert.equal(isOwnedExecutor("request_read_access"), false);
-	assert.equal(classifyToolCall("request_read_access", {}), "remote-write", "unknown-name fallback classifies fail-closed");
-});
-
 // ── Entry contracts ──────────────────────────────────────────────────────────
 
 test("relative paths are refused before any policy evaluation, dialog, or write", async () => {
@@ -339,7 +332,7 @@ test("prompt decision in an interactive session opens the dialog; declining gran
 	});
 });
 
-test("deny decisions refuse with the cause and never open a dialog", async () => {
+test("interactive read_grant in readonly opens the dialog and declining grants nothing", async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -348,14 +341,13 @@ test("deny decisions refuse with the cause and never open a dialog", async () =>
 		await startSession(h, ctx);
 		await setProfile(h, ctx, "readonly");
 		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [], calls);
+		scriptSelect(ctx, [undefined], calls);
 		const hook = await h.handlers.tool_call[0]({ toolName: "request_read_access", input: { path: path.join(external, "data.txt") } }, ctx);
 		assert.equal(hook, undefined, "observe-only hook never blocks");
 		const result = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
 		assert.equal(result.isError, true);
-		assert.match(resultText(result), /guard denied the request/);
-		assert.match(resultText(result), /denied in this profile/);
-		assert.equal(calls.length, 0, "no dialog on deny");
+		assert.match(resultText(result), /No read grant: the request was not approved/);
+		assert.equal(calls.length, 1, "dialog opened in readonly");
 		assert.deepEqual(effectiveReadRoots(h), []);
 		await shutdownSession(h);
 	});
@@ -386,7 +378,7 @@ test("a nested call labels the read-grant dialog title with the codemode origin"
 	});
 });
 
-test("a nested call's read-grant deny reason carries the codemode origin suffix", async () => {
+test("a nested call's read-grant dialog in readonly still labels codemode origin", async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -395,11 +387,12 @@ test("a nested call's read-grant deny reason carries the codemode origin suffix"
 		await startSession(h, ctx);
 		await setProfile(h, ctx, "readonly");
 		const calls: SelectCall[] = [];
-		scriptSelect(ctx, [], calls);
+		scriptSelect(ctx, ["Deny"], calls);
 		const result = await tool(h).execute("parent/1", { path: path.join(external, "data.txt") }, undefined, undefined, ctx);
 		assert.equal(result.isError, true);
-		assert.match(resultText(result), /guard denied the request \(.*\(from codemode script\)\)/);
-		assert.equal(calls.length, 0, "no dialog on deny");
+		assert.match(resultText(result), /Read request denied/);
+		assert.equal(calls.length, 1);
+		assert.match(calls[0].title, /\(from codemode script\)/);
 		await shutdownSession(h);
 	});
 });
@@ -556,15 +549,14 @@ test("no-UI sessions get distinct actionable refusals and never open a dialog", 
 		assert.equal(callsYolo.length, 0, "no dialog attempts");
 		assert.equal(existsSync(projectConfigPath(cwd)), false);
 		await shutdownSession(h);
-		// default: the non-interactive prompt collapses to a deny with the cause.
+		// default: no-UI also refuses with the actionable diagnostic.
 		const ctxDefault = harnessCtx(h, cwd, { hasUI: false });
 		await startSession(h, ctxDefault);
 		const callsDefault: SelectCall[] = [];
 		scriptSelect(ctxDefault, [], callsDefault);
 		const denied = await tool(h).execute("id", { path: path.join(external, "data.txt") }, undefined, undefined, ctxDefault);
 		assert.equal(denied.isError, true);
-		assert.match(resultText(denied), /guard denied the request/);
-		assert.match(resultText(denied), /non-interactive/);
+		assert.match(resultText(denied), /no interactive UI is available/);
 		assert.equal(callsDefault.length, 0);
 		await shutdownSession(h);
 	});
@@ -633,16 +625,7 @@ test("aborting the owning signal while the dialog is open grants nothing and wri
 	});
 });
 
-test("an out-of-band config write during the open dialog is absorbed by the post-dialog snapshot", posixGrantPaths, async () => {
-	// Documented divergence from the task spec (which expects no commit for a
-	// during-dialog mutation): the diskConfig snapshot is taken AFTER the
-	// dialog settles, so an out-of-band write is absorbed and the user's
-	// confirmed grant commits with the racing change merged in (union
-	// semantics, identical to the worker path). Guard's own writers cannot
-	// mutate config mid-dialog: every config write goes through a transition
-	// that invalidates the dialog gate first (see the stale-epoch test), so
-	// the only mid-dialog writers are out-of-band, and discarding the user's
-	// just-given consent for them would break worker byte-identity.
+test("an out-of-band config write during the open dialog is detected and fails closed", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -659,13 +642,13 @@ test("an out-of-band config write during the open dialog is absorbed by the post
 		addToConfigScope("project", { readRoots: [racer] }, { cwd });
 		gate.resolve("Grant for session");
 		const result = await pending;
-		assert.equal(result.isError, undefined, "the confirmed grant commits");
-		assert.match(resultText(result), /session scope/);
+		assert.equal(result.isError, true, "out-of-band config write during dialog fails closed");
+		assert.match(resultText(result), /config changed while waiting/);
 		const saved = JSON.parse(readFileSync(projectConfigPath(cwd), "utf8")) as { readRoots?: string[] };
-		assert.ok(saved.readRoots?.includes(racer), "the racing write survives the union merge");
-		assert.ok(!saved.readRoots?.includes(external), "a session grant writes nothing to disk");
+		assert.ok(saved.readRoots?.includes(racer), "the racing write stays intact");
+		assert.ok(!saved.readRoots?.includes(external), "the refused grant writes nothing to disk");
 		const roots = effectiveReadRoots(h);
-		assert.ok(roots.includes(external) && roots.includes(racer));
+		assert.ok(!roots.includes(external), "the refused grant is not added to session roots");
 		await shutdownSession(h);
 	});
 });

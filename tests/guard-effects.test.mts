@@ -11,7 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	addToConfigScope,
 	createConfigReloader,
+	loadProjectConfigRaw,
+	loadUserConfigRaw,
 	mergeConfig,
 	projectConfigPath,
 	statAndHashConfigFile,
@@ -36,7 +39,8 @@ import {
 	type Profile,
 } from "../extensions/guard/policy/profiles.ts";
 import { makeIsProtectedPath } from "../extensions/guard/policy/protected.ts";
-import { parseTopLevelRule } from "../extensions/guard/policy/rules.ts";
+import { readGrantSuggestion } from "../extensions/guard/policy/read-grants.ts";
+import { mcpPrefillRule, parseTopLevelRule, webFetchAllowPrefill } from "../extensions/guard/policy/rules.ts";
 
 function makeTempDir(prefix: string): string {
 	return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -268,6 +272,7 @@ test("discoverWorkspaceRoots finds sibling git worktrees without spawning and pr
 		execFileSync("git", ["init"], { cwd: mainRepo, stdio: "ignore" });
 		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, stdio: "ignore" });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "ignore" });
+		execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: mainRepo, stdio: "ignore" });
 		writeFileSync(join(mainRepo, "README.md"), "hello\n", "utf8");
 		execFileSync("git", ["add", "README.md"], { cwd: mainRepo, stdio: "ignore" });
 		execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "ignore" });
@@ -591,4 +596,72 @@ test("createConfigReloader handles initially corrupt/symlinked files, malformed 
 		rmSync(home, { recursive: true, force: true });
 		rmSync(cwd, { recursive: true, force: true });
 	}
+});
+
+test("readGrantSuggestion selects existing directories and walks up for missing targets", () => {
+	const cwd = makeTempDir("guard-grant-dir-");
+	try {
+		mkdirSync(join(cwd, "dir"), { recursive: true });
+		assert.equal(readGrantSuggestion(join(cwd, "dir"), cwd), join(cwd, "dir").replaceAll("\\", "/"));
+		mkdirSync(join(cwd, "exists"), { recursive: true });
+		writeFileSync(join(cwd, "exists", "file.txt"), "x");
+		const normalizedCwd = cwd.replaceAll("\\", "/");
+		assert.equal(readGrantSuggestion(`${cwd}/exists/file.txt`, cwd), `${normalizedCwd}/exists`);
+		assert.equal(readGrantSuggestion(`${cwd}/no/such/file.txt`, cwd), normalizedCwd);
+		assert.equal(readGrantSuggestion("relative/file.txt", cwd), normalizedCwd);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("addToConfigScope unions with dedupe, never removes, and is idempotent", () => {
+	const home = makeTempDir("guard-scope-home-");
+	const cwd = makeTempDir("guard-scope-cwd-");
+	try {
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		writeFileSync(
+			join(home, ".pi", "agent", "guard.json"),
+			JSON.stringify({ deny: ["bash(rm -rf*)"], allow: ["web_fetch(https://a.example.com/*)"], cycleShortcut: "ctrl+alt+q" }, null, 2),
+			"utf8",
+		);
+		const patch: Partial<GuardConfig> = {
+			readRoots: ["/tmp/docs", "/tmp/docs"],
+			allow: ["web_fetch(https://b.example.com/*)", "web_fetch(https://a.example.com/*)", "bash(git status*)"],
+		};
+		const r1 = addToConfigScope("user", patch, { home, cwd });
+		assert.ok(r1.path.endsWith(join(".pi", "agent", "guard.json")));
+		assert.ok(r1.added > 0);
+		const cfg = loadUserConfigRaw(home);
+		assert.deepEqual(cfg.readRoots, ["/tmp/docs"]);
+		assert.deepEqual(cfg.allow, ["web_fetch(https://a.example.com/*)", "web_fetch(https://b.example.com/*)", "bash(git status*)"]);
+		assert.deepEqual(cfg.deny, ["bash(rm -rf*)"]);
+		assert.equal(cfg.cycleShortcut, "ctrl+alt+q");
+		const r2 = addToConfigScope("user", patch, { home, cwd });
+		assert.equal(r2.added, 0);
+
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ allow: ["bash(ls *)", "bash(ls *)"], readRoots: ["/r", "/r"] }));
+		const dedupeRes = addToConfigScope("project", { allow: ["bash(ls *)"], readRoots: ["/r"] }, { cwd, home });
+		assert.equal(dedupeRes.added, 0);
+		assert.deepEqual(loadProjectConfigRaw(cwd).allow, ["bash(ls *)"]);
+		assert.deepEqual(loadProjectConfigRaw(cwd).readRoots, ["/r"]);
+
+		const rp = addToConfigScope("project", { readRoots: ["/tmp/p"] }, { home, cwd });
+		assert.ok(rp.path.endsWith(join(".pi", "guard.local.json")));
+		assert.deepEqual(loadProjectConfigRaw(cwd).readRoots, ["/r", "/tmp/p"]);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("webFetchAllowPrefill and mcpPrefillRule format canonical allow prefills", () => {
+	assert.equal(webFetchAllowPrefill("https://docs.datadoghq.com/api/?q=1"), "web_fetch(https://docs.datadoghq.com/*)");
+	assert.equal(webFetchAllowPrefill("http://internal.example:8080/x"), "web_fetch(http://internal.example:8080/*)");
+	assert.equal(webFetchAllowPrefill("not a url"), null);
+
+	assert.equal(mcpPrefillRule("mcp__atlassian__getIssue", {}), "mcp__atlassian__getIssue");
+	assert.equal(mcpPrefillRule("mcp", { server: "slack", tool: "read_channel" }), "mcp__slack__read_channel");
+	assert.equal(mcpPrefillRule("mcp", { tool: "search" }), "mcp(search)");
+	assert.equal(mcpPrefillRule("mcp", {}), "mcp");
 });

@@ -6,8 +6,8 @@
  * Unlike a plain promise-chain mutex, the gate removes aborted queued requests
  * promptly and cancels the open dialog through the selector's AbortSignal.
  *
- * The gate is deliberately independent of GuardRuntime's execution queue:
- * dialogs never hold the queue, and already-authorized executor work proceeds
+ * The gate is deliberately independent of tool execution:
+ * dialogs never hold an execution queue, and already-authorized work proceeds
  * while another call awaits a dialog. Scope is guard-local: unrelated
  * extensions can still open competing selectors, and RPC clients decide
  * whether a cancelled dialog's display closes on their side.

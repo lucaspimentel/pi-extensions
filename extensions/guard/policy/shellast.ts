@@ -16,14 +16,12 @@
  * with every later analysis `complete: false`. Guard therefore fails closed
  * (a prompt) whenever the parser is missing, corrupt, or rejects the input.
  *
- * Subject contract: complete calls render their pre-unwrap chain from AST
- * words, assignments, and redirects. Literal words have one quoted spelling;
- * words with unquoted expansion syntax use a reserved, source-encoded marker.
- * Declarations, arrays and tests retain source spelling. Incomplete calls have
- * no canonical subject. `previousSubject` and `rawSubject` preserve the prior
- * projections for deny/ask, never allow. `tierNoopCdSubject` preserves the old
- * no-op-cd input separately.
- * Bare `$VAR`/`${VAR}` expansion still vetoes the read-only tier.
+ * Subject contract: complete calls use their normalized per-step source
+ * text (`rawSubject`, with leading `timeout` wrapper stripped). Incomplete calls
+ * have no allow subject. `tierNoopCdSubject` preserves the no-op-cd input.
+ * Bare `$VAR`/`${VAR}` expansion still vetoes the read-only tier, and active
+ * expansions mark `hasActiveExpansion` so those steps stay ineligible for
+ * persistent glob allow rules.
  */
 
 import { createHash } from "node:crypto";
@@ -43,7 +41,6 @@ import type {
 } from "@questi0nm4rk/shell-ast";
 import { stripLineContinuations, hasWritableRedirect, type StructuredRedirect } from "./bashtier.ts";
 import { stripTimeoutPrefix, stripTrailingHarmlessRedirects } from "./shell-text.ts";
-import { isActiveExpansionWord, renderCanonicalJoin, renderRuleSubject, type ShellSourceSpan, type ShellRuleWord, type ShellAssignmentSubject, type ShellRedirectSubject } from "./shell-subject.ts";
 
 type ShellAstModule = typeof import("@questi0nm4rk/shell-ast");
 type Command = NonNullable<Stmt["cmd"]>;
@@ -99,22 +96,24 @@ const WHOLE_COMMAND_CAUSES: ReadonlySet<ShellAnalysisCause> = new Set([
 	"background", "grouped", "subshell", "heredoc", "function-definition", "state-change",
 ]);
 
+export interface ShellSourceSpan {
+	start: number;
+	end: number;
+}
+
 /** One structured redirect on a call: the operator and its statically resolved target. */
 export interface ShellRedirect extends StructuredRedirect {}
 
 /** One executing command inside a parsed host command. */
 export interface ShellExecCall {
 	occurrenceId: number;
-	/** Canonical pre-unwrap chain, null when the call cannot be projected. */
+	/** Normalized per-step command text, null when the call cannot be projected. */
 	subject: string | null;
-	/** Prior canonical subject, used only as a deny/ask safety spelling. */
-	previousSubject: string | null;
-	/** Canonical subject minus trailing harmless redirects. */
+	/** Subject minus trailing harmless redirects. */
 	allowSubject: string | null;
-	/** Legacy normalized raw slice, for deny/ask matching and display only. */
+	/** Normalized raw slice, for deny/ask matching and display. */
 	rawSubject: string;
 	sourceSpan: ShellSourceSpan;
-	chainArgv: readonly ShellRuleWord[];
 	/** The unchanged input to the tier's string-based no-op-cd exception. */
 	tierNoopCdSubject: string;
 	/** Unwrapped executing argv (registry unwrap + manual command/xargs/builtin/nocache walk). */
@@ -127,7 +126,7 @@ export interface ShellExecCall {
 	requiresRedirectAwareAllow: boolean;
 	/** Any ParamExp outside single quotes (the `$` veto). */
 	hasParameterExpansion: boolean;
-	/** True when any projected word (chain arg, assignment value, redirect target) carries active expansion; such steps are ineligible for allow-rule authorization. */
+	/** True when any word (arg, assignment value, redirect target) carries active expansion; such steps are ineligible for persistent glob allow rules. */
 	hasActiveExpansion: boolean;
 	/** argv empty && assignments present && complete. */
 	pureAssignment: boolean;
@@ -143,10 +142,8 @@ export interface ShellCommandAnalysis {
 	/** Machine-reason text for `cause`, authored here. */
 	reason: string | null;
 	calls: readonly ShellExecCall[];
-	/** Null for incomplete or unrepresentable structure (including comments and negation). */
-	canonicalJoin: string | null;
-	/** Prior canonical join, used only as a deny/ask safety spelling. */
-	previousCanonicalJoin: string | null;
+	/** All statically resolved word and redirect tokens across the AST (or raw fallback scan on parse failure). */
+	allWordAndRedirectTokens?: readonly string[];
 }
 
 export interface ShellAstStatus {
@@ -255,7 +252,7 @@ function describeError(err: unknown): string {
 export async function analyzeHostCommand(command: string): Promise<ShellCommandAnalysis> {
 	const loaded = await load();
 	if (loaded.module === null) {
-		return incomplete("parser-unavailable", loaded.status.diagnostic ?? CAUSE_REASON["parser-unavailable"], []);
+		return incomplete("parser-unavailable", loaded.status.diagnostic ?? CAUSE_REASON["parser-unavailable"], [], rawScanTokens(command));
 	}
 	const mod = loaded.module;
 	// Line continuations join physical lines in bash; parse the joined form so
@@ -275,26 +272,102 @@ export async function analyzeHostCommand(command: string): Promise<ShellCommandA
 	try {
 		file = await mod.parse(src);
 	} catch (err) {
-		return parseFailureAnalysis(mod, err);
+		return parseFailureAnalysis(mod, err, src);
 	}
-	return analyzeParsed(mod, slice, file, src);
+	return analyzeParsed(mod, slice, file);
 }
 
 /** Slice the parsed source by UTF-8 byte offsets into the matching JS substring. */
 type ByteSlicer = (startByte: number, endByte: number) => string;
 
-function parseFailureAnalysis(mod: ShellAstModule, err: unknown): ShellCommandAnalysis {
-	if (err instanceof mod.ParseSyntaxError) return incomplete("parse-error", CAUSE_REASON["parse-error"], []);
-	if (err instanceof mod.ParseSizeError) return incomplete("size-cap", CAUSE_REASON["size-cap"], []);
-	if (err instanceof mod.WasmLoadError || err instanceof mod.WasmRuntimeError) {
-		return incomplete("parser-unavailable", CAUSE_REASON["parser-unavailable"], []);
+/** Fallback whitespace/quote/redirect token scan when the AST cannot be parsed. */
+export function rawScanTokens(command: string): string[] {
+	const tokens: string[] = [];
+	let cur = "";
+	let inSingle = false;
+	let inDouble = false;
+	let hasToken = false;
+	const flush = () => {
+		if (hasToken && cur !== "") tokens.push(cur);
+		cur = "";
+		hasToken = false;
+	};
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+			else cur += ch;
+			continue;
+		}
+		if (inDouble) {
+			if (ch === '"') inDouble = false;
+			else if (ch === "\\" && i + 1 < command.length && (command[i + 1] === '"' || command[i + 1] === "\\")) {
+				cur += command[++i];
+			} else {
+				cur += ch;
+			}
+			continue;
+		}
+		if (ch === "'") {
+			inSingle = true;
+			hasToken = true;
+			continue;
+		}
+		if (ch === '"') {
+			inDouble = true;
+			hasToken = true;
+			continue;
+		}
+		if (/[\s;|&(){}<>]/.test(ch)) {
+			flush();
+			continue;
+		}
+		hasToken = true;
+		cur += ch;
 	}
-	if (err instanceof mod.ShellAstError) return incomplete("unrecognized-node", CAUSE_REASON["unrecognized-node"], []);
-	return incomplete("parser-unavailable", describeError(err), []);
+	flush();
+	return tokens;
 }
 
-function incomplete(cause: ShellAnalysisCause, reason: string, calls: ShellExecCall[]): ShellCommandAnalysis {
-	return { complete: false, cause, reason, calls, canonicalJoin: null, previousCanonicalJoin: null };
+function collectAllWordAndRedirectTokens(mod: ShellAstModule, slice: ByteSlicer, file: ShellFile): string[] {
+	const tokens: string[] = [];
+	const visitor: Visitor = {
+		Word: (w) => {
+			const lit = mod.wordToLit(w);
+			if (lit !== null && lit !== "") tokens.push(lit);
+		},
+		Redirect: (r) => {
+			const lit = mod.wordToLit(r.word);
+			if (lit !== null && lit !== "") tokens.push(lit);
+			if (r.hdoc) tokens.push(...rawScanTokens(slice(r.hdoc.pos.offset, r.hdoc.end.offset)));
+		},
+		ArithmExp: (n) => mod.walk((n as ArithmExpNode).x, visitor),
+		BraceExp: (n) => {
+			for (const e of (n as BraceExpNode).elems) mod.walk(e, visitor);
+		},
+	};
+	mod.walk(file, visitor);
+	return Array.from(new Set(tokens));
+}
+
+function parseFailureAnalysis(mod: ShellAstModule, err: unknown, src: string): ShellCommandAnalysis {
+	const tokens = rawScanTokens(src);
+	if (err instanceof mod.ParseSyntaxError) return incomplete("parse-error", CAUSE_REASON["parse-error"], [], tokens);
+	if (err instanceof mod.ParseSizeError) return incomplete("size-cap", CAUSE_REASON["size-cap"], [], tokens);
+	if (err instanceof mod.WasmLoadError || err instanceof mod.WasmRuntimeError) {
+		return incomplete("parser-unavailable", CAUSE_REASON["parser-unavailable"], [], tokens);
+	}
+	if (err instanceof mod.ShellAstError) return incomplete("unrecognized-node", CAUSE_REASON["unrecognized-node"], [], tokens);
+	return incomplete("parser-unavailable", describeError(err), [], tokens);
+}
+
+function incomplete(
+	cause: ShellAnalysisCause,
+	reason: string,
+	calls: ShellExecCall[],
+	allWordAndRedirectTokens?: readonly string[],
+): ShellCommandAnalysis {
+	return { complete: false, cause, reason, calls, ...(allWordAndRedirectTokens !== undefined ? { allWordAndRedirectTokens } : {}) };
 }
 
 interface ConstructEvent {
@@ -303,18 +376,16 @@ interface ConstructEvent {
 	node: ShellNode;
 }
 
-function analyzeParsed(mod: ShellAstModule, slice: ByteSlicer, file: ShellFile, source: string): ShellCommandAnalysis {
+function analyzeParsed(mod: ShellAstModule, slice: ByteSlicer, file: ShellFile): ShellCommandAnalysis {
 	const events = detectConstructs(mod, file);
 	const raw = collectCalls(mod, slice, file);
 	markConstructBearingCalls(raw, events);
 	const calls: ShellExecCall[] = raw.map((entry, index) => ({
 		occurrenceId: index,
 		subject: entry.complete ? entry.subject : null,
-		previousSubject: entry.complete ? entry.previousSubject : null,
 		allowSubject: !entry.complete ? null : entry.requiresRedirectAwareAllow ? entry.subject : stripTrailingHarmlessRedirects(entry.subject, true),
 		rawSubject: entry.rawSubject,
 		sourceSpan: { start: entry.start, end: entry.end },
-		chainArgv: entry.chainArgv,
 		tierNoopCdSubject: entry.rawSubject,
 		argv: entry.argv,
 		assignments: entry.assignments,
@@ -327,23 +398,18 @@ function analyzeParsed(mod: ShellAstModule, slice: ByteSlicer, file: ShellFile, 
 		cause: entry.cause,
 	}));
 
+	const allWordAndRedirectTokens = collectAllWordAndRedirectTokens(mod, slice, file);
 	// The analysis-level cause is reserved for failures where no reliable call
 	// list exists: a whole-command construct, or any flagged construct that
 	// falls outside every call's span. A construct inside one call's own span
 	// marks only that call incomplete, so its complete siblings stay decidable.
 	const analysisEvent = events.find((e) =>
 		WHOLE_COMMAND_CAUSES.has(e.cause) || !raw.some((c) => e.offset >= c.start && e.offset <= c.end));
-	if (analysisEvent !== undefined) return incomplete(analysisEvent.cause, CAUSE_REASON[analysisEvent.cause], calls);
+	if (analysisEvent !== undefined) return incomplete(analysisEvent.cause, CAUSE_REASON[analysisEvent.cause], calls, allWordAndRedirectTokens);
 	if (file.stmts.length === 0 || calls.length === 0) {
-		return incomplete("no-command", CAUSE_REASON["no-command"], calls);
+		return incomplete("no-command", CAUSE_REASON["no-command"], calls, allWordAndRedirectTokens);
 	}
-	let representable = file.last.length === 0;
-	mod.walk(file, { Stmt: (stmt) => { if (stmt.negated || stmt.comments.length > 0) representable = false; } });
-	return {
-		complete: true, cause: null, reason: null, calls,
-		canonicalJoin: renderCanonicalJoin(source, calls, representable),
-		previousCanonicalJoin: renderCanonicalJoin(source, calls.map((call) => ({ sourceSpan: call.sourceSpan, subject: call.previousSubject })), representable),
-	};
+	return { complete: true, cause: null, reason: null, calls, allWordAndRedirectTokens };
 }
 
 /**
@@ -531,9 +597,7 @@ function isPureAssignmentDecl(decl: DeclClause): boolean {
 
 interface RawCall {
 	subject: string;
-	previousSubject: string;
 	rawSubject: string;
-	chainArgv: ShellRuleWord[];
 	argv: string[];
 	assignments: string[];
 	redirects: ShellRedirect[];
@@ -578,19 +642,7 @@ function spanOf(slice: ByteSlicer, stmt: Stmt, node: { pos: { offset: number }; 
 function makeCall(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt, call: CallExprNode): RawCall {
 	const span = spanOf(slice, stmt, call);
 	const rawSubject = stripTimeoutPrefix(span.text);
-	// Capture the chain before either registry or manual wrapper unwrapping.
-	const chainArgv = call.args.map((w) => projectRuleWord(mod, slice, w));
-	const assignmentSubjects = call.assigns.map((a) => projectAssignment(mod, slice, a));
-	const redirectSubjects = stmt.redirs.map((r) => projectRedirect(mod, slice, r));
-	const previousWords = call.args.map((w) => projectRuleWord(mod, slice, w, true));
-	const previousAssignments = call.assigns.map((a) => projectAssignment(mod, slice, a, true));
-	const previousRedirects = stmt.redirs.map((r) => projectRedirect(mod, slice, r, true));
-	const subject = assignmentSubjects.some((a) => a === null)
-		? span.text
-		: renderRuleSubject(chainArgv, assignmentSubjects as ShellAssignmentSubject[], redirectSubjects);
-	const previousSubject = previousAssignments.some((a) => a === null)
-		? span.text
-		: renderRuleSubject(previousWords, previousAssignments as ShellAssignmentSubject[], previousRedirects, true);
+	const subject = rawSubject;
 	const assignments = call.assigns.map((a) => slice(a.pos.offset, a.end.offset));
 	const deepest = deepestLayer(mod, call);
 	let argv: string[];
@@ -609,17 +661,13 @@ function makeCall(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt, call: Call
 		}
 	}
 	argv = manualWrapWalk(argv);
-	const redirects = redirectsOf(mod, slice, stmt);
-	// Current projections only: the previous spellings keep the old rendering
-	// on purpose, so deny/ask safety matching stays untouched.
-	const hasActiveExpansion = chainArgv.some(isActiveExpansionWord)
-		|| assignmentSubjects.some((a) => a !== null && isActiveExpansionWord(a.value))
-		|| redirectSubjects.some((r) => isActiveExpansionWord(r.target));
+	const redirects = redirectsOf(mod, stmt);
+	const hasActiveExpansion = call.args.some((w) => wordHasActiveExpansion(mod, w, false))
+		|| call.assigns.some((a) => a.value !== null && wordHasActiveExpansion(mod, a.value, true))
+		|| stmt.redirs.some((r) => wordHasActiveExpansion(mod, r.word, false));
 	return {
 		subject,
-		previousSubject,
 		rawSubject,
-		chainArgv,
 		argv,
 		assignments,
 		redirects,
@@ -637,18 +685,17 @@ function makeDeclCall(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt, decl: 
 	const span = spanOf(slice, stmt, decl);
 	const subject = span.text;
 	const assignments = decl.args.filter((a) => a.name !== null).map((a) => slice(a.pos.offset, a.end.offset));
-	const redirects = redirectsOf(mod, slice, stmt);
+	const redirects = redirectsOf(mod, stmt);
 	return {
 		subject,
-		previousSubject: subject,
 		rawSubject: stripTimeoutPrefix(span.text),
-		chainArgv: [],
 		argv: [],
 		assignments,
 		redirects,
 		requiresRedirectAwareAllow: hasWritableRedirect(redirects),
 		hasParameterExpansion: hasParamExpansion(mod, stmt),
-		hasActiveExpansion: decl.args.some((a) => a.value !== null && isActiveExpansionWord(projectRuleWord(mod, slice, a.value, false, true))),
+		hasActiveExpansion: decl.args.some((a) => a.value !== null && wordHasActiveExpansion(mod, a.value, true))
+			|| stmt.redirs.some((r) => wordHasActiveExpansion(mod, r.word, false)),
 		complete: true,
 		cause: null,
 		start: span.start,
@@ -660,18 +707,17 @@ function makeDeclCall(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt, decl: 
 function makeTestCall(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt, test: TestClause): RawCall {
 	const span = spanOf(slice, stmt, test);
 	const subject = span.text;
-	const redirects = redirectsOf(mod, slice, stmt);
+	const redirects = redirectsOf(mod, stmt);
 	return {
 		subject,
-		previousSubject: subject,
 		rawSubject: stripTimeoutPrefix(span.text),
-		chainArgv: [],
 		argv: ["[["],
 		assignments: [],
 		redirects,
 		requiresRedirectAwareAllow: hasWritableRedirect(redirects),
 		hasParameterExpansion: hasParamExpansion(mod, stmt),
-		hasActiveExpansion: hasTestClauseExpansion(mod, test),
+		hasActiveExpansion: hasTestClauseExpansion(mod, test)
+			|| stmt.redirs.some((r) => wordHasActiveExpansion(mod, r.word, false)),
 		complete: true,
 		cause: null,
 		start: span.start,
@@ -704,30 +750,10 @@ function hasTestClauseExpansion(mod: ShellAstModule, test: TestClause): boolean 
 	return expansion;
 }
 
-/** Literal decoding is quote-context aware; the package's wordToLit retains escapes. */
-function literalRuleValue(slice: ByteSlicer, parts: readonly WordPart[], doubleQuoted = false): string {
-	return parts.map((part): string => {
-		switch (part.type) {
-			case "Lit": return doubleQuoted
-				? part.value.replace(/\\([$`"\\\n])/g, "$1")
-				: part.value.replace(/\\([\s\S])/g, "$1");
-			case "SglQuoted": return part.value;
-			case "DblQuoted": return literalRuleValue(slice, part.parts, true);
-			// These are literal for this rule contract, not runtime shell expansions.
-			case "ExtGlob": case "BraceExp": return slice(part.pos.offset, part.end.offset);
-			default: return slice(part.pos.offset, part.end.offset);
-		}
-	}).join("");
-}
-
-function projectRuleWord(mod: ShellAstModule, slice: ByteSlicer, word: Word, previous = false, assignment = false): ShellRuleWord {
-	const source = slice(word.pos.offset, word.end.offset);
-	const span = { start: word.pos.offset, end: word.end.offset };
+/** True when a Word carries active shell expansion (param/cmd/arithm/proc/glob/brace/tilde). */
+function wordHasActiveExpansion(mod: ShellAstModule, word: Word, assignment: boolean): boolean {
 	let dynamic = false;
-	let preserveSource = false;
 	const visitor: Visitor = {
-		SglQuoted: (part) => { if (part.dollar) preserveSource = true; },
-		DblQuoted: (part) => { if (part.dollar) preserveSource = true; },
 		ParamExp: () => { dynamic = true; },
 		CmdSubst: () => { dynamic = true; },
 		ArithmExp: () => { dynamic = true; },
@@ -735,22 +761,11 @@ function projectRuleWord(mod: ShellAstModule, slice: ByteSlicer, word: Word, pre
 		BraceExp: (node) => { for (const elem of node.elems) mod.walk(elem, visitor); },
 	};
 	mod.walk(word, visitor);
-	// The parser represents unquoted glob, tilde and many brace patterns as
-	// Lit nodes. Examine only top-level parts: quoted/escaped metacharacters
-	// are literals. Conservative detection may also encode inert syntax.
+	if (dynamic) return true;
 	const globSyntax = !assignment && word.parts.some((part) => part.type === "ExtGlob" || part.type === "BraceExp"
 		|| (part.type === "Lit" && hasUnquotedGlobSyntax(part.value)));
-	const tildeSyntax = word.parts.some((part, index) => part.type === "Lit" && hasUnquotedTildeSyntax(part.value, index === 0, assignment));
-	// Any glob/brace/extglob syntax, or tilde combined with a dynamic node, stays
-	// `expanding`: marker-encoded and ineligible for allow rules. Only a word
-	// whose sole expansion reason is tilde becomes the dedicated `tilde` kind.
-	// The reason is decided here, where quote context and dynamic nodes are
-	// still known, and never re-derived from the source later.
-	if (!previous && (globSyntax || (tildeSyntax && dynamic))) return { kind: "expanding", source, span };
-	if (!previous && tildeSyntax) return { kind: "tilde", source, span };
-	return dynamic ? { kind: "dynamic", source, span }
-		: preserveSource ? { kind: "source", source, span }
-		: { kind: "literal", value: literalRuleValue(slice, word.parts), source, span };
+	if (globSyntax) return true;
+	return word.parts.some((part, index) => part.type === "Lit" && hasUnquotedTildeSyntax(part.value, index === 0, assignment));
 }
 
 function hasUnquotedGlobSyntax(value: string): boolean {
@@ -769,33 +784,11 @@ function hasUnquotedTildeSyntax(value: string, firstPart: boolean, assignment: b
 	return false;
 }
 
-function projectAssignment(mod: ShellAstModule, slice: ByteSlicer, assignment: Assign, previous = false): ShellAssignmentSubject | null {
-	if (assignment.name === null || assignment.array !== null || assignment.index !== null) return null;
-	const span = { start: assignment.pos.offset, end: assignment.end.offset };
-	return {
-		name: assignment.name.value,
-		append: assignment.append,
-		value: assignment.value === null
-			? { kind: "literal", value: "", source: "", span: { start: span.end, end: span.end } }
-			: projectRuleWord(mod, slice, assignment.value, previous, true),
-		span,
-	};
-}
-
-function projectRedirect(mod: ShellAstModule, slice: ByteSlicer, redirect: Redirect, previous = false): ShellRedirectSubject {
-	return {
-		descriptor: redirect.n?.value ?? null,
-		op: redirect.op,
-		target: projectRuleWord(mod, slice, redirect.word, previous),
-		span: { start: redirect.pos.offset, end: redirect.end.offset },
-	};
-}
-
 /** Project a statement's redirects to op + statically resolved target. */
-function redirectsOf(mod: ShellAstModule, slice: ByteSlicer, stmt: Stmt): ShellRedirect[] {
+function redirectsOf(mod: ShellAstModule, stmt: Stmt): ShellRedirect[] {
 	return stmt.redirs.map((r) => ({
 		op: r.op,
-		target: projectRuleWord(mod, slice, r.word).kind === "expanding" ? null : mod.wordToLit(r.word),
+		target: wordHasActiveExpansion(mod, r.word, false) ? null : mod.wordToLit(r.word),
 	}));
 }
 

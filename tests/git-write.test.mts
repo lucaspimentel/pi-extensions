@@ -114,53 +114,53 @@ test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and reso
 	]);
 
 	assert.deepEqual(gitWriteAdapter({ action: "stage", all: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stage:${cwd}`, label: "stage" },
+		{ kind: "local-write-reversible", path: cwd, subject: `stage:${cwd}`, label: "stage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "stage", paths: ["a.ts"] }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stage:${cwd}`, label: "stage" },
-		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `stage:${resolve(cwd, "a.ts")}`, label: "stage" },
+		{ kind: "local-write-reversible", path: cwd, subject: `stage:${cwd}`, label: "stage" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "a.ts"), subject: `stage:${resolve(cwd, "a.ts")}`, label: "stage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "commit", message: "m", amend: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `commit-amend:${cwd}`, label: "amend" },
+		{ kind: "local-write-destructive", path: cwd, subject: `commit-amend:${cwd}`, label: "amend" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "stash", operation: "drop" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `stash-drop:${cwd}`, label: "stash" },
+		{ kind: "local-write-destructive", path: cwd, subject: `stash-drop:${cwd}`, label: "stash" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "restore", paths: ["a.ts"], staged: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `restore-staged:${cwd}`, label: "update repository" },
-		{ kind: "local-write", path: resolve(cwd, "a.ts"), subject: `restore-staged:${resolve(cwd, "a.ts")}`, label: "unstage" },
+		{ kind: "local-write-destructive", path: cwd, subject: `restore-staged:${cwd}`, label: "update repository" },
+		{ kind: "local-write-destructive", path: resolve(cwd, "a.ts"), subject: `restore-staged:${resolve(cwd, "a.ts")}`, label: "unstage" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `push:${cwd}`, label: "update refs" },
+		{ kind: "local-write-reversible", path: cwd, subject: `push:${cwd}`, label: "update refs" },
 		{ kind: "remote-write", subject: `push:${cwd}:origin:main`, label: "push main to origin" },
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "push", remote: "origin", ref: "main", forceWithLease: true }, cwd).effects,
 		[
-			{ kind: "local-write", path: cwd, subject: `push:${cwd}`, label: "update refs" },
+			{ kind: "local-write-reversible", path: cwd, subject: `push:${cwd}`, label: "update refs" },
 			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main`, label: "force-push main to origin (with lease)" },
 		],
 	);
 	const wt = resolve("/work/wt");
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_add", path: "../wt", branch: "feat" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_add:${cwd}`, label: "update repository" },
-		{ kind: "local-write", path: wt, subject: `worktree_add:target:${wt}`, label: "create worktree" },
+		{ kind: "local-write-destructive", path: cwd, subject: `worktree_add:${cwd}`, label: "update repository" },
+		{ kind: "local-write-destructive", path: wt, subject: `worktree_add:target:${wt}`, label: "create worktree" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt" }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_remove:${cwd}`, label: "update repository" },
-		{ kind: "local-write", path: wt, subject: `worktree_remove:target:${wt}`, label: "remove worktree" },
+		{ kind: "local-write-destructive", path: cwd, subject: `worktree_remove:${cwd}`, label: "update repository" },
+		{ kind: "local-write-destructive", path: wt, subject: `worktree_remove:target:${wt}`, label: "remove worktree" },
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "worktree_remove", path: "../wt", force: true }, cwd).effects, [
-		{ kind: "local-write", path: cwd, subject: `worktree_remove-force:${cwd}`, label: "update repository" },
-		{ kind: "local-write", path: wt, subject: `worktree_remove-force:target:${wt}`, label: "remove worktree" },
+		{ kind: "local-write-destructive", path: cwd, subject: `worktree_remove-force:${cwd}`, label: "update repository" },
+		{ kind: "local-write-destructive", path: wt, subject: `worktree_remove-force:target:${wt}`, label: "remove worktree" },
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old" }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch-delete:${cwd}`, label: "delete branch" }],
+		[{ kind: "local-write-destructive", path: cwd, subject: `branch-delete:${cwd}`, label: "delete branch" }],
 	);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "branch", operation: "delete", branch: "old", force: true }, cwd).effects,
-		[{ kind: "local-write", path: cwd, subject: `branch-delete-force:${cwd}`, label: "delete branch" }],
+		[{ kind: "local-write-destructive", path: cwd, subject: `branch-delete-force:${cwd}`, label: "delete branch" }],
 	);
 });
 
@@ -259,19 +259,17 @@ test("git_write integration: stage, commit, headless deny, push, symlink escape,
 	await gitHarness(async ({ cwd, answers, ctx, run }) => {
 		writeFileSync(join(cwd, "a.txt"), "hello\n");
 
-		answers.push("Allow once");
 		const staged = await run("git_write", { action: "stage", paths: ["a.txt"] });
 		assert.equal(staged.isError, undefined);
 
-		answers.push("Allow once");
 		const committed = await run("git_write", { action: "commit", message: "initial" });
 		assert.equal(committed.isError, undefined);
 		const author = execFileSync("git", ["log", "-1", "--format=%an"], { cwd, encoding: "utf8" }).trim();
 		assert.equal(author, "Test User");
 
-		// Headless deny
+		// Headless deny on destructive local write (commit --amend)
 		ctx.hasUI = false;
-		const headless = await run("git_write", { action: "commit", message: "blocked" });
+		const headless = await run("git_write", { action: "commit", message: "blocked", amend: true });
 		assert.equal(headless.block, true);
 		assert.match(headless.reason, /headless structured prompts deny/);
 		ctx.hasUI = true;

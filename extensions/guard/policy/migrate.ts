@@ -29,9 +29,8 @@ import { constants, copyFileSync, existsSync, lstatSync, readFileSync } from "no
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { GuardConfig } from "./config.ts";
-import { dedupe, loadProjectConfigRaw, loadUserConfigRaw } from "./config.ts";
+import { dedupe, loadProjectConfigRaw, loadUserConfigRaw, mergeGuardConfigPatch } from "./config.ts";
 import { canonicalizeRuleString, formatExactToolRule } from "./rules.ts";
-import { mergeGuardConfigPatch } from "./suggest.ts";
 
 /**
  * Command prefixes whose allow rules look like project-code runners: running

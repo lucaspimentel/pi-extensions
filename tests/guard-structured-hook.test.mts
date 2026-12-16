@@ -40,7 +40,7 @@ const adapter = (input: any) => {
 	if (!input || typeof input.source !== "string" || typeof input.destination !== "string") throw new Error("bad input");
 	return { identity: JSON.stringify(input), summary: `copy ${input.source} to ${input.destination}`, effects: [
 		{ kind: "local-read" as const, path: input.source, subject: `read:${input.source}`, label: "read" },
-		{ kind: "local-write" as const, path: input.destination, subject: `write:${input.destination}`, label: "write" },
+		{ kind: "local-write-destructive" as const, path: input.destination, subject: `write:${input.destination}`, label: "write" },
 	] };
 };
 
@@ -51,7 +51,7 @@ const readAdapter = (input: any) => {
 
 const writeAdapter = (input: any) => {
 	if (!input || typeof input.path !== "string") throw new Error("bad input");
-	return { identity: JSON.stringify(input), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write" as const, path: input.path, subject: input.path, label: "write" }] };
+	return { identity: JSON.stringify(input), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] };
 };
 
 async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void, toolName = "test_copy") {
@@ -420,10 +420,14 @@ test("remote configured allows authorize across non-research profiles and remote
 			if (profile === "readonly") assert.equal(result.block, true, profile);
 			else assert.equal(result, undefined, profile);
 			assert.deepEqual(options, [], `allowlisted remote call must not prompt in ${profile}`);
-			if (profile !== "readonly") {
+			if (profile === "work") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
 				assert.deepEqual(options, ["Allow once", "Deny"], `unruled remote dialog must never offer saves in ${profile}`);
+			} else if (profile === "yolo") {
+				const unruled = await call({ target: "other" });
+				assert.equal(unruled, undefined, profile);
+				assert.deepEqual(options, [], `unruled remote dialog must not prompt in ${profile}`);
 			}
 		}
 		assert.ok(entries.some((entry: any) => entry.outcome === "deny"));
@@ -438,11 +442,11 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		answers.push("Allow once");
 		assert.equal(await call({ source: join(cwd, "a"), destination: join(cwd, "b") }), undefined);
 		const title = titles[0];
-		assert.match(title.split("\n")[0], /^guard: test_copy: requires approval/);
+		assert.match(title.split("\n")[0], /^guard: test_copy: destructive write /);
 		assert.equal(title.split("\n")[1], `copy ${join(cwd, "a")} to ${join(cwd, "b")}`);
 		const lines = title.split("\n");
-		assert.ok(lines.includes(`  local-read   read .${sep}a`), title);
-		assert.ok(lines.includes(`  local-write  write .${sep}b`), title);
+		assert.ok(lines.some((l) => l.trim() === `local-read               read .${sep}a`), title);
+		assert.ok(lines.includes(`  local-write-destructive  write .${sep}b`), title);
 		assert.doesNotMatch(title, /Effects:/);
 		assert.doesNotMatch(title, /[{}]/);
 		const record = entries.at(-1);
@@ -451,9 +455,9 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		assert.equal(record.display, title);
 		assert.deepEqual(record.effects, [
 			{ kind: "local-read", path: join(cwd, "a"), subject: `read:${join(cwd, "a")}` },
-			{ kind: "local-write", path: join(cwd, "b"), subject: `write:${join(cwd, "b")}` },
+			{ kind: "local-write-destructive", path: join(cwd, "b"), subject: `write:${join(cwd, "b")}` },
 		]);
-		assert.equal(record.reason, `structured tool requires approval: write:${join(cwd, "b")}`);
+		assert.equal(record.reason, `destructive write (${join(cwd, "b")})`);
 	});
 });
 
@@ -485,13 +489,13 @@ test("a record is written for a deny and a headless refusal with the title that 
 		assert.equal(denied.block, true);
 		assert.match(denied.reason, /tool rule denies/);
 		assert.equal(entries.at(-1).outcome, "deny");
-		assert.equal(entries.at(-1).display.split("\n")[0], "guard: test_copy: denied by a tool rule");
+		assert.match(entries.at(-1).display.split("\n")[0], /^guard: test_copy: tool rule denies /);
 		assert.match(entries.at(-1).reason, /tool rule denies/);
 	});
 });
 
 test("a structured call with no summary fails closed before any dialog", async () => {
-	const brokenAdapter = (input: any) => ({ identity: JSON.stringify(input), effects: [{ kind: "local-write" as const, path: input.path, subject: input.path, label: "write" }] });
+	const brokenAdapter = (input: any) => ({ identity: JSON.stringify(input), effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] });
 	await harness(async ({ call, ctx, entries, executed }) => {
 		let dialogOpened = false;
 		ctx.ui.select = async () => { dialogOpened = true; return "Allow once"; };
@@ -508,13 +512,13 @@ test("a structured call with no summary fails closed before any dialog", async (
 
 test("display-only changes never block the call, execution changes never pass", async () => {
 	let counter = 0;
-	const driftingSummary = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path} (${++counter})`, summaryCoversEffects: true, effects: [{ kind: "local-write" as const, path: input.path, subject: input.path, label: "write" }] });
+	const driftingSummary = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path} (${++counter})`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] });
 	await harness(async ({ call, answers, ctx }) => {
 		answers.push("Allow once");
 		assert.equal(await call({ path: join(ctx.cwd, "a") }), undefined, "a changing summary is display only");
 	}, driftingSummary);
 	let subjectCounter = 0;
-	const driftingSubject = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write" as const, path: input.path, subject: `${input.path}:${++subjectCounter}`, label: "write" }] });
+	const driftingSubject = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: `${input.path}:${++subjectCounter}`, label: "write" }] });
 	await harness(async ({ call, answers, ctx }) => {
 		answers.push("Allow once");
 		const result = await call({ path: join(ctx.cwd, "a") });

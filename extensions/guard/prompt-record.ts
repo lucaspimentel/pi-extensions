@@ -15,10 +15,13 @@
  */
 import { STRUCTURED_ROW_CAP, truncateCommand } from "./prompt-flow.ts";
 import { DialogCancelledError } from "./dialogs.ts";
-import { RuntimeNotReadyError } from "./runtime.ts";
-import type { DecisionAction, GuardCall } from "./policy/decision.ts";
+import type { DecisionAction } from "./policy/bash-eval.ts";
 import { classificationName } from "./policy/rules.ts";
 import type { ShellCommandAnalysis } from "./policy/shellast.ts";
+import type { GuardCall } from "./policy/state.ts";
+
+/** Thrown when a dialog or policy check becomes stale across a policy/cwd transition. */
+export class RuntimeNotReadyError extends Error {}
 
 /** Session entry type of one prompt or refusal record. */
 export const GUARD_PROMPT_CUSTOM_TYPE = "guard-prompt-v2";

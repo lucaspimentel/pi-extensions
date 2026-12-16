@@ -152,7 +152,7 @@ const COMPLETE_CASES: ReadonlyArray<readonly [string, { argv: string[]; assignme
 	["command ls", { argv: ["ls"], subject: "command ls" }],
 	["xargs -0 rm", { argv: ["rm"] }],
 	["sudo rm -rf /", { argv: ["rm", "-rf", "/"] }],
-	["timeout 5 ls", { argv: ["ls"], subject: "timeout 5 ls" }],
+	["timeout 5 ls", { argv: ["ls"], subject: "ls" }],
 	["TZ=UTC date +%F", { argv: ["date", "+%F"], assignments: ["TZ=UTC"] }],
 	["X=é env", { argv: ["env"], assignments: ["X=é"] }],
 	["result=$?", { argv: [], assignments: ["result=$?"], pureAssignment: true }],
@@ -234,11 +234,11 @@ test("$ expansion in a redirect target is reported", async () => {
 
 test("active expansion is flagged per call across chain args, assignments, redirects, decls and tests", async () => {
 	resetShellAstLoad();
-	for (const command of ["custom /tmp/*", "custom $HOME", 'custom "$HOME"', "X=$V custom", "custom x > /tmp/*", "export X=$Y", "[[ -f $X ]]", "custom ~/x*", "custom ~/$N"]) {
+	for (const command of ["custom /tmp/*", "custom $HOME", 'custom "$HOME"', "X=$V custom", "custom x > /tmp/*", "export X=$Y", "[[ -f $X ]]", "custom ~/x*", "custom ~/$N", "custom ~/x", "custom ~user/x", "export X=~/bin"]) {
 		const analysis = await analyzeHostCommand(command);
 		assert.equal(analysis.calls[0].hasActiveExpansion, true, command);
 	}
-	for (const command of ["custom arg", "custom $'x'", 'custom $"x"', "custom '/tmp/*'", "custom '\\*'", "export X=1", "[[ a == b ]]", "custom ~/x", "custom ~user/x", "export X=~/bin"]) {
+	for (const command of ["custom arg", "custom $'x'", 'custom $"x"', "custom '/tmp/*'", "custom '\\*'", "export X=1", "[[ a == b ]]"]) {
 		const analysis = await analyzeHostCommand(command);
 		assert.equal(analysis.calls[0].hasActiveExpansion, false, command);
 	}
@@ -265,7 +265,7 @@ test("a literal tilde in a redirect target remains quoted in the canonical subje
 	resetShellAstLoad();
 	const result = await analyzeHostCommand("echo hi > /tmp/runner~1/out");
 	assert.equal(result.complete, true);
-	assert.equal(result.calls[0].subject, "echo hi > '/tmp/runner~1/out'");
+	assert.equal(result.calls[0].subject, "echo hi > /tmp/runner~1/out");
 	assert.equal(result.calls[0].requiresRedirectAwareAllow, true);
 });
 
@@ -274,7 +274,7 @@ test("a harmless descriptor dup is appended but stripped from allowSubject", asy
 	const result = await analyzeHostCommand("echo hi 2>&1");
 	assert.equal(result.complete, true);
 	const call = result.calls[0];
-	assert.equal(call.subject, "echo hi 2>& 1");
+	assert.equal(call.subject, "echo hi 2>&1");
 	assert.equal(call.rawSubject, "echo hi 2>&1");
 	assert.equal(call.requiresRedirectAwareAllow, false);
 	assert.equal(call.allowSubject, "echo hi");
@@ -362,20 +362,12 @@ test("a construct nested in arithmetic or brace expansion is still flagged", asy
 	assert.equal(arith.calls[0].cause, "command-substitution");
 });
 
-test("both canonical joins preserve UTF-8 offsets, operators and incomplete boundaries", async () => {
+test("multibyte command subjects preserve UTF-8 offsets and raw spelling", async () => {
 	const result = await analyzeHostCommand('custom café && custom "é" /tmp/*');
-	const source = "/tmp/*";
-	assert.equal(result.calls[1].subject, `custom é @guard:exp:${Buffer.from(source).toString("hex")}`);
-	assert.equal(result.calls[1].previousSubject, "custom é '/tmp/*'");
-	assert.equal(result.previousCanonicalJoin, "custom café && custom é '/tmp/*'");
-	assert.equal(result.canonicalJoin, `custom café && ${result.calls[1].subject}`);
-	for (const command of ['custom /* # tail', '! custom /*', 'custom $(date)']) {
-		const analysis = await analyzeHostCommand(command);
-		assert.equal(analysis.canonicalJoin, null, command);
-		assert.equal(analysis.previousCanonicalJoin, null, command);
-	}
-	const failed = await analyzeHostCommand("custom '");
-	assert.equal(failed.previousCanonicalJoin, null);
+	assert.equal(result.calls[0].subject, "custom café");
+	assert.equal(result.calls[1].subject, 'custom "é" /tmp/*');
+	assert.equal(result.calls[1].rawSubject, 'custom "é" /tmp/*');
+	assert.equal(result.calls[1].hasActiveExpansion, true);
 });
 
 // ── Per-call completeness names the offending step ──────────────────────────

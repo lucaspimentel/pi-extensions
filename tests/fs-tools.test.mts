@@ -99,25 +99,25 @@ test("fs adapters normalize paths, encode subjects, and reject invalid inputs", 
 	]);
 
 	assert.deepEqual(fsManageAdapter({ action: "mkdir", path: "out" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "out"), subject: `mkdir:${resolve(cwd, "out")}`, label: "create directory" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "out"), subject: `mkdir:${resolve(cwd, "out")}`, label: "create directory" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `move:source:${resolve(cwd, "a")}`, label: "move from" },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `move:destination:${resolve(cwd, "b")}`, label: "move to" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "a"), subject: `move:source:${resolve(cwd, "a")}`, label: "move from" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "b"), subject: `move:destination:${resolve(cwd, "b")}`, label: "move to" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd).effects, [
 		{ kind: "local-read", path: resolve(cwd, "a"), subject: `copy:read:${resolve(cwd, "a")}`, label: "read" },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `copy:write:${resolve(cwd, "b")}`, label: "write" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "b"), subject: `copy:write:${resolve(cwd, "b")}`, label: "write" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "remove", path: "a" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `remove:${resolve(cwd, "a")}`, label: "remove" },
+		{ kind: "local-write-destructive", path: resolve(cwd, "a"), subject: `remove:${resolve(cwd, "a")}`, label: "remove" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd).effects, [
-		{ kind: "local-write", path: resolve(cwd, "a"), subject: `chmod:${resolve(cwd, "a")}`, label: "chmod 0755" },
+		{ kind: "local-write-destructive", path: resolve(cwd, "a"), subject: `chmod:${resolve(cwd, "a")}`, label: "chmod 0755" },
 	]);
 	assert.deepEqual(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd).effects, [
 		{ kind: "local-read", path: resolve(cwd, "a"), subject: `ln:read:${resolve(cwd, "a")}`, label: "link target" },
-		{ kind: "local-write", path: resolve(cwd, "b"), subject: `ln:write:${resolve(cwd, "b")}`, label: "create link" },
+		{ kind: "local-write-reversible", path: resolve(cwd, "b"), subject: `ln:write:${resolve(cwd, "b")}`, label: "create link" },
 	]);
 
 	for (const bad of [

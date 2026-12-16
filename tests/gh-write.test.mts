@@ -741,10 +741,14 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 						assert.equal(res.details.outcome, "applied", profile);
 					}
 					assert.deepEqual(seenOptions, [], profile);
-					if (profile !== "readonly") {
+					if (profile === "work") {
 						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 						assert.equal(unruled.details.outcome, "applied", profile);
 						assert.deepEqual(seenOptions, ["Allow once", "Deny"], profile);
+					} else if (profile === "yolo") {
+						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
+						assert.equal(unruled.details.outcome, "applied", profile);
+						assert.deepEqual(seenOptions, [], profile);
 					}
 				}
 				// An un-allowlisted subject still prompts once in work; ask rule prompts in work; deny rule blocks without prompting even in work/yolo.

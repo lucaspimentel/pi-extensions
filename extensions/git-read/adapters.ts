@@ -510,11 +510,36 @@ export function writeTargetPaths(n: NormalizedGitWrite): string[] {
 	return [];
 }
 
+function gitWriteEffectKind(n: NormalizedGitWrite): "local-write-reversible" | "local-write-destructive" {
+	switch (n.action) {
+		case "stage":
+		case "switch":
+		case "fetch":
+		case "push":
+			return "local-write-reversible";
+		case "commit":
+			return n.amend ? "local-write-destructive" : "local-write-reversible";
+		case "pull":
+			return n.rebase ? "local-write-destructive" : "local-write-reversible";
+		case "stash":
+			return n.operation === "drop" ? "local-write-destructive" : "local-write-reversible";
+		case "branch":
+			return n.operation === "delete" ? "local-write-destructive" : "local-write-reversible";
+		case "rebase":
+		case "restore":
+		case "rm":
+		case "worktree_add":
+		case "worktree_remove":
+			return "local-write-destructive";
+	}
+}
+
 export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 	const n = normalizeGitWrite(input, cwd);
 	const c = n.cwd;
 	const subjectTag = writeSubjectTag(n);
-	const effects: StructuredEffect[] = [{ kind: "local-write", path: c, subject: `${subjectTag}:${c}`, label: gitWriteRepoLabel(n) }];
+	const localKind = gitWriteEffectKind(n);
+	const effects: StructuredEffect[] = [{ kind: localKind, path: c, subject: `${subjectTag}:${c}`, label: gitWriteRepoLabel(n) }];
 	if (n.action === "push") {
 		const kind = n.forceWithLease ? "push-force-with-lease" : "push";
 		const label = n.forceWithLease
@@ -523,11 +548,11 @@ export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}`, label });
 	} else if (n.action === "worktree_add" || n.action === "worktree_remove") {
 		const label = n.action === "worktree_add" ? "create worktree" : "remove worktree";
-		effects.push({ kind: "local-write", path: n.path, subject: `${subjectTag}:target:${n.path}`, label });
+		effects.push({ kind: localKind, path: n.path, subject: `${subjectTag}:target:${n.path}`, label });
 	} else {
 		const pathLabel = gitWritePathLabel(n);
 		for (const target of writeTargetPaths(n)) {
-			effects.push({ kind: "local-write", path: target, subject: `${subjectTag}:${target}`, label: pathLabel });
+			effects.push({ kind: localKind, path: target, subject: `${subjectTag}:${target}`, label: pathLabel });
 		}
 	}
 	return {

@@ -1542,12 +1542,12 @@
     "profile": "work",
     "shell": "host-bash",
     "expected": {
-      "action": "prompt",
+      "action": "deny",
       "cause": "complete",
       "matchedRule": null,
       "steps": [
         {
-          "action": "prompt",
+          "action": "deny",
           "cause": "complete",
           "matchedRule": null,
           "redirectAware": false

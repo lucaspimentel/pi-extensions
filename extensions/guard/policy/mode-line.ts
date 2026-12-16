@@ -21,11 +21,18 @@ import { hostShellCell, isProfile, writeEditCell, type Profile } from "./profile
 /** Prompt-section name carrying the line. Must match pi's section-name pattern. */
 export const GUARD_STATE_SECTION = "guard_state";
 
+/** Prompt-section name carrying tool routing guidelines. */
+export const GUARD_GUIDELINES_SECTION = "guard_guidelines";
+
+/** Routing guidelines injected via before_agent_start so models prefer structured tools over raw shell. */
+export const GUARD_ROUTING_GUIDELINES = [
+	"Prefer structured tools over raw bash when available: use read/ffgrep/fffind/fs_list for file inspection, fs_manage for filesystem operations, git_read/git_write for git, and gh_read/gh_write for GitHub.",
+	"Read GitHub and local git state with gh_read and git_read instead of shell commands: gh_read is allowed as a read, while a raw `gh api` read may prompt; fan several GitHub reads out from one codemode script when needed.",
+	"In work (solo) mode, bash commands that expand $VAR or $(...) are ineligible for persistent glob allow rules and prompt: inline known literal values when possible, and keep variables where they do real work.",
+].join("\n");
+
 /** Shown when the session's inheritance contract is invalid (no runtime exists). */
 export const GUARD_STATE_BLOCKED_INHERITANCE = "guard: session blocked (inherited contract invalid); tool execution denied";
-
-/** Shown when the runtime recorded an unresolved teardown failure. */
-export const GUARD_STATE_BLOCKED_TEARDOWN = "guard: execution blocked (unresolved teardown); tool execution denied";
 
 /** Shown instead of the state line when a clause cannot be resolved. */
 export const GUARD_STATE_FALLBACK = "guard: initialized; effective state unavailable";
@@ -35,8 +42,6 @@ export interface GuardStateSectionInput {
 	initialized: boolean;
 	/** The invalid-inheritance reason, or null for an ordinary session. */
 	inheritanceError: string | null;
-	/** Runtime teardown failure, or null while the runtime is healthy. */
-	teardownFailure: string | null;
 	profile: Profile;
 	/** The inherited profile while the constraint is valid, else null. */
 	inheritedProfile: Profile | null;
@@ -57,7 +62,6 @@ export interface GuardStateSectionInput {
 export function renderGuardStateSection(input: GuardStateSectionInput): string | null {
 	if (!input.initialized) return null;
 	if (input.inheritanceError !== null) return GUARD_STATE_BLOCKED_INHERITANCE;
-	if (input.teardownFailure !== null) return GUARD_STATE_BLOCKED_TEARDOWN;
 	// Resolve every clause before joining: an unresolvable one must not leave a
 	// half-truth on screen.
 	const profile = profileClause(input);

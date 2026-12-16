@@ -1,6 +1,6 @@
 /**
  * Pure session-state helpers for profiles.
- * Runtime teardown precedes every mutation and publication in index.ts.
+ * Policy transitions and dialog invalidation precede publication in index.ts.
  * The footer, profile event and observation hook consume the derived views.
  *
  * Session-only: every session starts at "work"; nothing is persisted.
@@ -10,10 +10,65 @@
  */
 
 import type { ResolvedGuardConfig } from "./config.ts";
-import { classifyToolCall, type ToolClass } from "./classes.ts";
-import type { GuardCall, PolicyState } from "./decision.ts";
+import { isExfilCapableFetch, type PolicyState } from "./effects.ts";
 import { DEFAULT_PROFILE, detectSandbox, nextProfile, profileFooterLabel, type Profile } from "./profiles.ts";
 import type { InheritanceConstraint } from "./inheritance.ts";
+
+export type ToolClass =
+	| "host-shell"
+	| "local-read"
+	| "local-write"
+	| "exfil-remote-read"
+	| "remote-read"
+	| "remote-write"
+	| "meta";
+
+export type GuardCall =
+	| { kind: "host-shell"; shell: "host-bash" | "pwsh"; command: string }
+	| { kind: "local-read"; tool: string; path?: string }
+	| { kind: "local-write"; tool: string; path?: string }
+	| { kind: "web-fetch"; url: string }
+	| { kind: "remote-read"; tool: string; input?: Record<string, unknown> }
+	| { kind: "remote-write"; tool: string; input?: Record<string, unknown> }
+	| { kind: "meta"; tool: string };
+
+const HOST_SHELL_TOOLS = new Set(["bash", "sh", "zsh", "powershell", "pwsh"]);
+const LOCAL_READ_TOOLS = new Set([
+	"read", "grep", "find", "ls", "fffind", "ffgrep",
+	"session_search", "session_excerpt", "git_read", "fs_list",
+]);
+const LOCAL_WRITE_TOOLS = new Set([
+	"write", "edit", "fs_manage", "git_write",
+	"memory_write", "memory_forget", "memory_restore", "scratchpad",
+]);
+const REMOTE_READ_TOOLS = new Set(["web_search", "gh_read", "gitlab_read", "jira_read", "subagent_list"]);
+const REMOTE_WRITE_TOOLS = new Set(["gh_write", "jira_update", "subagent", "ask_advisor"]);
+const META_TOOLS = new Set([
+	"request_read_access", "ask_user_question", "record_advisor_outcome",
+	"advisor_config", "memory_read", "memory_search", "memory_status", "codemode",
+]);
+
+export function classifyToolCall(
+	toolName: string,
+	input: Record<string, unknown>,
+	config: ResolvedGuardConfig,
+	getAnnotations?: (name: string) => { readOnlyHint?: boolean; destructiveHint?: boolean } | undefined,
+): ToolClass {
+	const lower = toolName.toLowerCase();
+	if (HOST_SHELL_TOOLS.has(lower)) return "host-shell";
+	if (lower === "web_fetch") {
+		const url = typeof input.url === "string" ? input.url : "";
+		return isExfilCapableFetch(url, config) ? "exfil-remote-read" : "remote-read";
+	}
+	if (LOCAL_READ_TOOLS.has(lower)) return "local-read";
+	if (LOCAL_WRITE_TOOLS.has(lower)) return "local-write";
+	if (REMOTE_READ_TOOLS.has(lower)) return "remote-read";
+	if (REMOTE_WRITE_TOOLS.has(lower)) return "remote-write";
+	if (META_TOOLS.has(lower)) return "meta";
+	const ann = getAnnotations?.(toolName);
+	if (ann?.readOnlyHint === true && ann?.destructiveHint !== true) return "remote-read";
+	return "remote-write";
+}
 
 export interface GuardSessionState {
 	profile: Profile;
@@ -161,11 +216,7 @@ export function mapToolCallToGuardCall(
 	config: ResolvedGuardConfig,
 	getAnnotations?: (name: string) => { readOnlyHint?: boolean; destructiveHint?: boolean } | undefined,
 ): MappedToolCall {
-	const cls = classifyToolCall(toolName, input, {
-		toolClasses: config.toolClasses,
-		webFetchAllow: config.webFetchAllow,
-		getAnnotations,
-	});
+	const cls = classifyToolCall(toolName, input, config, getAnnotations);
 	switch (cls) {
 		case "host-shell": {
 			// pi's built-in "powershell" tool shares the pwsh shell tier, so

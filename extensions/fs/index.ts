@@ -3,8 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { chmodSync, closeSync, cpSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, rmdirSync, rmSync, renameSync, symlinkSync, unlinkSync, constants } from "node:fs";
 import { join } from "node:path";
-import { maskedReadPathReason, type PolicyState } from "../guard/policy/decision.ts";
-import { maskReadCell } from "../guard/policy/profiles.ts";
+import { maskedReadPathReason, type PolicyState } from "../guard/policy/effects.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { chmodMode, LS_DEFAULT_LIMIT, LS_MAX_LIMIT, normalizeFsList, normalizeFsManage, type FsListAction, type FsManageAction, type NormalizedFsList } from "./adapters.ts";
 import { containsProtectedDescendant, isCwdOrAncestorOrRoot, isProtectedLexicalOrReal, pathExistsLstat, readRefusal, tryRealpath, writeRefusal } from "./safety.ts";
@@ -56,7 +55,7 @@ function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, polic
 	const refusal = readRefusal(normalized.path, policy);
 	if (refusal) return errorResult("fs_list", "ls", refusal);
 	const entries = readdirSync(normalized.path, { withFileTypes: true });
-	const maskConfig = policy !== null && maskReadCell(policy.profile) !== "allow" ? policy.config : null;
+	const maskConfig = policy !== null ? policy.config : null;
 	let maskedOmitted = 0;
 	const visible: string[] = [];
 	for (const entry of entries) {

@@ -3,7 +3,7 @@ import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isCwdOrAncestorOrRoot, pathExistsLstat, readRefusal, writeRefusal } from "../fs/safety.ts";
-import type { PolicyState } from "../guard/policy/decision.ts";
+import type { PolicyState } from "../guard/policy/effects.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
 import { buildGitWriteArgv, normalizeGitWrite, writeTargetPaths, type GitWriteAction, type NormalizedGitWrite } from "./adapters.ts";

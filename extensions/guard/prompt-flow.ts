@@ -17,10 +17,11 @@
  * result.
  */
 
-import type { ConfigScope, SuggestedPatch } from "./policy/suggest.ts";
-import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult } from "./policy/save.ts";
+import type { ConfigScope } from "./policy/config.ts";
+import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult, type SuggestedPatch } from "./policy/save.ts";
 import type { ToolRule } from "./policy/rules.ts";
-import type { Decision, GuardCall, HostShellExplanation } from "./policy/decision.ts";
+import type { Decision, HostShellExplanation } from "./policy/bash-eval.ts";
+import type { GuardCall } from "./policy/state.ts";
 import type { Profile } from "./policy/profiles.ts";
 import type { StructuredCall } from "./policy/structured.ts";
 import { displayPath } from "../shared/display-path.ts";
@@ -58,6 +59,7 @@ export function switchProfileLabel(profile: Profile): string {
 }
 
 export type ReadFlowOutcome =
+	| { kind: "allow-once" }
 	| { kind: "grant-session" }
 	| { kind: "save-root"; scope: ConfigScope; root: string; previewText: string }
 	| { kind: "deny"; steering: SteeringText }
@@ -284,6 +286,10 @@ function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
 	// be the only description of an effect the user cannot compare text for.
 	if (sanitizeDisplayText(target) !== target) return false;
 	if (effect.kind === "remote-write") return namesWhole(call.summary, effect.subject);
+	if (effect.kind === "local-exec") {
+		if (sanitizeDisplayText(effect.subject) !== effect.subject) return false;
+		return namesWhole(call.summary, effect.subject) && (namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd)));
+	}
 	return namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd));
 }
 
@@ -308,6 +314,8 @@ function structuredTitleLines(input: StructuredTitleInput): string[] {
 		shown++;
 		if (effect.kind === "remote-write") {
 			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label}`, `  ${" ".repeat(width)}  (${effect.subject})`);
+		} else if (effect.kind === "local-exec") {
+			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} (${effect.subject}) in ${displayPath(effect.path, cwd)}`);
 		} else {
 			lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} ${displayPath(effect.path, cwd)}`);
 		}
@@ -781,6 +789,10 @@ export interface ReadGrantPromptDeps {
 	signal: AbortSignal;
 	/** Optional suffix appended to the title's first line, marking the requester as a nested tool call. */
 	originSuffix?: string;
+	/** Optional tool label for the prompt title (defaults to "request_read_access"). */
+	toolLabel?: string;
+	/** When true (built-in read out-of-root prompt), offers "Allow once" as the first option. */
+	allowOnce?: boolean;
 	requestPath: string;
 	suggestedRoot: string;
 	scopes: readonly ConfigScope[];
@@ -790,26 +802,30 @@ export interface ReadGrantPromptDeps {
 }
 
 /**
- * Run the read-grant flow: session grant (unchanged semantics), persistent
- * project/user root saves through an editor and separate preview, and
- * explicit denial with optional steering. Cancellation of a root save grants
- * nothing and is not an explicit denial.
+ * Run the read-grant flow: optional allow-once (for built-in read), session
+ * grant, persistent project/user root saves through an editor and separate
+ * preview, and explicit denial with optional steering. Cancellation of a root
+ * save grants nothing and is not an explicit denial.
  */
 export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<ReadFlowOutcome> {
 	const { io, signal } = deps;
 	const editorAvailable = typeof io.editor === "function";
-	const title = [
-		`request_read_access requests read-only access${deps.originSuffix ?? ""}`,
+	const toolLabel = deps.toolLabel ?? "request_read_access";
+	const titleLines = [
+		`${toolLabel} requests read-only access${deps.originSuffix ?? ""}`,
 		"",
 		"Path:",
 		`  ${deps.requestPath}`,
 		"",
 		"Suggested root:",
 		`  ${deps.suggestedRoot}`,
-		"",
-		"Nothing is re-run after a grant; re-run the read yourself",
-	].join("\n");
+	];
+	if (!deps.allowOnce) {
+		titleLines.push("", "Nothing is re-run after a grant; re-run the read yourself");
+	}
+	const title = titleLines.join("\n");
 	const options = [
+		...(deps.allowOnce ? ["Allow once"] : []),
 		"Grant for session",
 		...(editorAvailable ? deps.scopes.map((scope) => `Save for ${scope}`) : []),
 		"Deny",
@@ -817,6 +833,7 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 	const answer = await io.select(title, options, signal);
 	// Initial selector cancellation grants nothing (and skips steering).
 	if (answer === undefined) return { kind: "no-grant" };
+	if (deps.allowOnce && answer === "Allow once") return { kind: "allow-once" };
 	if (answer === "Grant for session") return { kind: "grant-session" };
 	if (answer === "Deny") {
 		return { kind: "deny", steering: await collectSteering(io, signal, `read request denied: ${deps.requestPath}`) };

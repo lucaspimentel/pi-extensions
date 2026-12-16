@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { userConfigPath, projectConfigPath, mergeConfig, saveProjectConfig, saveUserConfig, withGuardConfigTransaction, type GuardConfig } from "../extensions/guard/policy/config.ts";
-import { decide } from "../extensions/guard/policy/decision.ts";
+import { evaluateEffect, isExfilCapableFetch, toEffectEvalContext } from "../extensions/guard/policy/effects.ts";
 import { computeMigration, backupConfigFile, looksLikeProjectCodeRunner } from "../extensions/guard/policy/migrate.ts";
 
 const tempDirs: string[] = [];
@@ -298,8 +298,9 @@ test("migrate normalizes existing guard.json files (hostBash, webFetchAllow, too
 
 	// Migrated web_fetch(...) rules preserve URL matching semantics.
 	const afterCfg = mergeConfig(report.user.nextConfig, {}, cwd, home);
-	assert.equal(decide({ profile: "work", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url: "https://keep.example.com/a/b" }, null).action, "allow");
-	assert.equal(decide({ profile: "work", config: afterCfg, cwd, interactive: true, inherited: false }, { kind: "web-fetch", url: "https://other.example.com/a" }, null).action, "prompt");
+	const evalCtx = toEffectEvalContext({ profile: "work", sandbox: false, config: afterCfg, cwd, interactive: true, inherited: false });
+	assert.equal(evaluateEffect({ kind: "remote-read", tool: "web_fetch", url: "https://keep.example.com/a/b", unallowlistedWebFetch: isExfilCapableFetch("https://keep.example.com/a/b", afterCfg) }, evalCtx).action, "allow");
+	assert.equal(evaluateEffect({ kind: "remote-read", tool: "web_fetch", url: "https://other.example.com/a", unallowlistedWebFetch: isExfilCapableFetch("https://other.example.com/a", afterCfg) }, evalCtx).action, "prompt");
 });
 
 test("backupConfigFile refuses symlink source and symlink .bak target, and does not clobber existing .bak", () => {

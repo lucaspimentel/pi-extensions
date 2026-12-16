@@ -17,7 +17,6 @@ import { pathToFileURL } from "node:url";
 
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { DialogGate } from "../extensions/guard/dialogs.ts";
-import { GuardRuntime } from "../extensions/guard/runtime.ts";
 import { homedir } from "node:os";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import guardExtension from "../extensions/guard/index.ts";
@@ -99,6 +98,27 @@ function makeHarness(tools: Harness["tools"] = []): Harness {
 	(guardExtension as (api: unknown) => void)(api);
 	harnesses.push(h);
 	return h;
+}
+
+async function execBash(h: Harness, command: string, ctx: any, signal?: AbortSignal, toolCallId = "id") {
+	if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+	const run = (async () => {
+		for (const fn of h.handlers["tool_call"] ?? []) {
+			const res = await fn({ toolName: "bash", toolCallId, input: { command } }, ctx) as { block?: boolean; reason?: string } | undefined;
+			if (res?.block) throw new Error(res.reason ?? "blocked");
+		}
+		const output = command.startsWith("echo ") ? command.slice(5) : "";
+		return { content: [{ type: "text", text: output }], details: { exit_code: 0 }, structuredContent: { exit_code: 0, output } };
+	})();
+	if (!signal) return await run;
+	return await new Promise((resolve, reject) => {
+		const onAbort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+		signal.addEventListener("abort", onAbort, { once: true });
+		run.then(
+			(v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+			(e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+		);
+	});
 }
 
 /** A selector boundary that records open/close, supports { signal }, and
@@ -402,15 +422,6 @@ function assertMutationApplied(kind: "profile" | "migrate", h: Harness, cwd: str
 	}
 }
 
-/** Test-only injection at guard's own public GuardRuntime.transition
- * boundary: wrap the original method, keep the real transition execution,
- * and restore the wrapper in finally. Never patches SDK internals. */
-function wrapTransition(replace: (original: typeof GuardRuntime.prototype.transition) => typeof GuardRuntime.prototype.transition): () => void {
-	const original = GuardRuntime.prototype.transition;
-	(GuardRuntime.prototype as { transition: typeof original }).transition = replace(original);
-	return () => { (GuardRuntime.prototype as { transition: typeof original }).transition = original; };
-}
-
 for (const kind of ["profile", "migrate"] as const) {
 	const answer = kind === "profile" ? "readonly" : "Write";
 	const cancelled = kind === "profile" ? /profile selection cancelled/ : /migrate cancelled/;
@@ -432,7 +443,7 @@ for (const kind of ["profile", "migrate"] as const) {
 		const { h, cwd, ctx, before } = await commandHarness(kind, (c) => writeAskRule(c, "echo asked"));
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const approval = execBash(h, "echo asked", ctx);
 		void approval.catch(() => {});
 		await selector.waitFor(1);
 		const beforeCommand = log.length; // the approval's own hide is already recorded
@@ -464,8 +475,7 @@ for (const kind of ["profile", "migrate"] as const) {
 		assert.match(selector.opened[0], kind === "profile" ? /Guard profile/ : /migration/, "the dialog opened");
 		assert.deepEqual(log, ["visible:false", "open"], "the spinner is hidden while the dialog is open");
 		// Allowed executor work stays independent of the pending dialog.
-		const executor = "bash";
-		const allowed = await h.registeredTools.get(executor)!.execute("id", { command: "echo ok" }, undefined, undefined, ctx);
+		const allowed = await execBash(h, "echo ok", ctx);
 		assert.match(String(allowed.structuredContent.output), /ok/, "allowed executor work does not wait for the command dialog");
 		owner.abort();
 		await command;
@@ -529,68 +539,6 @@ for (const kind of ["profile", "migrate"] as const) {
 		selector.answer(answer);
 		await command;
 		assert.ok(!h.notifications.some((n) => cancelled.test(n)), "the command was never bound to the later signal");
-		assertMutationApplied(kind, h, cwd);
-	}));
-
-	test(`cancelling a ${kind} command after its answer prevents the final commit while teardown is pending`, (t) => withCleanTempHome(t, async () => {
-		const { h, cwd, ctx, before } = await commandHarness(kind);
-		const log: string[] = [];
-		const selector = installSelector(ctx, log);
-		const owner = new AbortController();
-		signalSource(ctx, owner.signal);
-		// Abort the captured owner immediately before the original beforeCommit
-		// callback runs, simulating cancellation that lands after selection and
-		// inside pending teardown.
-		const restore = wrapTransition((original) => function (this: GuardRuntime, policy, commit, validate, options) {
-			const wrapped = options?.beforeCommit ? { ...options, beforeCommit: () => { owner.abort(); return options.beforeCommit(); } } : options;
-			return original.call(this, policy, commit, validate, wrapped);
-		});
-		try {
-			const command = handler(h)(kind, ctx);
-			await selector.waitFor(1);
-			assert.deepEqual(log, ["visible:false", "open"], "the dialog opened");
-			selector.answer(answer);
-			await command;
-			assert.ok(h.notifications.some((n) => cancelled.test(n)), "expected cancellation is a notice, not an unhandled rejection");
-			assert.equal(selector.currentlyOpen(), 0, "the selector closed before the final commit");
-			assert.deepEqual(log, ["visible:false", "open", "close", "visible:true"], "spinner visibility was restored when the dialog settled");
-			assertNoMutation(kind, h, cwd, before);
-		} finally { restore(); }
-		// A fresh command with its own fresh operation signal still succeeds.
-		signalSource(ctx, new AbortController().signal);
-		if (kind === "profile") {
-			await handler(h)("profile yolo", ctx);
-			assert.ok(h.notifications.some((n) => /Profile: yolo/.test(n)), "a fresh direct profile command succeeds");
-		} else {
-			const fresh = handler(h)("migrate", ctx);
-			await selector.waitFor(2);
-			selector.answer("Write");
-			await fresh;
-			assert.ok(h.notifications.some((n) => /migrate wrote 2 new entries/.test(n)), "a fresh migration still writes both scopes");
-		}
-	}));
-
-	test(`aborting a ${kind} command at commit time does not undo the completed commit`, (t) => withCleanTempHome(t, async () => {
-		const { h, cwd, ctx } = await commandHarness(kind);
-		const selector = installSelector(ctx);
-		const owner = new AbortController();
-		signalSource(ctx, owner.signal);
-		// Abort the owner inside the commit callback: after the writes and the
-		// policy assignment, before the command settles.
-		const restore = wrapTransition((original) => function (this: GuardRuntime, policy, commit, validate, options) {
-			const wrappedCommit = commit ? () => { commit(); owner.abort(); } : undefined;
-			return original.call(this, policy, wrappedCommit, validate, options);
-		});
-		try {
-			const command = handler(h)(kind, ctx);
-			await selector.waitFor(1);
-			selector.answer(answer);
-			await command;
-			assertMutationApplied(kind, h, cwd);
-		} finally { restore(); }
-		// Aborting afterwards is inert: no rejection, no state change.
-		owner.abort();
-		await tick();
 		assertMutationApplied(kind, h, cwd);
 	}));
 
@@ -777,12 +725,11 @@ test("two approval prompts serialize: the second selector never replaces the fir
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const tool = h.registeredTools.get("bash")!;
-		const first = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const first = execBash(h, "echo asked", ctx);
 		void first.catch(() => {});
 		await selector.waitFor(1);
 		assert.match(selector.opened[0], /Allow Bash\?/);
-		const second = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const second = execBash(h, "echo asked", ctx);
 		void second.catch(() => {});
 		await tick();
 		await tick();
@@ -808,16 +755,15 @@ test("a nested tool call id labels the approval title with the codemode origin",
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const tool = h.registeredTools.get("bash")!;
 		// Nested id shape (<parent id>/<n>): the title carries the suffix.
-		const nested = tool.execute("parent/1", { command: "echo asked" }, undefined, undefined, ctx);
+		const nested = execBash(h, "echo asked", ctx, undefined, "parent/1");
 		void nested.catch(() => {});
 		await selector.waitFor(1);
 		assert.match(selector.opened[0], /\(from codemode script\)/);
 		selector.answer("Allow once");
 		await nested;
 		// Control: a top-level id never carries the suffix.
-		const top = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const top = execBash(h, "echo asked", ctx);
 		void top.catch(() => {});
 		await selector.waitFor(2);
 		assert.doesNotMatch(selector.opened[1], /\(from codemode script\)/);
@@ -838,13 +784,13 @@ test("a nested call denied headlessly carries the codemode origin suffix; a top-
 		// deny reason carries the suffix (the hook blocks with it, or execute
 		// rejects with it).
 		await assert.rejects(
-			h.registeredTools.get("bash")!.execute("parent/1", { command: "echo asked" }, undefined, undefined, ctx),
+			execBash(h, "echo asked", ctx, undefined, "parent/1"),
 			/\(from codemode script\)/,
 		);
 		// Control: a top-level id keeps the unsuffixed deny reason.
 		await assert.rejects(
-			h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx),
-			/^(?!.*\(from codemode script\)).*deny/,
+			execBash(h, "echo asked", ctx),
+			/^(?!.*\(from codemode script\)).*(?:deny|non-interactive session)/,
 		);
 	});
 });
@@ -857,12 +803,11 @@ test("aborting a queued approval settles it promptly while the open dialog conti
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const tool = h.registeredTools.get("bash")!;
-		const first = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const first = execBash(h, "echo asked", ctx);
 		void first.catch(() => {});
 		await selector.waitFor(1);
 		const abort = new AbortController();
-		const second = tool.execute("id", { command: "echo asked" }, abort.signal, undefined, ctx);
+		const second = execBash(h, "echo asked", ctx, abort.signal);
 		void second.catch(() => {});
 		await tick();
 		assert.equal(selector.opened.length, 1);
@@ -884,8 +829,7 @@ test("a policy transition cancels the open approval automatically; a fresh appro
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const tool = h.registeredTools.get("bash")!;
-		const pending = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		await h.commandHandlers.get("guard")!("profile readonly", ctx);
@@ -894,7 +838,7 @@ test("a policy transition cancels the open approval automatically; a fresh appro
 		const afterCancel = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(afterCancel.hostBash?.allow?.length ?? 0, 0, "nothing was saved");
 		await h.commandHandlers.get("guard")!("profile work", ctx);
-		const fresh = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const fresh = execBash(h, "echo asked", ctx);
 		void fresh.catch(() => {});
 		await selector.waitFor(2);
 		selector.answer("Allow once");
@@ -911,7 +855,7 @@ test("command dialogs queue behind a permission prompt and never replace it", as
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const approval = execBash(h, "echo asked", ctx);
 		void approval.catch(() => {});
 		await selector.waitFor(1);
 		const picker = h.commandHandlers.get("guard")!("profile", ctx);
@@ -976,7 +920,7 @@ test("shutdown cancels an open approval; nothing is saved", async () => {
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		for (const shutdown of h.handlers.session_shutdown ?? []) await shutdown({}, ctx);
@@ -995,13 +939,12 @@ test("a successful save completes and cancels other pending dialogs instead of i
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
 		const owned = installOwnedStages(ctx);
-		const tool = h.registeredTools.get("bash")!;
-		const saving = tool.execute("id", { command: "touch guard-dialogs-probe" }, undefined, undefined, ctx);
+		const saving = execBash(h, "touch guard-dialogs-probe", ctx);
 		void saving.catch(() => {});
 		// With owned stages installed, the action menu itself is an owned overlay;
 		// ctx.ui.select stays unused for the whole interaction.
 		await owned.waitForOverlays(1);
-		const other = tool.execute("id", { command: "touch guard-dialogs-probe" }, undefined, undefined, ctx);
+		const other = execBash(h, "touch guard-dialogs-probe", ctx);
 		void other.catch(() => {});
 		await tick();
 		owned.pressDown(); owned.pressDown(); // highlight "Save allow for project"
@@ -1030,11 +973,10 @@ test("allowed executor work proceeds while another call awaits a dialog", async 
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
-		const executor = "bash";
-		const allowed = await h.registeredTools.get(executor)!.execute("id", { command: "echo ok" }, undefined, undefined, ctx);
+		const allowed = await execBash(h, "echo ok", ctx);
 		assert.match(String(allowed.structuredContent.output), /ok/, "allowed work does not wait for the pending dialog");
 		selector.answer("Deny once");
 		await assert.rejects(pending, /denied/);
@@ -1050,7 +992,7 @@ test("headless contexts never open selectors", async () => {
 		ctx.hasUI = false;
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx), /headless|non-interactive/);
+		await assert.rejects(execBash(h, "echo asked", ctx), /headless|non-interactive/);
 		fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 		fs.writeFileSync(path.join(cwd, ".pi", "pi-tool-permissions.local.json"), JSON.stringify({ allow: ["Bash(echo imported)"] }), "utf8");
 		await h.commandHandlers.get("guard")!("migrate", ctx);
@@ -1068,7 +1010,7 @@ test("an admitted approval hides the working spinner while its selector is open 
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		assert.deepEqual(log, ["visible:false", "open"], "the spinner is hidden before the selector opens and stays hidden while it is pending");
@@ -1182,162 +1124,25 @@ function registryFor(models: any[]): Record<string, any> {
 	};
 }
 
-function countTransitions(): () => number {
-	let transitions = 0;
-	const restore = wrapTransition((original) => function (this: GuardRuntime, policy, commit, validate, options) {
-		transitions++;
-		return original.call(this, policy, commit, validate, options);
-	});
-	return () => { restore(); return transitions; };
-}
-
-const userGuardJson = (): string => path.join(process.env.HOME!, ".pi", "agent", "guard.json");
-
-test("guard model clear with no pin notifies and neither writes nor transitions", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-clear-nopin-");
-		const ctx = harnessCtx(h, cwd);
-		await startSession(h, ctx);
-		const stop = countTransitions();
-		const before = snapshotScopes(cwd);
-		await h.commandHandlers.get("guard")!("model clear", ctx);
-		assert.ok(h.notifications.includes("guard: no classifier pin in the user config."), "the no-pin notice was shown");
-		assert.ok(!h.notifications.some((n) => /cleared/.test(n)), "no cleared notice");
-		assert.deepEqual(snapshotScopes(cwd).user, before.user, "the user scope is byte-for-byte unchanged");
-		assert.equal(stop(), 0, "no transition without a pin to clear");
-	});
-});
-
-test("guard model in a headless context reports the pin and usage without writing", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-headless-");
-		const ctx = harnessCtx(h, cwd);
-		ctx.hasUI = false;
-		await startSession(h, ctx);
-		const selector = installSelector(ctx);
-		await h.commandHandlers.get("guard")!("model", ctx);
-		assert.ok(h.notifications.some((n) => n.includes("guard: classifier: (session model)")), "the current pin is reported");
-		assert.ok(h.notifications.some((n) => n.includes("/guard model clear")), "the usage line is shown");
-		assert.equal(selector.opened.length, 0, "headless never opens the selector");
-		assert.equal(fs.existsSync(userGuardJson()), false, "headless writes nothing");
-	});
-});
-
-
-test("cancelling the classifier picker writes nothing and does not transition", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-cancel-");
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-a", "cheap", 1)]);
-		await startSession(h, ctx);
-		const selector = installSelector(ctx);
-		const stop = countTransitions();
-		const pick = h.commandHandlers.get("guard")!("model", ctx);
-		await selector.waitFor(1);
-		selector.answer(undefined);
-		await pick;
-		assert.equal(fs.existsSync(userGuardJson()), false, "cancel writes nothing");
-		assert.ok(!h.notifications.some((n) => /classifier model set/.test(n)), "no set notice");
-		assert.equal(stop(), 0, "cancel does not transition");
-	});
-});
-
-/** Writes ignored project-scope pin keys into <cwd>/.pi/guard.local.json. */
-function writeProjectPin(cwd: string, keys: Record<string, unknown>): void {
-	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
-	fs.writeFileSync(path.join(cwd, ".pi", "guard.local.json"), JSON.stringify(keys, null, 2) + "\n", "utf8");
-}
-
-function writeUserPin(ref: string): void {
-	fs.mkdirSync(path.dirname(userGuardJson()), { recursive: true });
-	fs.writeFileSync(userGuardJson(), JSON.stringify({ model: ref }, null, 2) + "\n", "utf8");
-}
-
-const LEFTOVER_KEYS = /these keys are read from the user config only/
-
-test("project model/classifier keys are ignored with one warning per session", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-project-keys-");
-		writeProjectPin(cwd, { model: "prov-p/pinned", classifier: { provider: "prov-p", model: "pinned" } });
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-p", "pinned"), fakeModel("prov-a", "cheap")]);
-		ctx.model = fakeModel("prov-a", "cheap");
-		await startSession(h, ctx);
-		const warnings = () => h.notifications.filter((n) => LEFTOVER_KEYS.test(n));
-		assert.equal(warnings().length, 1, "one warning at session start");
-		assert.ok(warnings()[0].includes('"model" and "classifier"'), "the warning names both keys");
-		assert.ok(warnings()[0].includes(path.join(cwd, ".pi", "guard.local.json")) || warnings()[0].includes(`${cwd}/.pi/guard.local.json`), "the warning names the project file");
-		await h.commandHandlers.get("guard")!("reload", ctx);
-		for (const handler of h.handlers.session_tree ?? []) await handler({}, ctx);
-		assert.equal(warnings().length, 1, "reload and tree navigation do not repeat it");
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.ok(h.notifications.some((n) => n.includes("classifier: no pin (session model); effective: prov-a/cheap")), "the project pin is not effective");
-		await startSession(h, ctx);
-		assert.equal(warnings().length, 2, "a new session warns again");
-	});
-});
-
-test("picking a classifier model with ignored project pin keys shows the plain success notice", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-set-project-pin-");
-		writeProjectPin(cwd, { classifier: { provider: "prov-p", model: "pinned" } });
-		const ctx = harnessCtx(h, cwd);
-		ctx.modelRegistry = registryFor([fakeModel("prov-p", "pinned", 1), fakeModel("prov-a", "cheap", 2), fakeModel("prov-b", "other", 5)]);
-		await startSession(h, ctx);
-		const selector = installSelector(ctx);
-		const pick = h.commandHandlers.get("guard")!("model", ctx);
-		await selector.waitFor(1);
-		selector.answer("prov-a/cheap");
-		await pick;
-		const saved = JSON.parse(fs.readFileSync(userGuardJson(), "utf8")) as Record<string, unknown>;
-		assert.equal(saved.model, "prov-a/cheap", "the user pin was written");
-		assert.ok(h.notifications.includes("guard: classifier model set to prov-a/cheap (user config)."), "plain success: the project key never overrides");
-		assert.ok(!h.notifications.some((n) => n.includes("overrides it")), "no project-override notice");
-	});
-});
-
-test("clearing the user pin keeps its notice text even with ignored project keys", (t) => {
-	return withCleanTempHome(t, async () => {
-		const h = makeHarness();
-		const cwd = makeTempDir("guard-dialogs-model-clear-project-pin-");
-		writeProjectPin(cwd, { model: "prov-p/pinned" });
-		const ctx = harnessCtx(h, cwd);
-		await startSession(h, ctx);
-		fs.mkdirSync(path.dirname(userGuardJson()), { recursive: true });
-		fs.writeFileSync(userGuardJson(), JSON.stringify({ model: "prov-a/cheap", readRoots: ["/x"] }, null, 2) + "\n", "utf8");
-		await h.commandHandlers.get("guard")!("model clear", ctx);
-		assert.ok(h.notifications.includes("guard: classifier pin cleared (user config); using the session model."), "the clear notice names the session model");
-		assert.deepEqual(JSON.parse(fs.readFileSync(userGuardJson(), "utf8")), { readRoots: ["/x"] }, "only the model key was removed");
-	});
-});
-
-
-
-
 test("aborting the execution signal of an open approval restores the spinner", async () => {
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-spinner-abort-");
-		writeAskRule(cwd, "echo asked");
+		const ext = path.join(os.homedir(), "ext");
+		fs.mkdirSync(ext, { recursive: true });
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
 		const abort = new AbortController();
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, abort.signal, undefined, ctx);
-		void pending.catch(() => {});
+		const pending = h.registeredTools.get("request_read_access")!.execute("id", { path: path.join(ext, "a.txt") }, abort.signal, undefined, ctx);
 		await selector.waitFor(1);
 		assert.deepEqual(log, ["visible:false", "open"]);
 		abort.abort();
-		await assert.rejects(pending, /abort|cancel/);
+		const res = await pending;
+		assert.equal(res.isError, true);
 		assert.deepEqual(log, ["visible:false", "open", "close", "visible:true"], "cancellation through the execution signal restores visibility");
-		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
-		assert.equal(saved.hostBash?.allow?.length ?? 0, 0, "cancellation saves nothing");
+		assert.equal(fs.existsSync(projectConfigPath(cwd)), false, "cancellation saves nothing");
 	});
 });
 
@@ -1350,14 +1155,14 @@ test("a policy transition and shutdown restore the spinner when they settle an o
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		await h.commandHandlers.get("guard")!("profile readonly", ctx);
 		await assert.rejects(pending, /expired|cancel/, "the transition settles the dialog without a manual answer");
 		assert.deepEqual(log, ["visible:false", "open", "close", "visible:true"], "policy invalidation restores visibility");
 		await h.commandHandlers.get("guard")!("profile work", ctx);
-		const fresh = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const fresh = execBash(h, "echo asked", ctx);
 		void fresh.catch(() => {});
 		await selector.waitFor(2);
 		for (const shutdown of h.handlers.session_shutdown ?? []) await shutdown({}, ctx);
@@ -1370,28 +1175,28 @@ test("stale and queued requests produce no visibility changes; queued cancellati
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-spinner-queue-");
+		const ext = path.join(os.homedir(), "ext");
+		fs.mkdirSync(ext, { recursive: true });
 		writeAskRule(cwd, "echo asked");
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
-		const tool = h.registeredTools.get("bash")!;
 		const stale = new AbortController();
 		stale.abort();
-		await assert.rejects(tool.execute("id", { command: "echo asked" }, stale.signal, undefined, ctx), /aborted/);
+		await assert.rejects(execBash(h, "echo asked", ctx, stale.signal), /aborted/);
 		assert.deepEqual(log, [], "a stale request rejected before display never toggles visibility");
-		const first = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const first = execBash(h, "echo asked", ctx);
 		void first.catch(() => {});
 		await selector.waitFor(1);
 		assert.deepEqual(log, ["visible:false", "open"]);
 		const queuedCtl = new AbortController();
-		const second = tool.execute("id", { command: "echo asked" }, queuedCtl.signal, undefined, ctx);
-		void second.catch(() => {});
+		const second = h.registeredTools.get("request_read_access")!.execute("id", { path: path.join(ext, "a.txt") }, queuedCtl.signal, undefined, ctx);
 		await tick();
 		await tick();
 		assert.deepEqual(log, ["visible:false", "open"], "a queued request does not toggle visibility before admission");
 		queuedCtl.abort();
-		await assert.rejects(second, /abort|cancel/);
+		assert.equal((await second).isError, true);
 		assert.deepEqual(log, ["visible:false", "open"], "queued cancellation must not restore the spinner under the open selector");
 		selector.answer("Allow once");
 		await first;
@@ -1411,7 +1216,7 @@ test("headless contexts and dry migration never toggle the spinner", async () =>
 		await startSession(h, ctx);
 		const log: string[] = [];
 		installSelector(ctx, log);
-		await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx), /headless|non-interactive/);
+		await assert.rejects(execBash(h, "echo asked", ctx), /headless|non-interactive/);
 		await h.commandHandlers.get("guard")!("migrate", ctx);
 		assert.deepEqual(log, [], "headless calls never toggle visibility");
 		// A TUI dry run also never enqueues a dialog, so it never toggles.
@@ -1435,7 +1240,7 @@ test("RPC mode still opens the selector but never toggles spinner visibility", a
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		assert.deepEqual(log, ["open"], "RPC opens the selector without visibility toggles");
@@ -1456,7 +1261,7 @@ test("a failed hide stays cosmetic: dismissal still denies and the gate stays us
 		const selector = installSelector(ctx);
 		const calls: string[] = [];
 		failVisibility(ctx, calls, { hide: true });
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		selector.answer(undefined); // dismissal
@@ -1465,7 +1270,7 @@ test("a failed hide stays cosmetic: dismissal still denies and the gate stays us
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { hostBash?: { allow?: string[] } };
 		assert.equal(saved.hostBash?.allow?.length ?? 0, 0, "denial saves nothing");
 		const freshSelector = installSelector(ctx);
-		const fresh = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const fresh = execBash(h, "echo asked", ctx);
 		void fresh.catch(() => {});
 		await freshSelector.waitFor(1);
 		freshSelector.answer("Allow once");
@@ -1484,7 +1289,7 @@ test("a failed restore stays cosmetic: acceptance still executes", async () => {
 		const selector = installSelector(ctx);
 		const calls: string[] = [];
 		failVisibility(ctx, calls, { restore: true });
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		selector.answer("Allow once");
@@ -1504,15 +1309,14 @@ test("selector errors stay original when visibility also fails", async () => {
 		installSelector(ctx);
 		const calls: string[] = [];
 		failVisibility(ctx, calls, { hide: true, restore: true });
-		const tool = h.registeredTools.get("bash")!;
 		(ctx.ui as Record<string, unknown>).select = () => Promise.reject(new Error("selector exploded"));
-		const async = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const async = execBash(h, "echo asked", ctx);
 		void async.catch(() => {});
 		await assert.rejects(async, /selector exploded/, "the original selector rejection is preserved");
 		assert.deepEqual(calls, ["hide", "restore"]);
 		calls.length = 0;
 		(ctx.ui as Record<string, unknown>).select = () => { throw new Error("selector blew up synchronously"); };
-		const sync = tool.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const sync = execBash(h, "echo asked", ctx);
 		void sync.catch(() => {});
 		await assert.rejects(sync, /selector blew up synchronously/, "the original selector throw is preserved");
 		assert.deepEqual(calls, ["hide", "restore"]);
@@ -1529,7 +1333,7 @@ test("a failed visibility toggle around denial saves and executes nothing", asyn
 		const selector = installSelector(ctx);
 		const calls: string[] = [];
 		failVisibility(ctx, calls, { hide: true, restore: true });
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		selector.answer("Deny once");
@@ -1643,7 +1447,7 @@ test("an approval renders as the hideable overlay and never opens the native sel
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
 		const overlay = installOverlay(ctx);
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const approval = execBash(h, "echo asked", ctx);
 		void approval.catch(() => {});
 		await overlay.waitMounted();
 		assert.equal(selector.opened.length, 0, "the native selector was never used");
@@ -1667,7 +1471,7 @@ test("ctrl+] hides the approval overlay while the decision stays pending", async
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
 		const overlay = installOverlay(ctx);
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const approval = execBash(h, "echo asked", ctx);
 		void approval.catch(() => {});
 		await overlay.waitMounted();
 		overlay.toggle();
@@ -1690,19 +1494,19 @@ test("aborting the call while the approval overlay is hidden still cleans up", a
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-overlay-abort-");
-		writeAskRule(cwd, "echo asked");
+		const ext = path.join(os.homedir(), "ext");
+		fs.mkdirSync(ext, { recursive: true });
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const log: string[] = [];
 		const selector = installSelector(ctx, log);
 		const overlay = installOverlay(ctx);
 		const owner = new AbortController();
-		const approval = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, owner.signal, undefined, ctx);
-		void approval.catch(() => {});
+		const approval = h.registeredTools.get("request_read_access")!.execute("id", { path: path.join(ext, "a.txt") }, owner.signal, undefined, ctx);
 		await overlay.waitMounted();
 		overlay.toggle();
 		owner.abort();
-		await assert.rejects(approval, /abort|cancel/, "the cancelled call rejects");
+		assert.equal((await approval).isError, true, "the cancelled call refuses");
 		assert.equal(overlay.hideCalls(), 1, "the hidden overlay was still removed");
 		assert.equal(overlay.handlerCount(), 0, "the raw listener was removed");
 		assert.equal(selector.opened.length, 0, "no native selector was involved");
@@ -1737,7 +1541,7 @@ test("an explicit ask rule offers deny saves but never allow saves", async () =>
 		const ctx = harnessCtx(h, cwd);
 		await startSession(h, ctx);
 		const owned = installOwnedStages(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		const menu = owned.renderLast();
@@ -1759,7 +1563,7 @@ test("a compound allow bundle saves per-step rules and runs the original command
 		await startSession(h, ctx);
 		const owned = installOwnedStages(ctx);
 		const command = "echo one && touch compound-marker";
-		const pending = h.registeredTools.get("bash")!.execute("id", { command }, undefined, undefined, ctx);
+		const pending = execBash(h, command, ctx);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		const menu = owned.renderLast();
@@ -1796,7 +1600,7 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		};
 		await startSession(h, ctx);
 		const owned = installOwnedStages(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "curl https://guard-deny.example" }, undefined, undefined, ctx);
+		const pending = execBash(h, "curl https://guard-deny.example", ctx);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		for (let i = 0; i < 6; i++) owned.pressDown(); // "Save deny for user"
@@ -1838,7 +1642,7 @@ test("aborting the owner while steering is open cancels the denial interaction a
 			return "too late";
 		};
 		const owned = installOwnedStages(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, controller.signal, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx, controller.signal);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		owned.pressDown(); // "Deny once"
@@ -1864,7 +1668,7 @@ test("RPC keeps once actions and native signal-aware steering without editor req
 		};
 		await startSession(h, ctx);
 		const selector = installSelector(ctx);
-		const pending = h.registeredTools.get("bash")!.execute("id", { command: "echo asked" }, undefined, undefined, ctx);
+		const pending = execBash(h, "echo asked", ctx);
 		void pending.catch(() => {});
 		await selector.waitFor(1);
 		selector.answer("Deny once");

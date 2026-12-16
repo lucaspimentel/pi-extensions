@@ -2,29 +2,23 @@
 // (extensions/guard/policy/mode-line.ts): the exact section body for every
 // profile, the inherited variants, the blocked and fallback states, and drift
 // guards that pin the rendered clauses to the decision core
-// (childWriteDeniesWorkspace, decide, decideLocalWrite).
+// (decideHostShellCommand, evaluateEffect).
 //
 // Run: node --test tests/guard-mode-line.test.mts
 import assert from "node:assert/strict";
 
+import { decideHostShellCommand, type Decision } from "../extensions/guard/policy/bash-eval.ts";
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
-import {
-	childWriteDeniesWorkspace,
-	decide as decidePolicy,
-	decideLocalWrite,
-	type Decision,
-	type GuardCall,
-	type PolicyState,
-} from "../extensions/guard/policy/decision.ts";
+import { evaluateEffect, toEffectEvalContext, type PolicyState } from "../extensions/guard/policy/effects.ts";
+import type { GuardCall } from "../extensions/guard/policy/state.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 
 // Synchronous test façade over the async shell-ast analysis (see shellast-sync.mts).
-function decide(policy: PolicyState, call: GuardCall): Decision {
-	return decidePolicy(policy, call, analysisForSync(call));
+function decide(policy: PolicyState, call: Extract<GuardCall, { kind: "host-shell" }>): Decision {
+	return decideHostShellCommand(call, policy, analysisForSync(call));
 }
 import {
 	GUARD_STATE_BLOCKED_INHERITANCE,
-	GUARD_STATE_BLOCKED_TEARDOWN,
 	GUARD_STATE_FALLBACK,
 	GUARD_STATE_SECTION,
 	renderGuardStateSection,
@@ -38,7 +32,6 @@ function input(overrides: Partial<GuardStateSectionInput> = {}): GuardStateSecti
 	return {
 		initialized: true,
 		inheritanceError: null,
-		teardownFailure: null,
 		profile: "work",
 		inheritedProfile: null,
 		interactive: true,
@@ -49,6 +42,7 @@ function input(overrides: Partial<GuardStateSectionInput> = {}): GuardStateSecti
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	return {
 		profile: "work",
+		sandbox: false,
 		config: mergeConfig({}, {}, CWD),
 		cwd: CWD,
 		interactive: true,
@@ -101,7 +95,6 @@ test("uninitialized, blocked, and unresolvable states", () => {
 		"nothing is claimed before initialization",
 	);
 	assert.equal(renderGuardStateSection(input({ inheritanceError: "payload exceeds 1024 characters" })), GUARD_STATE_BLOCKED_INHERITANCE);
-	assert.equal(renderGuardStateSection(input({ teardownFailure: "session replacement" })), GUARD_STATE_BLOCKED_TEARDOWN);
 	// A blocked state wins over an unrenderable one: the reason is what matters.
 	assert.equal(renderGuardStateSection(input({ profile: "made-up" as Profile, inheritanceError: "x" })), GUARD_STATE_BLOCKED_INHERITANCE);
 	// A cast-invalid profile (a stale caller) yields the fallback, never a
@@ -112,7 +105,7 @@ test("uninitialized, blocked, and unresolvable states", () => {
 test("the host-shell clause agrees with decide", () => {
 	// A command that never reaches the tightened read-only tier, so the action
 	// is exactly the profile cell.
-	const writeish: GuardCall = { kind: "host-shell", shell: "host-bash", command: "command touch probe" };
+	const writeish: Extract<GuardCall, { kind: "host-shell" }> = { kind: "host-shell", shell: "host-bash", command: "command touch probe" };
 	const keyword: Record<string, RegExp> = { deny: /denied/, prompt: /prompt/, allow: /allow/ };
 	for (const profile of ALL_PROFILES) {
 		if (profile === "readonly") continue;
@@ -122,14 +115,14 @@ test("the host-shell clause agrees with decide", () => {
 		assert.match(clause, keyword[action], `${profile}: decide ${action} vs ${clause}`);
 	}
 	// readonly takes the whole-command read-only tier: "read-only tier only".
-	const readOnly: GuardCall = { kind: "host-shell", shell: "host-bash", command: "ls" };
-	const touch: GuardCall = { kind: "host-shell", shell: "host-bash", command: "touch x" };
+	const readOnly: Extract<GuardCall, { kind: "host-shell" }> = { kind: "host-shell", shell: "host-bash", command: "ls" };
+	const touch: Extract<GuardCall, { kind: "host-shell" }> = { kind: "host-shell", shell: "host-bash", command: "touch x" };
 	assert.equal(decide(makePolicy({ profile: "readonly" }), readOnly).action, "allow");
 	assert.equal(decide(makePolicy({ profile: "readonly" }), touch).action, "deny");
 	assert.match(renderGuardStateSection(input({ profile: "readonly" }))!, /host shell read-only tier only/);
 });
 
-test("the writes clause agrees with decideLocalWrite", () => {
+test("the writes clause agrees with evaluateEffect for write-reversible", () => {
 	const inRoot = `${CWD}/a.ts`;
 	const outRoot = "/tmp/guard-elsewhere/a.ts";
 	const actionsFromClause = (clause: string): { inRoot: string; outRoot: string } => {
@@ -146,8 +139,8 @@ test("the writes clause agrees with decideLocalWrite", () => {
 		const policy = makePolicy({ profile });
 		const clause = renderGuardStateSection(input({ profile }))!.split("; ").find((c) => c.startsWith("writes "))!;
 		const actual = {
-			inRoot: decideLocalWrite({ kind: "local-write", tool: "edit", path: inRoot }, policy).action,
-			outRoot: decideLocalWrite({ kind: "local-write", tool: "edit", path: outRoot }, policy).action,
+			inRoot: evaluateEffect({ kind: "write-reversible", path: inRoot }, toEffectEvalContext(policy, { inGitRepo: true })).action,
+			outRoot: evaluateEffect({ kind: "write-reversible", path: outRoot }, toEffectEvalContext(policy, { inGitRepo: true })).action,
 		};
 		assert.deepEqual(actual, actionsFromClause(clause), `${profile} (${clause})`);
 	}
@@ -162,14 +155,6 @@ test("a non-interactive prompt cell renders the collapsed writes clause", () => 
 		renderGuardStateSection(input({ interactive: false })),
 		"guard: profile work; host shell rules, then read-only tier, then denied (no UI, so prompts collapse); writes in-root allowed, out-of-root denied (no UI, so prompts collapse)",
 	);
-});
-
-test("childWriteDeniesWorkspace returns false when writeEditCell is roots or deny or allow", () => {
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ inherited: false, interactive: true })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ inherited: true, interactive: true })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "work", inherited: true, interactive: false })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "readonly", inherited: true, interactive: false })), false);
-	assert.equal(childWriteDeniesWorkspace(makePolicy({ profile: "yolo", inherited: true, interactive: false })), false);
 });
 
 // ── Runner ────────────────────────────────────────────────────────────────────

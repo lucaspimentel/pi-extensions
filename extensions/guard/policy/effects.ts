@@ -7,13 +7,29 @@
  */
 
 import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ResolvedGuardConfig } from "./config.ts";
 import { pathInsideAllowedRoots } from "./bashtier.ts";
 import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, isMaskedName } from "./names.ts";
 import { discoverWorkspaceRoots, inGitRepo as probeInGitRepo, normalizeMatchPath, normalizeRootList } from "./paths.ts";
 import type { Profile } from "./profiles.ts";
 import { makeIsProtectedPath } from "./protected.ts";
-import { execRuleMatches } from "./rules.ts";
+import { execRuleMatches, webFetchRuleMatches } from "./rules.ts";
+
+export interface PolicyState {
+	profile: Profile;
+	config: ResolvedGuardConfig;
+	cwd: string;
+	/** False in print/JSON mode: prompt collapses to deny. */
+	interactive: boolean;
+	/**
+	 * True in a subagent child (an inherited PI_GUARD_INHERIT constraint). Used
+	 * only for the child write-denial reason.
+	 */
+	inherited: boolean;
+	/** True when an OS sandbox marker (PI_GUARD_SANDBOX=1 / PI_YOLO=1) is active. */
+	sandbox?: boolean;
+}
 
 export type PolicyEffect = (
 	| { kind: "read"; path: string }
@@ -23,7 +39,7 @@ export type PolicyEffect = (
 	| { kind: "remote-read"; tool: string; url?: string; unallowlistedWebFetch?: boolean }
 	| { kind: "remote-write"; tool: string; target?: string }
 	| { kind: "bash"; readOnlyTier: boolean; hasSecretArg?: boolean; command?: string }
-	| { kind: "exec"; commandLine: string; args?: readonly string[]; hasSecretArg?: boolean }
+	| { kind: "exec"; commandLine: string; args?: readonly string[]; hasSecretArg?: boolean; cwd?: string }
 	| { kind: "meta"; tool: string }
 ) & {
 	/** Optional per-effect rule verdict (preferred over ctx.ruleAction in multi-effect calls). */
@@ -50,6 +66,73 @@ export interface EffectDecision {
 	action: "allow" | "prompt" | "deny";
 	reason: string;
 	nonInteractive?: true;
+}
+
+export function toEffectEvalContext(
+	policy: PolicyState,
+	overrides?: Partial<Pick<EffectEvalContext, "workspaceRoots" | "inGitRepo" | "ruleAction" | "ruleReason">>,
+): EffectEvalContext {
+	return {
+		profile: policy.profile,
+		sandbox: policy.sandbox ?? false,
+		interactive: policy.interactive,
+		cwd: policy.cwd,
+		config: policy.config,
+		...overrides,
+	};
+}
+
+/** Secret-mask check for a read target path. */
+export function maskedReadPathReason(path: string, config: ResolvedGuardConfig): string | null {
+	const base = path.replace(/\\/g, "/").split("/").filter((p) => p.length > 0).pop();
+	if (!base) return null;
+	if (
+		isMaskedName(
+			base,
+			[...DEFAULT_MASK_PATTERNS, ...config.secretMasks],
+			[...DEFAULT_MASK_EXCEPTIONS, ...config.secretMaskExceptions],
+		)
+	) {
+		return `path matches secret mask pattern (${base})`;
+	}
+	return null;
+}
+
+function expandTilde(p: string, home: string): string {
+	if (p === "~") return home;
+	if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return join(home, p.slice(2));
+	return p;
+}
+
+export function sessionSearchRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+	const agentDir = env.PI_CODING_AGENT_DIR;
+	const base = agentDir !== undefined && agentDir.trim() !== "" ? expandTilde(agentDir, home) : join(home, ".pi", "agent");
+	return join(base, "sessions");
+}
+
+export function pathInsideReadRoots(path: string | undefined, config: ResolvedGuardConfig): boolean {
+	if (path === undefined || path.trim() === "") return true;
+	const roots = [
+		...discoverWorkspaceRoots(config.cwd),
+		...normalizeRootList(config.readRoots, config.cwd, homedir()),
+	];
+	return pathInsideAllowedRoots(path, config.cwd, roots);
+}
+
+export function pathInsideWriteRoots(path: string, config: ResolvedGuardConfig): boolean {
+	const roots = [
+		...discoverWorkspaceRoots(config.cwd),
+		...normalizeRootList(config.writeRoots, config.cwd, homedir()),
+	];
+	return pathInsideAllowedRoots(path, config.cwd, roots);
+}
+
+/** True when a web_fetch URL matches no web_fetch allow rule (exfil-capable). */
+export function isExfilCapableFetch(url: string, config: ResolvedGuardConfig): boolean {
+	for (const rule of config.webFetchRules.allow) {
+		if (webFetchRuleMatches(rule, url)) return false;
+	}
+	return true;
 }
 
 function finalize(decision: EffectDecision, interactive: boolean): EffectDecision {
@@ -229,6 +312,9 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		if (execRule?.action === "ask") return { action: "prompt", reason: execRule.reason };
 		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "exec allowed in yolo" };
+		if (effect.cwd !== undefined && !pathInsideAllowedRoots(effect.cwd, ctx.cwd, writeRoots)) {
+			return { action: "prompt", reason: `exec cwd outside workspace/write roots (${effect.cwd})` };
+		}
 		if (execRule?.action === "allow") return { action: "allow", reason: execRule.reason };
 		if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
 		if (ctx.sandbox) return { action: "allow", reason: "exec allowed in sandbox" };

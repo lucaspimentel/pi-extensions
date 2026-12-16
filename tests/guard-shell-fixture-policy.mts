@@ -1,7 +1,8 @@
 // Shared synthetic fixture policy, also used to collect the initial expectations.
 import { join } from "node:path";
 import { mergeConfig } from "../extensions/guard/policy/config.ts";
-import { explainHostShellCommand, type PolicyState } from "../extensions/guard/policy/decision.ts";
+import { explainHostShellCommand } from "../extensions/guard/policy/bash-eval.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
 import { analyzeHostCommand } from "../extensions/guard/policy/shellast.ts";
 import type { Profile } from "../extensions/guard/policy/profiles.ts";
 

@@ -37,7 +37,9 @@ import {
 import { parseWebFetchRuleLines, parseMcpRuleLines } from "../extensions/guard/policy/save.ts";
 import type { AllowSavePlan } from "../extensions/guard/policy/save.ts";
 import { mergeConfig, type GuardConfig } from "../extensions/guard/policy/config.ts";
-import { decide as decidePolicy, explainHostShellCommand as explainHostShellCommandPolicy, type Decision, type GuardCall, type HostShellExplanation, type PolicyState } from "../extensions/guard/policy/decision.ts";
+import { explainHostShellCommand as explainHostShellCommandPolicy, type Decision, type HostShellExplanation } from "../extensions/guard/policy/bash-eval.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
+import type { GuardCall } from "../extensions/guard/policy/state.ts";
 import { parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, planAllowSave as planAllowSavePolicy, planDenyRules as planDenyRulesPolicy, validateShellAllowSave as validateShellAllowSavePolicy, validateShellSave as validateShellSavePolicy } from "../extensions/guard/policy/save.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 
@@ -46,7 +48,7 @@ function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj
 }
 function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
-	return { profile: "work", config: makeConfig({}, cwd), cwd, inherited: false, interactive: true, ...overrides };
+	return { profile: "work", sandbox: false, config: makeConfig({}, cwd), cwd, inherited: false, interactive: true, ...overrides };
 }
 
 /** Scripted IO: select answers and editor texts are consumed in order. */
@@ -97,9 +99,6 @@ function stageTitle(call: string | undefined): string {
 const shellCall = (command: string, shell: "host-bash" | "pwsh" = "host-bash"): Extract<GuardCall, { kind: "host-shell" }> => ({ kind: "host-shell", shell, command });
 
 // Synchronous test façade over the async shell-ast analysis (see shellast-sync.mts).
-function decide(policy: PolicyState, call: GuardCall): Decision {
-	return decidePolicy(policy, call, analysisForSync(call));
-}
 function explainHostShellCommand(call: Extract<GuardCall, { kind: "host-shell" }>, policy: PolicyState) {
 	return explainHostShellCommandPolicy(call, policy, analysisForSync(call));
 }
@@ -391,9 +390,9 @@ test("the Why line is dropped exactly when the breakdown line already printed it
 	assert.ok(!multi.includes("Why:"), multi);
 	assert.ok(multi.includes("Failing step:\n  echo $(date)"), multi);
 	// A multi-step where a different step lost: the two reasons differ.
-	assert.ok(titleFor("curl https://example.com && echo $(date)").includes("Why: host shell: prompts in this profile"));
+	assert.ok(titleFor("curl https://example.com && echo $(date)").includes("Why: bash requires approval"));
 	// Pwsh: the breakdown sentence is fixed, so the reason is never a duplicate.
-	assert.ok(titleFor("Get-ChildItem -Path /tmp", {}, "pwsh").includes("Why: host shell: prompts in this profile"));
+	assert.ok(titleFor("Get-ChildItem -Path /tmp", {}, "pwsh").includes("Why: bash requires approval"));
 	// A matching ask rule is its own reason, not the parse cause.
 	assert.ok(titleFor("for x in a b; do curl https://example.com; done", { ask: ["bash(for x in a b; do curl https://example.com; done)"] }).includes("Why: matched bash ask rule"));
 	// A nested codemode call keeps its origin suffix, which the breakdown line

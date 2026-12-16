@@ -15,7 +15,6 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseModelRef } from "../../shared/model-pin.ts";
 import { DEFAULT_BASH_VALIDATORS } from "./bashtier.ts";
-import { DEFAULT_CLASSIFIER } from "./classifier.ts";
 import { normalizeTool, parseTopLevelRule, type ExecRule, type McpRule, type ToolRule, type WebFetchRule } from "./rules.ts";
 
 export const USER_CONFIG_REL = "guard.json";
@@ -585,16 +584,6 @@ export function mergeConfig(
 	};
 }
 
-/** Phase 1 compat helper retained for callers. */
-export function resolvedClassifierConfig(_cfg: ResolvedGuardConfig) {
-	return {
-		environment: [] as string[],
-		allow: [...DEFAULT_CLASSIFIER.allow],
-		soft_deny: [...DEFAULT_CLASSIFIER.soft_deny],
-		hard_deny: [...DEFAULT_CLASSIFIER.hard_deny],
-	};
-}
-
 /** Load and merge both scopes; warnings go to console.warn. */
 export function loadConfig(cwd: string, home: string = homedir()): ResolvedGuardConfig {
 	const { user, project, warnings } = loadConfigRaws(cwd, home);
@@ -620,6 +609,7 @@ export interface ConfigReloadResult {
 export interface ConfigReloader {
 	get(): ResolvedGuardConfig;
 	check(): ConfigReloadResult;
+	sync(): void;
 }
 
 function fingerprintsEqual(a: ConfigFileFingerprint, b: ConfigFileFingerprint): boolean {
@@ -746,6 +736,9 @@ export function createConfigReloader(cwd: string, home: string = homedir()): Con
 		get() {
 			return currentConfig;
 		},
+		sync() {
+			evaluate();
+		},
 		check(): ConfigReloadResult {
 			const nextUserFp = statAndHashConfigFile(userPath);
 			const nextProjectFp = statAndHashConfigFile(projectPath);
@@ -760,4 +753,98 @@ export function createConfigReloader(cwd: string, home: string = homedir()): Con
 			return { changed: true, corrupt: result.corrupt, warnings: result.warnings, config: result.config };
 		},
 	};
+}
+
+const LIST_KEYS: readonly (keyof GuardConfig)[] = [
+	"allow",
+	"ask",
+	"deny",
+	"protectedPaths",
+	"secretMasks",
+	"secretMaskExceptions",
+	"readRoots",
+	"writeRoots",
+];
+
+export type ConfigScope = "user" | "project";
+
+export interface AddToScopeResult {
+	/** The file the patch was written to. */
+	path: string;
+	/** How many entries were actually added (0 when everything was present). */
+	added: number;
+}
+
+function unionStrings(existing: unknown, patch: unknown, strict: boolean): { list: string[]; added: number } {
+	if (existing !== undefined && (!Array.isArray(existing) || existing.some((value) => typeof value !== "string"))) {
+		if (strict) throw new Error("cannot merge malformed guard config list");
+	}
+	const base = Array.isArray(existing) ? existing.filter((v): v is string => typeof v === "string") : [];
+	const patchList = Array.isArray(patch) ? patch.filter((v): v is string => typeof v === "string") : [];
+	const uniqueBase = dedupe(base);
+	const merged = dedupe([...uniqueBase, ...patchList]);
+	return { list: merged, added: merged.length - uniqueBase.length };
+}
+
+/** Merge a GuardConfig patch onto an existing scope object without mutating it. */
+export function mergeGuardConfigPatch(
+	existing: GuardConfig,
+	patch: Partial<GuardConfig>,
+	opts: { scope: ConfigScope; strict?: boolean; countScalarChanges?: boolean },
+): { next: GuardConfig; added: number } {
+	const strict = opts.strict ?? true;
+	let added = 0;
+	const next: GuardConfig = { ...existing };
+
+	for (const key of LIST_KEYS) {
+		const patchValue = patch[key];
+		if (patchValue === undefined) continue;
+		const { list, added: n } = unionStrings(existing[key], patchValue, strict);
+		if (n > 0 || list.length > 0) {
+			(next as Record<string, unknown>)[key] = list;
+			added += n;
+		}
+	}
+
+	if (patch.cycleShortcut !== undefined) {
+		if (opts.countScalarChanges && next.cycleShortcut !== patch.cycleShortcut) added++;
+		next.cycleShortcut = patch.cycleShortcut;
+	}
+
+	if (patch.version !== undefined) {
+		if (opts.countScalarChanges && next.version !== patch.version) added++;
+		next.version = patch.version;
+	}
+
+	return { next, added };
+}
+
+/**
+ * Union a patch into one guard.json scope: user (~/.pi/agent/guard.json) or
+ * project (<cwd>/.pi/guard.local.json). List keys are unioned with dedupe.
+ * Existing entries are never removed, so re-running with the same patch adds nothing.
+ */
+export function addToConfigScope(
+	scope: ConfigScope,
+	patch: Partial<GuardConfig>,
+	opts: { cwd?: string; home?: string } = {},
+): AddToScopeResult {
+	const home = opts.home ?? homedir();
+	const cwd = opts.cwd ?? process.cwd();
+	return withGuardConfigTransaction(cwd, home, (tx) => addToConfigScopeInTransaction(tx, scope, patch, { cwd, home }));
+}
+
+export function addToConfigScopeInTransaction(
+	tx: GuardConfigTransaction,
+	scope: ConfigScope,
+	patch: Partial<GuardConfig>,
+	opts: { cwd?: string; home?: string } = {},
+): AddToScopeResult {
+	const home = opts.home ?? homedir();
+	const cwd = opts.cwd ?? process.cwd();
+	if (tx.warnings.length) throw new Error(`cannot save invalid guard configuration: ${tx.warnings.join("; ")}`);
+	const path = scope === "user" ? userConfigPath(home) : projectConfigPath(cwd);
+	const { next, added } = mergeGuardConfigPatch(tx[scope], patch, { scope, strict: true });
+	tx.write(scope, next);
+	return { path, added };
 }

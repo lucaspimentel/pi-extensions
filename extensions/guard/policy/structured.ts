@@ -2,7 +2,7 @@
  * code, but their outputs are checked before they can reach authorization. */
 import { toolRuleMatches, type ToolRule } from "./rules.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
-import { decideLocalRead, localWriteHardGate, type PolicyState } from "./decision.ts";
+import { evaluateEffect, toEffectEvalContext, type PolicyEffect, type PolicyState } from "./effects.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fsListAdapter, fsManageAdapter } from "../../fs/adapters.ts";
 import { gitReadAdapter, gitWriteAdapter } from "../../git-read/adapters.ts";
@@ -116,7 +116,8 @@ export async function executeStructured<TInput, TResult>(
 }
 
 export type StructuredEffect =
-	| { kind: "local-read" | "local-write"; path: string; subject: string; label: string }
+	| { kind: "local-read" | "local-write-reversible" | "local-write-destructive"; path: string; subject: string; label: string }
+	| { kind: "local-exec"; path: string; subject: string; label: string; args?: readonly string[] }
 	| { kind: "remote-write"; subject: string; label: string };
 
 export interface StructuredCall {
@@ -153,7 +154,22 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 		if (!effect || typeof effect !== "object" || typeof effect.subject !== "string" || !effect.subject) throw new Error("invalid structured effect");
 		if (typeof effect.label !== "string" || !effect.label.trim()) throw new Error("invalid structured effect label");
 		if (effect.kind === "remote-write") return { kind: effect.kind, subject: effect.subject, label: effect.label };
-		if ((effect.kind === "local-read" || effect.kind === "local-write") && typeof effect.path === "string" && effect.path.trim()) {
+		if (effect.kind === "local-exec" && typeof effect.path === "string" && effect.path.trim()) {
+			if (effect.args !== undefined && (!Array.isArray(effect.args) || effect.args.some((a: unknown) => typeof a !== "string"))) {
+				throw new Error("invalid structured local-exec args");
+			}
+			return {
+				kind: "local-exec",
+				path: effect.path,
+				subject: effect.subject,
+				label: effect.label,
+				...(effect.args !== undefined ? { args: [...effect.args] } : {}),
+			};
+		}
+		if (
+			(effect.kind === "local-read" || effect.kind === "local-write-reversible" || effect.kind === "local-write-destructive")
+			&& typeof effect.path === "string" && effect.path.trim()
+		) {
 			return { kind: effect.kind, path: effect.path, subject: effect.subject, label: effect.label };
 		}
 		throw new Error("invalid structured effect path or kind");
@@ -168,14 +184,24 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 
 /** Execution-relevant effect fields, excluding display-only labels. */
 export type ExecutionEffect =
-	| { kind: "local-read" | "local-write"; path: string; subject: string }
+	| { kind: "local-read" | "local-write-reversible" | "local-write-destructive"; path: string; subject: string }
+	| { kind: "local-exec"; path: string; subject: string; args?: readonly string[] }
 	| { kind: "remote-write"; subject: string };
 
 /** Project a call's effects to the execution-relevant fields Guard matches and records. */
 export function executionEffects(call: StructuredCall): ExecutionEffect[] {
-	return call.effects.map((effect) => effect.kind === "remote-write"
-		? { kind: effect.kind, subject: effect.subject }
-		: { kind: effect.kind, path: effect.path, subject: effect.subject });
+	return call.effects.map((effect) => {
+		if (effect.kind === "remote-write") return { kind: effect.kind, subject: effect.subject };
+		if (effect.kind === "local-exec") {
+			return {
+				kind: effect.kind,
+				path: effect.path,
+				subject: effect.subject,
+				...(effect.args !== undefined ? { args: effect.args } : {}),
+			};
+		}
+		return { kind: effect.kind, path: effect.path, subject: effect.subject };
+	});
 }
 
 /**
@@ -192,6 +218,8 @@ export function executionIdentity(call: StructuredCall): string {
 export interface StructuredSafety {
 	action: "allow" | "prompt" | "deny";
 	reason: string;
+	/** True when `effects.ts` evaluated the full v2 policy table (including profile/sandbox/rules). */
+	authoritative?: boolean;
 }
 
 export interface StructuredDecision extends StructuredSafety {
@@ -199,27 +227,38 @@ export interface StructuredDecision extends StructuredSafety {
 	headline: string;
 }
 
+function toPolicyEffect(tool: string, effect: StructuredEffect): PolicyEffect {
+	switch (effect.kind) {
+		case "local-read":
+			return { kind: "read", path: effect.path };
+		case "local-write-reversible":
+			return { kind: "write-reversible", path: effect.path };
+		case "local-write-destructive":
+			return { kind: "write-destructive", path: effect.path };
+		case "local-exec":
+			return { kind: "exec", commandLine: effect.subject, args: effect.args, cwd: effect.path };
+		case "remote-write":
+			return { kind: "remote-write", tool, target: effect.subject };
+	}
+}
+
 /**
- * Evaluate independent safety/containment gates for one structured effect.
- * Returning "allow" means the safety gates passed (for writes, decideStructuredCall
- * still requires a matching allow rule; only safe local-read auto-allows).
- * Hard gates (research deny, secret masks, protected paths, read/write roots)
- * cannot be bypassed by an allow rule.
+ * Evaluate policy for one structured effect via `effects.ts`.
+ * `ruleOverride` carries any matched structured tool rule so `evaluateEffect`
+ * applies `deny > ask > allow` in the canonical v2 order while preserving
+ * hard gates (`readonly`, secret masks, protected paths, root containment).
  */
-export function structuredEffectSafety(tool: string, effect: StructuredEffect, policy: PolicyState): StructuredSafety {
-	if (effect.kind === "local-read") {
-		const result = decideLocalRead({ kind: "local-read", tool, path: effect.path }, { ...policy, interactive: true });
-		return { action: result.action === "classify" ? "prompt" : result.action, reason: result.reason };
-	}
-	if (effect.kind === "remote-write") {
-		if (policy.profile === "readonly") return { action: "deny", reason: "remote write: denied in readonly" };
-		return { action: "allow", reason: "remote write safety gates passed" };
-	}
-	const gate = localWriteHardGate(effect.path, { ...policy, interactive: true });
-	if (gate !== null) {
-		return { action: gate.action === "classify" ? "prompt" : gate.action, reason: gate.reason };
-	}
-	return { action: "allow", reason: "local write safety gates passed" };
+export function structuredEffectSafety(
+	tool: string,
+	effect: StructuredEffect,
+	policy: PolicyState,
+	ruleOverride?: { ruleAction?: "allow" | "ask" | "deny"; ruleReason?: string },
+): StructuredSafety {
+	const d = evaluateEffect(
+		toPolicyEffect(tool, effect),
+		toEffectEvalContext({ ...policy, interactive: true }, ruleOverride),
+	);
+	return { action: d.action, reason: d.reason, authoritative: true };
 }
 
 /** Evaluate rules and safety gates for every effect of a structured call. */
@@ -227,24 +266,48 @@ export function decideStructuredCall(
 	tool: string,
 	call: StructuredCall,
 	config: ResolvedGuardConfig,
-	checkEffect: (effect: StructuredEffect) => StructuredSafety,
+	checkEffect: (effect: StructuredEffect, ruleOverride?: { ruleAction?: "allow" | "ask" | "deny"; ruleReason?: string }) => StructuredSafety,
 ): StructuredDecision {
 	if (config.toolRulesInvalid) return { action: "deny", reason: "invalid rule configuration", headline: "invalid rule configuration" };
 	let prompt: StructuredDecision | undefined;
 	const matches = (rules: readonly ToolRule[], subject: string) => rules.some((rule) => toolRuleMatches(rule, tool, subject));
 	for (const effect of call.effects) {
-		const safety = checkEffect(effect);
+		const denyMatched = matches(config.toolRules.deny, effect.subject);
+		const askMatched = !denyMatched && matches(config.toolRules.ask, effect.subject);
+		const allowMatched = !denyMatched && !askMatched && matches(config.toolRules.allow, effect.subject);
+		const ruleOverride = denyMatched
+			? { ruleAction: "deny" as const, ruleReason: `tool rule denies ${effect.subject}` }
+			: askMatched
+				? { ruleAction: "ask" as const, ruleReason: `tool rule asks for ${effect.subject}` }
+				: allowMatched
+					? { ruleAction: "allow" as const, ruleReason: `tool rule allows ${effect.subject}` }
+					: undefined;
+		const safety = checkEffect(effect, ruleOverride);
 		if (!safety || !["allow", "prompt", "deny"].includes(safety.action) || typeof safety.reason !== "string") {
 			throw new Error("invalid structured safety decision");
 		}
 		// Copy rather than return the injected object, so no extra field leaks in.
 		const decided: StructuredDecision = { action: safety.action, reason: safety.reason, headline: safety.reason };
 		if (safety.action === "deny") return decided;
-		if (safety.action === "prompt") prompt ??= decided;
-		const autoAllowedRead = effect.kind === "local-read" && safety.action === "allow";
-		if (matches(config.toolRules.deny, effect.subject)) return { action: "deny", reason: `tool rule denies ${effect.subject}`, headline: "denied by a tool rule" };
-		if (matches(config.toolRules.ask, effect.subject)) prompt ??= { action: "prompt", reason: `tool rule asks for ${effect.subject}`, headline: "a tool rule asks for approval" };
-		else if (!autoAllowedRead && !matches(config.toolRules.allow, effect.subject)) prompt ??= { action: "prompt", reason: `structured tool requires approval: ${effect.subject}`, headline: "requires approval" };
+		if (denyMatched) return { action: "deny", reason: `tool rule denies ${effect.subject}`, headline: "denied by a tool rule" };
+		if (safety.action === "prompt") {
+			if (askMatched) {
+				prompt ??= { action: "prompt", reason: `tool rule asks for ${effect.subject}`, headline: "a tool rule asks for approval" };
+			} else {
+				prompt ??= decided;
+			}
+			continue;
+		}
+		if (askMatched) {
+			prompt ??= { action: "prompt", reason: `tool rule asks for ${effect.subject}`, headline: "a tool rule asks for approval" };
+			continue;
+		}
+		const autoAllowed = safety.authoritative === true
+			|| effect.kind === "local-read"
+			|| effect.kind === "local-write-reversible";
+		if (!autoAllowed && !allowMatched) {
+			prompt ??= { action: "prompt", reason: `structured tool requires approval: ${effect.subject}`, headline: "requires approval" };
+		}
 	}
 	return prompt ?? { action: "allow", reason: "all structured effects allowed", headline: "all structured effects allowed" };
 }

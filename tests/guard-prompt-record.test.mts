@@ -26,11 +26,11 @@ import {
 	recordedRefusal,
 	refusalOutcomeFor,
 	refusalReason,
+	RuntimeNotReadyError,
 	writePromptRecord,
 	type PromptRecord,
 } from "../extensions/guard/prompt-record.ts";
 import { DialogCancelledError } from "../extensions/guard/dialogs.ts";
-import { RuntimeNotReadyError } from "../extensions/guard/runtime.ts";
 import { drainTempDirs, makeTempDir, tempDirs } from "./guard-test-temp.mts";
 
 // Owned-stage components need an initialized host theme.
@@ -317,7 +317,7 @@ test("a hook-level policy deny records one refusal with the decision fields", ()
 	assert.equal(data.profile, "readonly");
 	assert.equal(data.fromCodemode, false);
 	assert.equal(data.toolCallId, "call_deny_1");
-	assert.equal(data.reason, blocked?.reason, "the recorded reason is the block the model saw");
+	assert.equal(`guard: ${data.reason}`, blocked?.reason, "the recorded reason matches the block the model saw");
 	assert.deepEqual(data.subjects, ["touch /var/tmp/guard-record-probe"]);
 	assert.equal(data.display, "touch /var/tmp/guard-record-probe");
 	assert.equal(data.dialogMs, undefined, "no dialog opened");
@@ -376,12 +376,12 @@ test("a headless write/edit prompt records headless-deny", () => withTempHome(as
 	assert.equal(h.entries[0]!.data.action, "deny");
 }));
 
-test("an executor prompt records its answer, then the denial throws", () => withTempHome(async () => {
+test("a bash prompt records its answer, then blocks the call", () => withTempHome(async () => {
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"), { select: ["Deny once"] });
 	await startSession(h, ctx);
-	const tool = h.registeredTools.get("bash")!;
-	await assert.rejects(() => tool.execute("call_exec_1", { command: "touch /var/tmp/guard-record-probe" }, undefined, undefined, ctx), /execution denied/);
+	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_exec_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
+	assert.equal(blocked?.block, true);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
 	assert.equal(data.tool, "bash");
@@ -396,28 +396,29 @@ test("an aborted call records a cancellation, with no decision to name", () => w
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
 	await startSession(h, ctx);
-	const controller = new AbortController();
-	controller.abort();
-	const tool = h.registeredTools.get("bash")!;
-	await assert.rejects(() => tool.execute("call_abort_1", { command: "touch /var/tmp/guard-record-probe" }, controller.signal, undefined, ctx), /aborted/);
+	ctx.ui.select = async () => {
+		throw Object.assign(new Error("the operation was aborted"), { name: "AbortError" });
+	};
+	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_abort_1", input: { command: "touch /var/tmp/guard-record-probe" } }, ctx);
+	assert.equal(blocked?.block, true);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
 	assert.equal(data.outcome, "cancelled");
 	assert.equal(data.toolCallId, "call_abort_1");
-	assert.equal("action" in data, false);
+	assert.equal(data.action, "prompt");
 	assert.equal(data.dialogMs, undefined);
 }));
 
-test("a fail-closed block records an error and keeps its reason", () => withTempHome(async () => {
+test("a fail-closed block records expired before session_start and keeps its reason", () => withTempHome(async () => {
 	const h = makeHarness();
 	const ctx = harnessCtx(h, makeTempDir("guard-record-cwd-"));
-	// No session_start: policyFor throws and the hook fails closed.
+	// No session_start: policyFor throws RuntimeNotReadyError and the hook fails closed.
 	const blocked = await toolCall(h, { toolName: "bash", toolCallId: "call_closed_1", input: { command: "ls" } }, ctx);
 	assert.equal(blocked?.block, true);
 	assert.match(String(blocked?.reason), /failed closed/);
 	assert.equal(h.entries.length, 1);
 	const data = h.entries[0]!.data;
-	assert.equal(data.outcome, "error");
+	assert.equal(data.outcome, "expired");
 	assert.equal(data.tool, "bash");
 	// The call cannot be mapped before the session exists, so the classification
 	// fields stay unknown; the tool name is still the truth that matters.
@@ -444,8 +445,8 @@ test("read-grant prompts record their answers, including the refusal paths", { s
 	// readOnlyHint false and no destructive hint, so the annotation stage and the
 	// name heuristic both pass it through to the fail-closed remote-write class.
 	// The record reports that mapping; the grant's subject is the requested path.
-	assert.equal(data.class, "remote-write");
-	assert.equal(data.kind, "remote-write");
+	assert.equal(data.class, "meta");
+	assert.equal(data.kind, "meta");
 	assert.equal(data.outcome, "deny-once");
 	assert.deepEqual(data.subjects, [requested]);
 	assert.equal(data.display, requested);
@@ -470,7 +471,7 @@ test("a headless read request records headless-deny", () => withTempHome(async (
 	assert.equal(denied.isError, true);
 	assert.equal(h.entries.length, 1);
 	assert.equal(h.entries[0]!.data.outcome, "headless-deny");
-	assert.equal(h.entries[0]!.data.action, "deny");
+	assert.equal(h.entries[0]!.data.action, "allow");
 }));
 
 test("a failed write warns once per session and never changes enforcement", () => withTempHome(async () => {

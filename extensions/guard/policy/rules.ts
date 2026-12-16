@@ -7,7 +7,66 @@
  */
 
 import { normalizeMatchPath } from "./paths.ts";
-import { escapeExactPattern } from "./shell-rule-prefill.ts";
+
+export function ruleToolForNamespace(shell: "host-bash" | "pwsh"): "bash" | "powershell" {
+	return shell === "pwsh" ? "powershell" : "bash";
+}
+
+/** Escape a subject into an anchored exact pattern. */
+export function escapeExactPattern(subject: string): string {
+	return subject.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+}
+
+/**
+ * Bash subjects with glob metacharacters or regex-shaped text need an exact
+ * regex to avoid unintentionally broadening the suggested rule. PowerShell
+ * prefills retain their existing semantics.
+ */
+export function globAllowRule(shell: "host-bash" | "pwsh", subject: string): string {
+	const tool = ruleToolForNamespace(shell);
+	if (shell === "host-bash" && (/[?*]/.test(subject) || (subject.startsWith("/") && subject.endsWith("/")))) {
+		return `${tool}(/^${escapeExactPattern(subject)}$/)`;
+	}
+	return `${tool}(${subject})`;
+}
+
+export function exactDenyRule(shell: "host-bash" | "pwsh", subject: string): string {
+	return `${ruleToolForNamespace(shell)}(/^${escapeExactPattern(subject)}$/)`;
+}
+
+function urlSchemeAndHost(url: string): { scheme: "http" | "https"; host: string } | null {
+	try {
+		const parsed = new URL(url);
+		if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+		return { scheme: parsed.protocol === "https:" ? "https" : "http", host: parsed.host };
+	} catch {
+		const m = url.match(/^(https?):\/\/([^/?#]+)/i);
+		return m ? { scheme: m[1].toLowerCase() as "http" | "https", host: m[2] } : null;
+	}
+}
+
+export function webFetchAllowPrefill(url: string): string | null {
+	const parsed = urlSchemeAndHost(url);
+	if (!parsed) return null;
+	return `web_fetch(${parsed.scheme}://${parsed.host}/*)`;
+}
+
+export function webFetchDenyPrefill(url: string): string {
+	return formatExactToolRule("web_fetch", url);
+}
+
+export function mcpPrefillRule(toolName: string, input: Record<string, unknown> = {}): string {
+	if (toolName.toLowerCase() !== "mcp") return toolName;
+	const inner = typeof input.tool === "string" ? input.tool.trim() : "";
+	const server = typeof input.server === "string" ? input.server.trim() : "";
+	if (server && inner) {
+		const combined = `mcp__${server}__${inner}`;
+		if (!/[()\s]/.test(combined)) return combined;
+		return formatExactToolRule("mcp", combined);
+	}
+	if (inner) return formatExactToolRule("mcp", inner);
+	return "mcp";
+}
 
 /**
  * Normalize a tool name for comparison: lowercase and strip underscores.

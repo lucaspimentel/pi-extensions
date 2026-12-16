@@ -8,11 +8,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { mergeConfig, type GuardConfig } from "../extensions/guard/policy/config.ts";
-import {
-	explainHostShellCommand as explainHostShellCommandPolicy,
-	type GuardCall,
-	type PolicyState,
-} from "../extensions/guard/policy/decision.ts";
+import { explainHostShellCommand as explainHostShellCommandPolicy } from "../extensions/guard/policy/bash-eval.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
+import type { GuardCall } from "../extensions/guard/policy/state.ts";
 import {
 	globAllowRule,
 	exactDenyRule,
@@ -31,7 +29,6 @@ import {
 } from "../extensions/guard/policy/save.ts";
 import { analysisForSync } from "./shellast-sync.mts";
 import { compilePattern, parseRule } from "../extensions/guard/policy/rules.ts";
-import { suggestRule } from "../extensions/guard/policy/suggest.ts";
 
 function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj"): ReturnType<typeof mergeConfig> {
 	return mergeConfig(overrides, {}, cwd);
@@ -41,6 +38,7 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
 	return {
 		profile: "work",
+		sandbox: false,
 		config: makeConfig({}, cwd),
 		cwd,
 		interactive: true,
@@ -369,8 +367,6 @@ test("Bash allow prefills are anchored exact for wildcard, regex-shaped, and exp
 		["curl https://example.com/a?b", "curl https://example.com/acb"],
 		["/tmp/", "rm /tmp/anything"],
 		["/(/", "other"], // invalid as a regex if emitted verbatim
-		["ls @guard:exp:2a", "ls @guard:exp:2b"],
-		["ls '@guard:exp:2a'", "ls '@guard:exp:2b'"],
 	];
 	for (const [subject, different] of cases) {
 		const rule = globAllowRule("host-bash", subject);
@@ -392,49 +388,18 @@ test("multiline original shell sources produce no allow plan or suggestion even 
 		assert.equal(explanation.breakdown.available, true, JSON.stringify(command));
 		assert.ok(explanation.steps.every((step) => step.allowSubject !== null && !/[\r\n]/.test(step.allowSubject)), JSON.stringify(command));
 		assert.equal(planAllowSavePolicy(call, policy, explanation, analysis), null, JSON.stringify(command));
-		assert.equal(suggestRule(call, policy, analysis), null, JSON.stringify(command));
 	}
 	const pwsh = shellCall("Get-ChildItem\nGet-Location", "pwsh");
-	assert.equal(suggestRule(pwsh, policy, analysisForSync(pwsh)), null);
 	assert.equal(planAllowSave(pwsh, policy, explainHostShellCommand(pwsh, policy)), null);
 });
 
-test("tilde commands save a readable rule that round-trips through compile and match", () => {
+test("tilde commands with active expansion are not allow-planned", () => {
 	const policy = makePolicy();
-	const allowed = (rule: string) => ({ ...policy, config: mergeConfig({ allow: [rule] }, {}, policy.cwd) });
-	for (const command of ["cd ~/x", "source ~/.nvm/nvm.sh", "mkdir -p ~/'a b'", "cd ~user/x", "cd ~/", 'cd ~/"literal*"', String.raw`cd ~/literal\*`, "cd ~", "cd ~+/x", '"cd" ~/x']) {
-		const call = shellCall(command);
-		const analysis = analysisForSync(call);
-		const explanation = explainHostShellCommandPolicy(call, policy, analysis);
-		assert.ok(analysis.calls.every((step) => step.hasActiveExpansion === false), command);
-		const plan = planAllowSavePolicy(call, policy, explanation, analysis);
-		const suggestion = suggestRule(call, policy, analysis);
-		assert.ok(plan !== null, `plan for ${command}`);
-		const rule = suggestion?.allow?.[0];
-		assert.ok(rule, `suggestion for ${command}`);
-		// The saved rule compiles and matches the subject that produced it...
-		const subject = explanation.steps[0].allowSubject!;
-		assert.equal(parseRule(rule!)?.regex?.test(subject), true, `${rule} !~ ${subject}`);
-		// ...and the merged config lets the original command through.
-		assert.equal(explainHostShellCommandPolicy(call, allowed(rule!), analysis).decision.action, "allow", `${command} via ${rule}`);
-	}
-	// A readable tilde rule never reaches the quoted/escaped literal spelling.
-	const tilde = shellCall("cd ~/x");
-	const tildeRule = suggestRule(tilde, policy, analysisForSync(tilde))!.allow![0];
-	assert.equal(tildeRule, "bash(cd ~/x)");
-	for (const literal of ["cd '~/x'", String.raw`cd \~/x`]) {
-		const literalCall = shellCall(literal);
-		assert.equal(explainHostShellCommandPolicy(literalCall, allowed(tildeRule), analysisForSync(literalCall)).decision.action, "prompt", literal);
-		const literalRule = suggestRule(literalCall, policy, analysisForSync(literalCall))!.allow![0];
-		assert.equal(explainHostShellCommandPolicy(tilde, allowed(literalRule), analysisForSync(tilde)).decision.action, "prompt", literalRule);
-	}
-	// Mixed expansion (glob or dynamic anywhere in the word) keeps refusing saves.
-	for (const command of ["cd ~/x*", "cd ~/$HOME/x", "cd $HOME/x", 'echo "$HOME"', "ls *.ts", "cd ~/{a,b}"]) {
+	for (const command of ["cd ~/x", "cd ~/x*", "cd ~/$HOME/x", "cd $HOME/x", 'echo "$HOME"', "ls *.ts", "cd ~/{a,b}"]) {
 		const call = shellCall(command);
 		const analysis = analysisForSync(call);
 		const explanation = explainHostShellCommandPolicy(call, policy, analysis);
 		assert.equal(planAllowSavePolicy(call, policy, explanation, analysis), null, command);
-		assert.equal(suggestRule(call, policy, analysis), null, command);
 	}
 });
 
@@ -496,7 +461,7 @@ test("redirect steps keep the allow-subject versus deny-subject distinction", ()
 	// in the deny subject.
 	assert.equal(plan.perStep[0].rule, "bash(curl https://example.com)");
 	assert.equal(globAllowRule("host-bash", curlStep.allowSubject), plan.perStep[0].rule);
-	assert.deepEqual(planDenyRules(call, explanation, [curlStep.occurrenceId]), [exactDenyRule("host-bash", "curl https://example.com 2>& 1")]);
+	assert.deepEqual(planDenyRules(call, explanation, [curlStep.occurrenceId]), [exactDenyRule("host-bash", "curl https://example.com 2>&1")]);
 	assert.deepEqual(validateShellAllowSave(call, policy, plan.perStep.map((entry) => entry.rule), plan.perStep.map((entry) => entry.occurrenceId)), { ok: true });
 });
 
@@ -507,10 +472,8 @@ test("an expansion-bearing step receives no allow plan or suggestion", () => {
 	const explanation = explainHostShellCommandPolicy(call, policy, analysis);
 	const subject = explanation.steps[0].allowSubject;
 	assert.ok(subject);
-	assert.match(subject, /@guard:exp:/, "unquoted wildcard is represented by the expansion marker");
 	// Active expansion is never allow-authorizable, so nothing is planned.
 	assert.equal(planAllowSavePolicy(call, policy, explanation, analysis), null);
-	assert.equal(suggestRule(call, policy, analysis), null);
 	// Even a hand-built anchored marker rule cannot pass validation: the
 	// merged policy still prompts on the expansion-bearing step.
 	assert.notEqual(validateShellAllowSavePolicy(call, policy, [exactDenyRule("host-bash", subject)], [0], analysis).ok, true);
@@ -532,7 +495,7 @@ test("web_fetch and MCP save parsers/validators enforce canonical syntax and str
 	const wfCall: GuardCall = { kind: "web-fetch", url: "https://docs.example.com/a" };
 	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
 	assert.equal(validateWebFetchSave(wfCall, makePolicy(), "allow", ["web_fetch(https://other.example.com/*)"]).ok, false);
-	assert.equal(validateWebFetchSave(wfCall, makePolicy({ profile: "readonly" }), "allow", ["web_fetch(https://docs.example.com/*)"]).ok, false);
+	assert.equal(validateWebFetchSave(wfCall, makePolicy({ profile: "readonly" }), "allow", ["web_fetch(https://docs.example.com/*)"]).ok, true);
 	assert.deepEqual(validateWebFetchSave(wfCall, makePolicy({ profile: "readonly" }), "deny", ["web_fetch(https://docs.example.com/*)"]), { ok: true });
 
 	const mcpCall: GuardCall = { kind: "remote-write", tool: "mcp__slack__post_message", input: { channel: "C1" } };

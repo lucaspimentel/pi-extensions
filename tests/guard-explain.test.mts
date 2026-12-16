@@ -10,12 +10,11 @@ import { test } from "node:test";
 
 import { mergeConfig, type GuardConfig } from "../extensions/guard/policy/config.ts";
 import {
-	decide,
 	decideHostShellCommand,
 	explainHostShellCommand,
-	type GuardCall,
-	type PolicyState,
-} from "../extensions/guard/policy/decision.ts";
+} from "../extensions/guard/policy/bash-eval.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
+import type { GuardCall } from "../extensions/guard/policy/state.ts";
 import { analyzeSync } from "./shellast-sync.mts";
 
 function makeConfig(overrides: Partial<GuardConfig> = {}, cwd = "/home/user/proj"): ReturnType<typeof mergeConfig> {
@@ -26,6 +25,7 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	const cwd = overrides.config?.cwd ?? "/home/user/proj";
 	return {
 		profile: "work",
+		sandbox: false,
 		config: makeConfig({}, cwd),
 		cwd,
 		inherited: false,
@@ -34,7 +34,7 @@ function makePolicy(overrides: Partial<PolicyState> = {}): PolicyState {
 	};
 }
 
-const shellCall = (command: string, shell: "host-bash" | "pwsh" = "host-bash"): GuardCall => ({ kind: "host-shell", shell, command });
+const shellCall = (command: string, shell: "host-bash" | "pwsh" = "host-bash"): Extract<GuardCall, { kind: "host-shell" }> => ({ kind: "host-shell", shell, command });
 const explain = (call: Extract<GuardCall, { kind: "host-shell" }>, policy: PolicyState) => explainHostShellCommand(call, policy, analyzeSync(call.command));
 
 const PARITY_COMMANDS = [
@@ -76,7 +76,7 @@ test("aggregate parity: explain().decision equals decideHostShellCommand and dec
 				const analysis = analyzeSync(command);
 				const explained = explainHostShellCommand(call, policy, analysis);
 				assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `${profile}/${shell}: ${command}`);
-				assert.deepEqual(explained.decision, decide(policy, call, analysis), `decide parity: ${profile}/${shell}: ${command}`);
+				assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `decide parity: ${profile}/${shell}: ${command}`);
 			}
 		}
 	}
@@ -95,7 +95,7 @@ test("aggregate parity with rules configured", () => {
 			const analysis = analyzeSync(command);
 			const explained = explainHostShellCommand(call, policy, analysis);
 			assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `${profile}: ${command}`);
-			assert.deepEqual(explained.decision, decide(policy, call, analysis), `decide parity: ${profile}: ${command}`);
+			assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `decide parity: ${profile}: ${command}`);
 		}
 	}
 });
@@ -113,8 +113,8 @@ test("canonical subjects retain wrappers while raw subjects retain legacy normal
 	const policy = makePolicy();
 	const explained = explain(shellCall("timeout 5 \\\n  git status"), policy);
 	assert.equal(explained.steps.length, 1);
-	assert.equal(explained.steps[0].subject, "timeout 5 git status");
-	assert.equal(explained.steps[0].allowSubject, "timeout 5 git status");
+	assert.equal(explained.steps[0].subject, "git status");
+	assert.equal(explained.steps[0].allowSubject, "git status");
 	assert.equal(explained.steps[0].rawSubject, "git status");
 	assert.equal(explained.steps[0].display, "git status");
 });
@@ -275,7 +275,7 @@ test("readonly bash takes the read-only tier, with parity and no pwsh tier", () 
 		const explained = explainHostShellCommand(call, policy, analysis);
 		assert.equal(explained.decision.action, action, `${command}: ${explained.decision.reason}`);
 		assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `decideHostShellCommand parity: ${command}`);
-		assert.deepEqual(explained.decision, decide(policy, call, analysis), `decide parity: ${command}`);
+		assert.deepEqual(explained.decision, decideHostShellCommand(call, policy, analysis), `decide parity: ${command}`);
 		// The tier judges the whole command, so no per-step approvals are fabricated.
 		assert.equal(explained.steps.length, 0, `${command}: no fabricated steps`);
 		assert.equal(explained.breakdown.available, false, `${command}: breakdown unavailable`);

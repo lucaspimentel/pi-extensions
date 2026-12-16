@@ -116,7 +116,12 @@ export function normalizeFsManage(input: unknown, cwd: string): NormalizedFsMana
 	}
 }
 
-function fsEffect(kind: "local-read" | "local-write", path: string, subject: string, label: string): StructuredEffect {
+function fsEffect(
+	kind: "local-read" | "local-write-reversible" | "local-write-destructive",
+	path: string,
+	subject: string,
+	label: string,
+): StructuredEffect {
 	return { kind, path, subject, label };
 }
 
@@ -127,38 +132,38 @@ export function fsManageAdapter(input: unknown, cwd: string): StructuredCall {
 	let summary: string;
 	switch (normalized.action) {
 		case "mkdir":
-			effects = [fsEffect("local-write", normalized.path, `mkdir:${normalized.path}`, "create directory")];
+			effects = [fsEffect("local-write-reversible", normalized.path, `mkdir:${normalized.path}`, "create directory")];
 			// "and missing parents" rather than "recursive": that is the flag's effect here.
 			summary = `create directory ${d(normalized.path)}${normalized.recursive ? " and missing parents" : ""}`;
 			break;
 		case "remove":
-			effects = [fsEffect("local-write", normalized.path, `remove:${normalized.path}`, "remove")];
+			effects = [fsEffect("local-write-destructive", normalized.path, `remove:${normalized.path}`, "remove")];
 			summary = `remove ${d(normalized.path)}${normalized.recursive ? " recursively" : ""}`;
 			break;
 		case "chmod": {
 			const mode = chmodMode(normalized.mode);
-			effects = [fsEffect("local-write", normalized.path, `chmod:${normalized.path}`, `chmod ${mode}`)];
+			effects = [fsEffect("local-write-destructive", normalized.path, `chmod:${normalized.path}`, `chmod ${mode}`)];
 			summary = `chmod ${mode} ${d(normalized.path)}`;
 			break;
 		}
 		case "move":
 			effects = [
-				fsEffect("local-write", normalized.source, `move:source:${normalized.source}`, "move from"),
-				fsEffect("local-write", normalized.destination, `move:destination:${normalized.destination}`, "move to"),
+				fsEffect("local-write-reversible", normalized.source, `move:source:${normalized.source}`, "move from"),
+				fsEffect("local-write-reversible", normalized.destination, `move:destination:${normalized.destination}`, "move to"),
 			];
 			summary = `move ${d(normalized.source)} to ${d(normalized.destination)}`;
 			break;
 		case "copy":
 			effects = [
 				fsEffect("local-read", normalized.source, `copy:read:${normalized.source}`, "read"),
-				fsEffect("local-write", normalized.destination, `copy:write:${normalized.destination}`, "write"),
+				fsEffect("local-write-reversible", normalized.destination, `copy:write:${normalized.destination}`, "write"),
 			];
 			summary = `copy ${d(normalized.source)} to ${d(normalized.destination)}${normalized.recursive ? " recursively" : ""}`;
 			break;
 		case "ln":
 			effects = [
 				fsEffect("local-read", normalized.target, `ln:read:${normalized.target}`, "link target"),
-				fsEffect("local-write", normalized.link, `ln:write:${normalized.link}`, "create link"),
+				fsEffect("local-write-reversible", normalized.link, `ln:write:${normalized.link}`, "create link"),
 			];
 			summary = `link ${d(normalized.link)} to ${d(normalized.target)}`;
 			break;

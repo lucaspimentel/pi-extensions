@@ -8,9 +8,8 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { pathInsideAllowedRoots } from "../guard/policy/bashtier.ts";
-import { maskedReadPathReason, pathInsideReadRoots, pathInsideWriteRoots, type PolicyState } from "../guard/policy/decision.ts";
-import { normalizeRootList } from "../guard/policy/paths.ts";
-import { maskReadCell } from "../guard/policy/profiles.ts";
+import { maskedReadPathReason, pathInsideReadRoots, pathInsideWriteRoots, type PolicyState } from "../guard/policy/effects.ts";
+import { discoverWorkspaceRoots, normalizeRootList } from "../guard/policy/paths.ts";
 import { makeIsProtectedPath } from "../guard/policy/protected.ts";
 
 export function tryRealpath(p: string): string | null {
@@ -47,7 +46,7 @@ export function realExistingPrefix(p: string): string {
 }
 
 export function rootSet(cwd: string, roots: readonly string[]): string[] {
-	const entries = [cwd, ...normalizeRootList(roots, cwd, homedir())];
+	const entries = [...discoverWorkspaceRoots(cwd), ...normalizeRootList(roots, cwd, homedir())];
 	return [...new Set(entries.flatMap((entry) => [entry, tryRealpath(entry)]).filter((v): v is string => v !== null))];
 }
 
@@ -58,7 +57,7 @@ export function insideSet(p: string, set: readonly string[]): boolean {
 export function readRefusal(lexical: string, policy: PolicyState | null, options?: { allowDangling?: boolean }): string | null {
 	if (policy === null) return null;
 	const real = options?.allowDangling ? (tryRealpath(lexical) ?? realExistingPrefix(lexical)) : realpathSync(lexical);
-	if (maskReadCell(policy.profile) !== "allow" && maskedReadPathReason(real, policy.config) !== null) {
+	if (maskedReadPathReason(real, policy.config) !== null) {
 		return `${lexical} resolves to a secret-masked path (${real})`;
 	}
 	if (pathInsideReadRoots(lexical, policy.config) && !insideSet(real, rootSet(policy.cwd, policy.config.readRoots))) {
@@ -74,9 +73,12 @@ function getProtectedMatchers(config: PolicyState["config"]): { lexical: Protect
 	let cached = protectedMatchersCache.get(config);
 	if (!cached) {
 		const realCwd = tryRealpath(config.cwd) ?? config.cwd;
+		const workspaceRoots = discoverWorkspaceRoots(config.cwd);
 		cached = {
-			lexical: makeIsProtectedPath(config),
-			real: realCwd === config.cwd ? makeIsProtectedPath(config) : makeIsProtectedPath({ ...config, cwd: realCwd }),
+			lexical: makeIsProtectedPath(config, workspaceRoots),
+			real: realCwd === config.cwd
+				? makeIsProtectedPath(config, workspaceRoots)
+				: makeIsProtectedPath({ ...config, cwd: realCwd }, discoverWorkspaceRoots(realCwd)),
 		};
 		protectedMatchersCache.set(config, cached);
 	}

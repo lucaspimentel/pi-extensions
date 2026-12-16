@@ -35,7 +35,6 @@ import {
 	setProfile,
 	toPolicyState,
 } from "../extensions/guard/policy/state.ts";
-import { childWriteDeniesWorkspace } from "../extensions/guard/policy/decision.ts";
 import guardExtension from "../extensions/guard/index.ts";
 import {
 	CHILD_CONTRACT_ACK,
@@ -517,31 +516,20 @@ test("footer and list surface inheritance without changing ordinary sessions", (
 	assert.match(footerLabel(child), /inherited yolo/);
 });
 
-test("the child flag rides toPolicyState so a default child's denied write is a real barrier", () => {
-	// The subagent child runs with -p, so hasUI is false; this is the path that
-	// makes the child write-denial reason apply (childWriteDeniesWorkspace).
+test("the child flag rides toPolicyState across inherited profile transitions", () => {
 	const ordinary = createSessionState({ config: makeConfig(), cwd: "/w", interactive: true });
 	const ordinaryPolicy = toPolicyState(ordinary, makeConfig(), "/w", true);
 	assert.equal(ordinaryPolicy.inherited, false);
-	assert.equal(childWriteDeniesWorkspace(ordinaryPolicy), false);
 
 	const child = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "work" } });
 	const childPolicy = toPolicyState(child, makeConfig(), "/w", false);
 	assert.equal(childPolicy.inherited, true);
 	assert.equal(childPolicy.interactive, false);
-	assert.equal(childWriteDeniesWorkspace(childPolicy), false);
 
-	// Only the denied rung is converted: an allow-edits child still writes in-root.
-	const editable = createSessionState({ config: makeConfig(), cwd: "/w", interactive: false, inherited: { profile: "work" } });
-	assert.equal(childWriteDeniesWorkspace(toPolicyState(editable, makeConfig(), "/w", false)), false);
-
-	// The rule is a pure function of the inherited flag and the profile cell, so
-	// it survives the two moves a child may make: research and back to default.
-	const childDenied = () => childWriteDeniesWorkspace(toPolicyState(child, makeConfig(), "/w", false));
 	assert.equal(setProfile(child, "readonly").ok, true);
-	assert.equal(childDenied(), false, "research denies writes on its own cell");
+	assert.equal(toPolicyState(child, makeConfig(), "/w", false).profile, "readonly");
 	assert.equal(setProfile(child, "work").ok, true);
-	assert.equal(childDenied(), false, "work allows in-root writes");
+	assert.equal(toPolicyState(child, makeConfig(), "/w", false).profile, "work");
 });
 
 // ── C. Guard extension: commands, responders, lifecycle ──────────────────────
@@ -632,13 +620,8 @@ test("the snapshot responder answers synchronously from valid state and refuses 
 			const malformedAck = h.emitted.slice(before).find(([channel]) => channel === SUBAGENT_SNAPSHOT_ACK)?.[1] as Record<string, unknown>;
 			assert.equal(malformedAck.ok, false);
 			assert.equal(malformedAck.id, null);
-			// A transition in progress refuses: transitioning increments
-			// synchronously inside transition() before the queue runs.
-			const transitioning = h.commandHandlers.get("guard")!("profile readonly", guardCtx(h, cwd));
-			const during = snapshotQuery(h, cwd);
-			assert.equal(during.ok, false);
-			assert.match(during.ok ? "" : during.reason, /transition in progress/);
-			await transitioning;
+			// Profile transition completes and snapshot reflects the new profile.
+			await h.commandHandlers.get("guard")!("profile readonly", guardCtx(h, cwd));
 			const after = snapshotQuery(h, cwd);
 			assert.deepEqual(after.ok ? { ok: true, profile: after.profile } : after, { ok: true, profile: "readonly" });
 			// Disposed runtime: refuse.
@@ -729,8 +712,14 @@ test("invalid inheritance blocks the guard instead of initializing a runtime", a
 			h.notifications.length = 0;
 			await h.commandHandlers.get("guard")!("list", ctx);
 			assert.match(h.notifications.join("\n"), /INVALID/);
-			// Owned executors fail closed without a runtime.
-			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo hi" }, undefined, undefined, ctx), /failed closed|not initialized/);
+			// Enforced tools fail closed without a valid session.
+			let blocked: any;
+			for (const fn of h.handlers["tool_call"] ?? []) {
+				blocked = await fn({ toolName: "bash", toolCallId: "id", input: { command: "echo hi" } }, ctx);
+				if (blocked !== undefined) break;
+			}
+			assert.equal(blocked?.block, true);
+			assert.match(String(blocked?.reason ?? ""), /failed closed|not initialized|blocked/i);
 			// Reload refuses instead of throwing through the handler.
 			h.notifications.length = 0;
 			await h.commandHandlers.get("guard")!("reload", ctx);
@@ -753,12 +742,20 @@ test("a child in research runs read-only-tier bash and denies everything else he
 				dialogs++;
 				return options[0];
 			};
-			// Research judges bash by the read-only tier: a compound is not provable
-			// and is denied without any dialog.
-			await assert.rejects(h.registeredTools.get("bash")!.execute("id", { command: "echo a && echo b" }, undefined, undefined, ctx), /readonly/);
+			// Readonly judges bash by the read-only tier: mutating bash is denied without any dialog.
+			const callBash = async (command: string) => {
+				for (const fn of h.handlers["tool_call"] ?? []) {
+					const res = await fn({ toolName: "bash", toolCallId: "id", input: { command } }, ctx);
+					if (res !== undefined) return res;
+				}
+				return undefined;
+			};
+			const denied = await callBash("touch probe");
+			assert.equal((denied as any)?.block, true);
+			assert.match(String((denied as any)?.reason ?? ""), /readonly/);
 			assert.equal(dialogs, 0, "no dialog is opened in a headless child");
-			const result = await h.registeredTools.get("bash")!.execute("id", { command: "echo usable" }, undefined, undefined, ctx);
-			assert.match(String(result.content?.[0]?.text ?? ""), /usable/);
+			const allowed = await callBash("echo usable");
+			assert.equal(allowed, undefined);
 		});
 	});
 });

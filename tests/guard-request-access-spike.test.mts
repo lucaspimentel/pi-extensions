@@ -17,17 +17,14 @@ import * as fs from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 
-import { GuardRuntime } from "../extensions/guard/runtime.ts";
-import { validateReadGrant, validateReadRootSave } from "../extensions/guard/policy/read-grants.ts";
-import { readGrantSuggestion, addToConfigScope } from "../extensions/guard/policy/suggest.ts";
-import { loadConfig, loadUserConfigRaw, loadProjectConfigRaw, projectConfigPath, userConfigPath, mergeConfig, withGuardConfigTransaction, setUserModelPin, type GuardConfig, type ResolvedGuardConfig } from "../extensions/guard/policy/config.ts";
+import { readGrantSuggestion, validateReadGrant, validateReadRootSave } from "../extensions/guard/policy/read-grants.ts";
+import { addToConfigScope, loadConfig, loadUserConfigRaw, loadProjectConfigRaw, projectConfigPath, userConfigPath, mergeConfig, withGuardConfigTransaction, setUserModelPin, type GuardConfig, type ResolvedGuardConfig } from "../extensions/guard/policy/config.ts";
 import { parseReadRootInput } from "../extensions/guard/policy/save.ts";
 import { DialogGate } from "../extensions/guard/dialogs.ts";
 import { runReadGrantPrompt, type PromptFlowIO, type ReadFlowOutcome } from "../extensions/guard/prompt-flow.ts";
-import type { PolicyState } from "../extensions/guard/policy/decision.ts";
+import type { PolicyState } from "../extensions/guard/policy/effects.ts";
 
 const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
-const suggestModule = new URL("../extensions/guard/policy/suggest.ts", import.meta.url).href;
 
 function persistenceWorker(source: string, args: string[]) {
 	const child = spawn(process.execPath, ["--input-type=module", "-e", source, ...args], { stdio: ["ignore", "pipe", "pipe"] });
@@ -46,7 +43,7 @@ test("config persistence serializes parallel Guard processes across scopes and m
 	const otherCwd = tempDir("guard-config-other-");
 	try {
 		const source = `
-			import { addToConfigScope } from ${JSON.stringify(suggestModule)};
+			import { addToConfigScope } from ${JSON.stringify(configModule)};
 			import { setUserModelPin } from ${JSON.stringify(configModule)};
 			const [home, cwd, id] = process.argv.slice(1);
 			if (id === "pin") setUserModelPin("provider/model", home);
@@ -83,7 +80,7 @@ test("config persistence revalidates against revocation after cross-process cont
 		await once(holder.child.stdout, "data");
 		const contender = persistenceWorker(`
 			import { withGuardConfigTransaction } from ${JSON.stringify(configModule)};
-			import { addToConfigScopeInTransaction } from ${JSON.stringify(suggestModule)};
+			import { addToConfigScopeInTransaction } from ${JSON.stringify(configModule)};
 			const [home, cwd] = process.argv.slice(1);
 			withGuardConfigTransaction(cwd, home, tx => {
 				if (tx.user.hostBash?.deny?.includes("HostBash(rm *)")) return;
@@ -142,8 +139,14 @@ function externalDir(): string {
 	return tempDir(path.join(os.homedir(), ".guard-spike-"));
 }
 
+interface SpikeRuntime {
+	policy: PolicyState;
+	epoch: number;
+	transition(next: PolicyState, _a?: unknown, _b?: unknown, opts?: { preempt?: boolean; expectedEpoch?: number; beforeCommit?: () => PolicyState }): Promise<void>;
+}
+
 interface Spike {
-	runtime: GuardRuntime;
+	runtime: SpikeRuntime;
 	cwd: string;
 	external: string;
 	sessionRoots: string[];
@@ -154,14 +157,23 @@ interface Spike {
 function setup(): Spike {
 	const cwd = tempDir("guard-spike-ws-");
 	const external = externalDir();
-	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), profile: "default", interactive: true, inherited: false };
-	const runtime = new GuardRuntime({ policy });
+	const policy: PolicyState = { cwd, config: mergeConfig({}, {}, cwd), profile: "work", sandbox: false, interactive: true, inherited: false };
+	const runtime: SpikeRuntime = {
+		policy,
+		epoch: 1,
+		async transition(next, _a, _b, opts) {
+			if (opts?.expectedEpoch !== undefined && opts.expectedEpoch !== this.epoch) {
+				throw new Error("guard: policy transition in progress");
+			}
+			this.policy = opts?.beforeCommit ? opts.beforeCommit() : next;
+			this.epoch++;
+		},
+	};
 	const sessionRoots: string[] = [];
 	const gate = new DialogGate();
 	return {
 		runtime, cwd, external, sessionRoots, gate,
 		cleanup: () => {
-			void runtime.dispose().catch(() => {});
 			rmSync(cwd, { recursive: true, force: true });
 			rmSync(external, { recursive: true, force: true });
 		},
@@ -259,7 +271,7 @@ async function spikeGrantInteraction(deps: {
 		// Mirror the extension wrapper: invalidate pending dialogs synchronously
 		// before the transition (a settled dialog's own grant cannot cancel itself).
 		gate.invalidate("approval expired after a policy change");
-		const base: PolicyState = { cwd, config: diskConfig, profile: "default", interactive: true, inherited: false };
+		const base: PolicyState = { cwd, config: diskConfig, profile: "work", sandbox: false, interactive: true, inherited: false };
 		await rt.transition({ ...base, config: { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] } }, undefined, undefined, {
 			preempt: true, expectedEpoch: epoch,
 			beforeCommit: () => {
@@ -401,7 +413,7 @@ test("spike: a stale epoch fails closed at commit and persists nothing", posixGr
 			spike, requestPath, hasUI: true, io,
 			afterOutcome: async () => {
 				// A concurrent transition between dialog settle and commit.
-				await spike.runtime.transition({ cwd: spike.cwd, config: loadConfig(spike.cwd), profile: "default", interactive: true, inherited: false });
+				await spike.runtime.transition({ cwd: spike.cwd, config: loadConfig(spike.cwd), profile: "work", sandbox: false, interactive: true, inherited: false });
 			},
 		});
 		assert.match(result.diagnostic, /refused|expired/i);
@@ -432,32 +444,6 @@ test("spike: a config race while the dialog is open fails closed before any writ
 });
 
 // ── Transition semantics ─────────────────────────────────────
-
-test("spike: the grant transition preempts the active execution and invalidates the queued one", posixGrantPaths, async () => {
-	const spike = setup();
-	try {
-		const allow = async () => true;
-		const started = Promise.withResolvers<void>();
-		let tornDown = false;
-		const active = spike.runtime.run(allow, async (execution) => {
-			execution.setTeardown(async () => { tornDown = true; });
-			started.resolve();
-			await new Promise<void>((resolve) => execution.signal.addEventListener("abort", () => resolve(), { once: true }));
-		});
-		await started.promise;
-		const queuedEpoch = spike.runtime.epoch;
-		const queued = spike.runtime.run(allow, async () => { throw new Error("must not run"); });
-		void queued.catch(() => {});
-		const { io } = fakeIO({ selects: ["Grant for session"] });
-		const requestPath = path.join(spike.external, "data.txt");
-		const result = await spikeGrantInteraction({ spike, requestPath, hasUI: true, io });
-		assert.match(result.diagnostic, /Read-only grant added/);
-		await active; // the preempted active settles normally after abort (the tool layer turns that into "aborted")
-		await assert.rejects(queued, /expired|changed|transition/);
-		assert.equal(queuedEpoch !== spike.runtime.epoch, true, "the grant transition advanced the epoch");
-		assert.equal(tornDown, true, "the active execution's teardown ran before the commit");
-	} finally { spike.cleanup(); }
-});
 
 test("spike: one dialog gate serializes the grant against a concurrent dialog", async () => {
 	const gate = new DialogGate();
