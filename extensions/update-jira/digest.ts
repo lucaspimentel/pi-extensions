@@ -75,6 +75,8 @@ export function extractIssueLinks(raw: unknown): IssueLink[] {
 	return links;
 }
 
+export const UNKNOWN_STATUS = "(unknown status)";
+
 export function buildIssueDigest(serverData: unknown): DigestResult {
 	if (typeof serverData !== "object" || serverData === null) {
 		return { ok: false, message: "the server response did not contain an issue data object" };
@@ -86,7 +88,7 @@ export function buildIssueDigest(serverData: unknown): DigestResult {
 	}
 	const fields = (typeof data.fields === "object" && data.fields !== null ? data.fields : {}) as Record<string, unknown>;
 	const summary = asString(fields.summary) ?? "(no summary)";
-	const status = asString((fields.status as Record<string, unknown> | undefined)?.name) ?? "(unknown status)";
+	const status = asString((fields.status as Record<string, unknown> | undefined)?.name) ?? UNKNOWN_STATUS;
 	const assigneeField = fields.assignee;
 	let assignee: string;
 	if (assigneeField === null || assigneeField === undefined) {

@@ -17,7 +17,7 @@ import { Type } from "typebox";
 import { asRecord, expandedCallRow, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import { failureResult, finalizeEnvelope, invalidInput, prepareCall, rejectUnexpectedParams, successResult, type ToolDeps, type ToolResultLike } from "./common.ts";
 import { callGranularOperation, callPrimaryTool, classifyOutcome, extractServerData, parseNestedOutcome, transportFromContext, withCloudId } from "./mcp.ts";
-import { buildIssueDigest } from "./digest.ts";
+import { buildIssueDigest, UNKNOWN_STATUS } from "./digest.ts";
 import { resultOutputSchema } from "./schema.ts";
 import type { ErrorKind } from "./results.ts";
 
@@ -139,6 +139,7 @@ export function createReadTool(deps: ToolDeps) {
 			}
 			const { site, target } = prepared;
 			const ticket = target.key;
+			const ticketFromBranch = nonEmptyString(params.ticketKey) === undefined;
 			const spill = deps.spillFactory ? deps.spillFactory(sessionKeyOf(ctx)) : undefined;
 			const transport = deps.transportFactory
 				? deps.transportFactory(ctx)
@@ -171,7 +172,7 @@ export function createReadTool(deps: ToolDeps) {
 							ticket,
 							data,
 							spill,
-							summary: { action: "get", ...(rawTicket ? { ticket: rawTicket } : {}), ...(rawStatus ? { status: rawStatus } : {}) },
+							summary: { action: "get", ...(rawTicket ? { ticket: rawTicket } : {}), ticketFromBranch, ...(rawStatus ? { status: rawStatus } : {}) },
 						});
 					}
 					const digest = buildIssueDigest(data);
@@ -186,7 +187,7 @@ export function createReadTool(deps: ToolDeps) {
 						});
 					}
 					const digestTicket = nonEmptyString(ticket) ?? nonEmptyString(digest.digest.key);
-					const digestStatus = nonEmptyString(digest.digest.status);
+					const digestStatus = digest.digest.status !== UNKNOWN_STATUS ? nonEmptyString(digest.digest.status) : undefined;
 					return successResult({
 						tool: "jira_read",
 						action: "get",
@@ -194,7 +195,7 @@ export function createReadTool(deps: ToolDeps) {
 						ticket,
 						data: digest.digest,
 						spill,
-						summary: { action: "get", ...(digestTicket ? { ticket: digestTicket } : {}), ...(digestStatus ? { status: digestStatus } : {}) },
+						summary: { action: "get", ...(digestTicket ? { ticket: digestTicket } : {}), ticketFromBranch, ...(digestStatus ? { status: digestStatus } : {}) },
 					});
 				}
 				// comments
@@ -230,7 +231,7 @@ export function createReadTool(deps: ToolDeps) {
 					ticket,
 					data,
 					spill,
-					summary: { action: "comments", ticket, shown: commentsData.comments.length, ...(total !== undefined ? { total } : {}) },
+					summary: { action: "comments", ticket, ticketFromBranch, shown: commentsData.comments.length, ...(total !== undefined ? { total } : {}) },
 				});
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);

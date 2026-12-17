@@ -210,7 +210,7 @@ test("read get digest: routes view full with explicit fields and markdown", asyn
 		assert.equal(envelope.ok, true);
 		assert.equal(envelope.ticket, "EXAMPLE-101");
 		assert.equal((envelope.data as { key: string }).key, "EXAMPLE-101");
-		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", status: "In Progress" });
+		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", ticketFromBranch: false, status: "In Progress" });
 		assert.equal(result.isError, false);
 	} finally {
 		cleanupHarness(harness);
@@ -228,7 +228,7 @@ test("read get raw: requests fields *all and passes the complete payload through
 		const envelope = envelopeOf(result);
 		assert.equal((envelope.data as { fields: { customfield_1: string } }).fields.customfield_1.length, 30000, "raw data is complete, not shaped");
 		assert.equal((envelope.data as { warning: string }).warning, "w");
-		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", spilled: true });
+		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", ticketFromBranch: false, spilled: true });
 	} finally {
 		cleanupHarness(harness);
 	}
@@ -246,6 +246,7 @@ test("read get digest: description truncation marker and oversized spill", async
 		assert.equal(digest.descriptionTruncated, true);
 		assert.equal(digest.description.length, 1500);
 		assert.ok(result.content[0].text.length < 4000, "model-facing text stays bounded");
+		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", ticketFromBranch: false });
 	} finally {
 		cleanupHarness(harness);
 	}
@@ -259,7 +260,7 @@ test("read comments: routes the granular read with pagination defaults", async (
 		harness.setHandler(() => okOutcome({ data: { startAt: 0, maxResults: 20, total: 13, isLast: true, comments: [], appliedContentFormat: "html", warning: "w" } }));
 		const result = await runRead(harness, { action: "comments", ticketKey: "EXAMPLE-101" });
 		assert.equal(harness.calls[0].tool, "mcp__atlassian__executeRead");
-		assert.deepEqual(result.details.summary, { action: "comments", ticket: "EXAMPLE-101", shown: 0, total: 13 });
+		assert.deepEqual(result.details.summary, { action: "comments", ticket: "EXAMPLE-101", ticketFromBranch: false, shown: 0, total: 13 });
 		assert.deepEqual(harness.calls[0].args, {
 			cloudId: "https://example.atlassian.net/",
 			name: "listJiraIssueComments",
@@ -375,17 +376,40 @@ test("branch resolution: explicit key overrides git, defaults honor the branch p
 	};
 	const harness = makeHarness({ config: VALID_CONFIG, run });
 	try {
+		harness.setHandler(() => okOutcome({ data: { key: "SLES-3026", fields: { status: { name: "In Progress" } } } }));
+		const first = (await runRead(harness, { action: "get" })) as ToolResultLike;
+		assert.equal(envelopeOf(first).ticket, "SLES-3026");
+		assert.deepEqual(first.details.summary, { action: "get", ticket: "SLES-3026", ticketFromBranch: true, status: "In Progress" });
+
+		// Missing status on branch-resolved digest omits summary.status (does not emit "(unknown status)").
 		harness.setHandler(() => okOutcome({ data: { key: "SLES-3026", fields: {} } }));
-		await runRead(harness, { action: "get" });
-		assert.equal(envelopeOf((await runRead(harness, { action: "get" })) as ToolResultLike).ticket, "SLES-3026");
+		const withoutStatus = (await runRead(harness, { action: "get" })) as ToolResultLike;
+		assert.deepEqual(withoutStatus.details.summary, { action: "get", ticket: "SLES-3026", ticketFromBranch: true });
+
+		// Raw get from branch without status also sets ticketFromBranch: true and omits status.
+		const rawWithoutStatus = (await runRead(harness, { action: "get", raw: true })) as ToolResultLike;
+		assert.deepEqual(rawWithoutStatus.details.summary, { action: "get", ticket: "SLES-3026", ticketFromBranch: true });
+
+		// Raw get from branch with status extracts fields.status.name.
+		harness.setHandler(() => okOutcome({ data: { key: "SLES-3026", fields: { status: { name: "In Review" } } } }));
+		const rawWithStatus = (await runRead(harness, { action: "get", raw: true })) as ToolResultLike;
+		assert.deepEqual(rawWithStatus.details.summary, { action: "get", ticket: "SLES-3026", ticketFromBranch: true, status: "In Review" });
+
+		// Comments from branch sets ticketFromBranch: true.
+		harness.setHandler(() => okOutcome({ data: { startAt: 0, maxResults: 20, total: 2, isLast: true, comments: [{ id: "1" }] } }));
+		const commentsResult = (await runRead(harness, { action: "comments" })) as ToolResultLike;
+		assert.deepEqual(commentsResult.details.summary, { action: "comments", ticket: "SLES-3026", ticketFromBranch: true, shown: 1, total: 2 });
+
+		harness.setHandler(() => okOutcome({ data: { key: "ABC-9", fields: {} } }));
 		branch = "release/ABC-9";
 		const second = await runRead(harness, { action: "get" });
 		assert.equal(envelopeOf(second).ticket, "ABC-9", "branch changes are honored per call");
 		assert.equal(runCalls.every((c) => c.command === "git" && !c.args.includes("&&")), true, "git runs as an argument array");
 		// Explicit key bypasses git but not config validation.
 		const before = runCalls.length;
-		await runRead(harness, { action: "get", ticketKey: "OTHER-1" });
+		const explicit = (await runRead(harness, { action: "get", ticketKey: "OTHER-1" })) as ToolResultLike;
 		assert.equal(runCalls.length, before, "explicit target does not run git");
+		assert.deepEqual(explicit.details.summary, { action: "get", ticket: "OTHER-1", ticketFromBranch: false });
 	} finally {
 		cleanupHarness(harness);
 	}

@@ -267,7 +267,7 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			if (s === undefined) return undefined;
 			const spilled = s.spilled === true ? ", spilled" : "";
 			if (s.action === "get") {
-				const ticket = nonEmpty(s.ticket);
+				const ticket = s.ticketFromBranch === true ? nonEmpty(s.ticket) : undefined;
 				const status = nonEmpty(s.status);
 				if (ticket !== undefined && status !== undefined) return one(`${ticket} (${status})${spilled}`);
 				if (ticket !== undefined) return one(`${ticket}${spilled}`);

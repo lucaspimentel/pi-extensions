@@ -90,6 +90,7 @@ export async function prepareCall(
 export interface JiraReadSummary {
 	action: "get" | "comments";
 	ticket?: string;
+	ticketFromBranch?: boolean;
 	status?: string;
 	shown?: number;
 	total?: number;

@@ -451,17 +451,35 @@ test("jira_read gists ticket status, comment counts, spilled state, and falls ba
 		content: [{ type: "text", text }],
 		details: { summary },
 	});
+	// Explicit get (ticketFromBranch false or omitted): omit ticket, show status or fall back.
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", status: "In Progress" }), {}),
-		normal("PROJ-1 (In Progress)"),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", ticketFromBranch: false, status: "Team Intake" }), {}),
+		normal("Team Intake"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", status: "Open" }), {}),
-		normal("Open"),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", status: "Team Intake", spilled: true }), {}),
+		normal("Team Intake, spilled"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-3" }), {}),
-		normal("PROJ-3"),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", ticketFromBranch: false, spilled: true }, "a\nb\nc"), {}),
+		normal("3 lines"),
+	);
+	// Branch-resolved get (ticketFromBranch true): include ticket.
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "FEDRAMP-251", ticketFromBranch: true, status: "Team Intake" }), {}),
+		normal("FEDRAMP-251 (Team Intake)"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "FEDRAMP-251", ticketFromBranch: true, status: "Team Intake", spilled: true }), {}),
+		normal("FEDRAMP-251 (Team Intake), spilled"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "FEDRAMP-251", ticketFromBranch: true }), {}),
+		normal("FEDRAMP-251"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "FEDRAMP-251", ticketFromBranch: true, spilled: true }), {}),
+		normal("FEDRAMP-251, spilled"),
 	);
 	assert.deepEqual(
 		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 20, total: 57 }), {}),
@@ -470,10 +488,6 @@ test("jira_read gists ticket status, comment counts, spilled state, and falls ba
 	assert.deepEqual(
 		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 3 }), {}),
 		normal("3 comments"),
-	);
-	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", status: "In Progress", spilled: true }), {}),
-		normal("PROJ-1 (In Progress), spilled"),
 	);
 	assert.deepEqual(
 		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 2, total: 5, spilled: true }), {}),
