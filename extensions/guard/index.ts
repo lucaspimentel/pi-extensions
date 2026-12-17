@@ -1029,7 +1029,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const { outcome, dialogMs } = lease;
 
 			if (outcome.kind === "allow-burst") {
-				assertCallActive(undefined);
 				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
 				const freshDecision = decisionForCall(shellCall, policyFor(ctx), analysis);
@@ -1295,7 +1294,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			const { outcome, dialogMs } = lease;
 			if (outcome.kind === "allow-burst") {
-				assertCallActive(undefined);
 				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
 				const freshDecision = withCodemodeOrigin(decisionForCall(mapped, policyFor(ctx), null), nested);
@@ -1421,7 +1419,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			const { outcome, dialogMs } = lease;
 			if (outcome.kind === "allow-burst") {
-				assertCallActive(undefined);
 				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
 				const freshDecision = withCodemodeOrigin(decisionForCall(mapped, policyFor(ctx), null), nested);
@@ -1551,7 +1548,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			}
 			const { outcome, dialogMs } = lease;
 			if (outcome.kind === "allow-burst") {
-				assertCallActive(undefined);
 				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
 				const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
