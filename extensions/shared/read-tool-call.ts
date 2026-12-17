@@ -75,3 +75,10 @@ export function expandedArgs(args: unknown, theme: Theme, firstKeys: readonly st
 	});
 	return theme.fg("muted", lines.join("\n"));
 }
+
+/** Expanded call row: the tool title followed by `expandedArgs` when any arguments exist. */
+export function expandedCallRow(name: string, args: unknown, theme: Theme, firstKeys: readonly string[] = []): string {
+	const title = toolTitle(name, theme);
+	const body = expandedArgs(args, theme, firstKeys);
+	return body === undefined ? title : `${title}\n${body}`;
+}

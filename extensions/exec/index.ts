@@ -9,7 +9,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { boundedExec, OUTPUT_CAP } from "../shared/bounded-spawn.ts";
-import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, joinCallArgs, nonEmptyString, toolTitle } from "../shared/read-tool-call.ts";
 import {
 	DEFAULT_TIMEOUT_SEC,
 	FILTERED_CAPTURE_CAP,
@@ -56,15 +56,10 @@ export interface ExecDetails {
 	failureReason?: string;
 }
 
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-
-const asText = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);
-
 function execCallLine(args: unknown, theme: Theme): string {
 	const title = toolTitle("exec", theme);
 	const record = asRecord(args);
-	const command = record === undefined ? undefined : asText(record["command"]);
+	const command = record === undefined ? undefined : nonEmptyString(record["command"]);
 	if (command === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
 	const argv = Array.isArray(record?.["args"])
 		? (record["args"] as unknown[]).filter((arg): arg is string => typeof arg === "string")
@@ -72,12 +67,6 @@ function execCallLine(args: unknown, theme: Theme): string {
 	const cmd = theme.fg("accent", command);
 	const joined = joinCallArgs(argv);
 	return joined === "" ? `${title} ${cmd}` : `${title} ${cmd} ${theme.fg("toolOutput", joined)}`;
-}
-
-function execExpandedLine(args: unknown, theme: Theme): string {
-	const title = toolTitle("exec", theme);
-	const body = expandedArgs(args, theme, ["command", "args", "cwd"]);
-	return body === undefined ? title : `${title}\n${body}`;
 }
 
 function execError(command: string, reason: string) {
@@ -109,7 +98,7 @@ export default function execExtension(pi: ExtensionAPI): void {
 		],
 		parameters: execParams,
 		renderCall(args, theme, context) {
-			const text = context?.expanded === true ? execExpandedLine(args, theme) : execCallLine(args, theme);
+			const text = context?.expanded === true ? expandedCallRow("exec", args, theme, ["command", "args", "cwd"]) : execCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
 		async execute(id, params, signal, _onUpdate, ctx) {

@@ -12,7 +12,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import {
 	failureResult,
 	invalidInput,
@@ -255,12 +255,6 @@ function jiraUpdateCallLine(args: unknown, theme: Theme): string {
 	}
 }
 
-function jiraUpdateExpanded(args: unknown, theme: Theme): string {
-	const title = toolTitle("jira_update", theme);
-	const body = expandedArgs(args, theme, ["action", "ticketKey"]);
-	return body === undefined ? title : `${title}\n${body}`;
-}
-
 export function createUpdateTool(deps: ToolDeps) {
 	return {
 		name: "jira_update",
@@ -283,7 +277,7 @@ export function createUpdateTool(deps: ToolDeps) {
 		annotations: { readOnlyHint: false, openWorldHint: true },
 		outputSchema: resultOutputSchema,
 		renderCall(args: unknown, theme: Theme, context?: { expanded?: boolean }) {
-			const text = context?.expanded === true ? jiraUpdateExpanded(args, theme) : jiraUpdateCallLine(args, theme);
+			const text = context?.expanded === true ? expandedCallRow("jira_update", args, theme, ["action", "ticketKey"]) : jiraUpdateCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
 		async execute(_id: string, params: UpdateParams, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ToolExecuteContext): Promise<ToolResultLike> {

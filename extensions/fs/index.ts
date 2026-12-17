@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { maskedReadPathReason, type PolicyState } from "../guard/policy/effects.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { displayPath } from "../shared/display-path.ts";
-import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import { chmodMode, LS_DEFAULT_LIMIT, LS_MAX_LIMIT, normalizeFsList, normalizeFsManage, type FsListAction, type FsManageAction, type NormalizedFsList } from "./adapters.ts";
 import { containsProtectedDescendant, isCwdOrAncestorOrRoot, isProtectedLexicalOrReal, pathExistsLstat, readRefusal, tryRealpath, writeRefusal } from "./safety.ts";
 
@@ -27,19 +27,13 @@ interface FsToolDetails {
 	bytes?: number;
 }
 
-function pathArg(value: unknown, cwd: string): string {
+function pathArg(value: unknown, cwd: string, fallback = "..."): string {
 	const text = nonEmptyString(value);
-	return text !== undefined ? quoteArg(displayPath(text, cwd)) : "...";
+	return text !== undefined ? quoteArg(displayPath(text, cwd)) : fallback;
 }
 
 function recursiveTag(theme: Theme, rec: Record<string, unknown>): string {
 	return rec.recursive === true ? theme.fg("muted", " (recursive)") : "";
-}
-
-function fsExpanded(name: string, args: unknown, theme: Theme): string {
-	const title = toolTitle(name, theme);
-	const body = expandedArgs(args, theme, ["action"]);
-	return body === undefined ? title : `${title}\n${body}`;
 }
 
 function fsListCallLine(args: unknown, theme: Theme, cwd: string): string {
@@ -49,10 +43,8 @@ function fsListCallLine(args: unknown, theme: Theme, cwd: string): string {
 	if (rec === undefined || action === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
 	const act = theme.fg("accent", action);
 	if (action === "ls") {
-		const rawPath = nonEmptyString(rec.path);
-		const path = rawPath !== undefined ? quoteArg(displayPath(rawPath, cwd)) : ".";
 		const limitTag = Number.isFinite(rec.limit) ? theme.fg("muted", ` (limit ${rec.limit})`) : "";
-		return `${title} ${act} ${theme.fg("toolOutput", path)}${limitTag}`;
+		return `${title} ${act} ${theme.fg("toolOutput", pathArg(rec.path, cwd, "."))}${limitTag}`;
 	}
 	if (action === "stat" || action === "wc") {
 		return `${title} ${act} ${theme.fg("toolOutput", pathArg(rec.path, cwd))}`;
@@ -405,7 +397,7 @@ export default function fsExtension(pi: ExtensionAPI) {
 		parameters: fsListParameters,
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 		renderCall(args, theme, context) {
-			const text = context?.expanded === true ? fsExpanded("fs_list", args, theme) : fsListCallLine(args, theme, context?.cwd ?? "");
+			const text = context?.expanded === true ? expandedCallRow("fs_list", args, theme, ["action"]) : fsListCallLine(args, theme, context?.cwd ?? "");
 			return new Text(text, 0, 0);
 		},
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
@@ -424,7 +416,7 @@ export default function fsExtension(pi: ExtensionAPI) {
 		parameters: fsManageParameters,
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 		renderCall(args, theme, context) {
-			const text = context?.expanded === true ? fsExpanded("fs_manage", args, theme) : fsManageCallLine(args, theme, context?.cwd ?? "");
+			const text = context?.expanded === true ? expandedCallRow("fs_manage", args, theme, ["action"]) : fsManageCallLine(args, theme, context?.cwd ?? "");
 			return new Text(text, 0, 0);
 		},
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>

@@ -14,7 +14,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import { failureResult, finalizeEnvelope, invalidInput, prepareCall, rejectUnexpectedParams, successResult, type ToolDeps, type ToolResultLike } from "./common.ts";
 import { callGranularOperation, callPrimaryTool, classifyOutcome, extractServerData, parseNestedOutcome, transportFromContext, withCloudId } from "./mcp.ts";
 import { buildIssueDigest } from "./digest.ts";
@@ -103,12 +103,6 @@ function jiraReadCallLine(args: unknown, theme: Theme): string {
 	return `${title} ${theme.fg("accent", action)}`;
 }
 
-function jiraReadExpanded(args: unknown, theme: Theme): string {
-	const title = toolTitle("jira_read", theme);
-	const body = expandedArgs(args, theme, ["action", "ticketKey"]);
-	return body === undefined ? title : `${title}\n${body}`;
-}
-
 export function createReadTool(deps: ToolDeps) {
 	return {
 		name: "jira_read",
@@ -127,7 +121,7 @@ export function createReadTool(deps: ToolDeps) {
 		annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 		outputSchema: resultOutputSchema,
 		renderCall(args: unknown, theme: Theme, context?: { expanded?: boolean }) {
-			const text = context?.expanded === true ? jiraReadExpanded(args, theme) : jiraReadCallLine(args, theme);
+			const text = context?.expanded === true ? expandedCallRow("jira_read", args, theme, ["action", "ticketKey"]) : jiraReadCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
 		async execute(_id: string, params: ReadParams, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ToolExecuteContext): Promise<ToolResultLike> {
@@ -167,7 +161,18 @@ export function createReadTool(deps: ToolDeps) {
 					if (failure) return failureFromKind(failure, { tool: "jira_read", action: "get", site, ticket, spill });
 					const data = extractServerData(parsed.payload);
 					if (params.raw) {
-						return successResult({ tool: "jira_read", action: "get", site, ticket, data, spill });
+						const rawRec = asRecord(data);
+						const rawStatus = nonEmptyString(asRecord(asRecord(rawRec?.fields)?.status)?.name);
+						const rawTicket = nonEmptyString(ticket) ?? nonEmptyString(rawRec?.key);
+						return successResult({
+							tool: "jira_read",
+							action: "get",
+							site,
+							ticket,
+							data,
+							spill,
+							summary: { action: "get", ...(rawTicket ? { ticket: rawTicket } : {}), ...(rawStatus ? { status: rawStatus } : {}) },
+						});
 					}
 					const digest = buildIssueDigest(data);
 					if (!digest.ok) {
@@ -180,7 +185,17 @@ export function createReadTool(deps: ToolDeps) {
 							spill,
 						});
 					}
-					return successResult({ tool: "jira_read", action: "get", site, ticket, data: digest.digest, spill });
+					const digestTicket = nonEmptyString(ticket) ?? nonEmptyString(digest.digest.key);
+					const digestStatus = nonEmptyString(digest.digest.status);
+					return successResult({
+						tool: "jira_read",
+						action: "get",
+						site,
+						ticket,
+						data: digest.digest,
+						spill,
+						summary: { action: "get", ...(digestTicket ? { ticket: digestTicket } : {}), ...(digestStatus ? { status: digestStatus } : {}) },
+					});
 				}
 				// comments
 				const startAt = params.startAt ?? 0;
@@ -206,7 +221,17 @@ export function createReadTool(deps: ToolDeps) {
 						spill,
 					});
 				}
-				return successResult({ tool: "jira_read", action: "comments", site, ticket, data, spill });
+				const commentsData = data as { comments: unknown[]; total?: unknown };
+				const total = typeof commentsData.total === "number" ? commentsData.total : undefined;
+				return successResult({
+					tool: "jira_read",
+					action: "comments",
+					site,
+					ticket,
+					data,
+					spill,
+					summary: { action: "comments", ticket, shown: commentsData.comments.length, ...(total !== undefined ? { total } : {}) },
+				});
 			} catch (err) {
 				const message = err instanceof Error ? err.message : String(err);
 				const kind: ErrorKind = signal?.aborted ? "cancelled" : "transport_error";

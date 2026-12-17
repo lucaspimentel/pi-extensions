@@ -210,6 +210,7 @@ test("read get digest: routes view full with explicit fields and markdown", asyn
 		assert.equal(envelope.ok, true);
 		assert.equal(envelope.ticket, "EXAMPLE-101");
 		assert.equal((envelope.data as { key: string }).key, "EXAMPLE-101");
+		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", status: "In Progress" });
 		assert.equal(result.isError, false);
 	} finally {
 		cleanupHarness(harness);
@@ -227,6 +228,7 @@ test("read get raw: requests fields *all and passes the complete payload through
 		const envelope = envelopeOf(result);
 		assert.equal((envelope.data as { fields: { customfield_1: string } }).fields.customfield_1.length, 30000, "raw data is complete, not shaped");
 		assert.equal((envelope.data as { warning: string }).warning, "w");
+		assert.deepEqual(result.details.summary, { action: "get", ticket: "EXAMPLE-101", spilled: true });
 	} finally {
 		cleanupHarness(harness);
 	}
@@ -257,6 +259,7 @@ test("read comments: routes the granular read with pagination defaults", async (
 		harness.setHandler(() => okOutcome({ data: { startAt: 0, maxResults: 20, total: 13, isLast: true, comments: [], appliedContentFormat: "html", warning: "w" } }));
 		const result = await runRead(harness, { action: "comments", ticketKey: "EXAMPLE-101" });
 		assert.equal(harness.calls[0].tool, "mcp__atlassian__executeRead");
+		assert.deepEqual(result.details.summary, { action: "comments", ticket: "EXAMPLE-101", shown: 0, total: 13 });
 		assert.deepEqual(harness.calls[0].args, {
 			cloudId: "https://example.atlassian.net/",
 			name: "listJiraIssueComments",

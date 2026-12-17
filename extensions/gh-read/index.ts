@@ -32,7 +32,7 @@ import {
 import { runGh } from "./spawn.ts";
 import { runGhLog } from "./log-spawn.ts";
 import { runApiOperation } from "./api.ts";
-import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, joinCallArgs, nonEmptyString as asText, toolTitle } from "../shared/read-tool-call.ts";
 import { registerGhWrite } from "./write.ts";
 
 const SUBCOMMAND_SCHEMAS = [
@@ -135,11 +135,6 @@ interface GhReadDetails {
 	subcommand: string;
 	[key: string]: unknown;
 }
-
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-
-const asText = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);
 
 const asNumber = (value: unknown): number | undefined =>
 	typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -286,13 +281,6 @@ function ghReadCallLine(args: unknown, theme: Theme): string {
 	return body === "" ? `${title} ${operation}` : `${title} ${operation} ${body}`;
 }
 
-/** Expanded: pi's fallback shape, listing every argument (Ctrl+O, `app.tools.expand`). */
-function ghReadExpandedLine(args: unknown, theme: Theme): string {
-	const title = toolTitle("gh_read", theme);
-	const body = expandedArgs(args, theme, ["subcommand"]);
-	return body === undefined ? title : `${title}\n${body}`;
-}
-
 const NATIVE_DESCRIPTION =
 	"Run a read-only gh command (pr view, pr diff, pr list, pr checks, issue view, issue list, auth status, run list, run view) for the current repository (or anywhere, for `auth status`), or a narrowly scoped GitHub API operation: 'repo contents' (decoded file text or directory entries at a pinned ref), 'repo tree' (recursive or shallow tree), 'commit checks' (check runs plus legacy statuses for a commit), 'advisory view' (exact CVE/GHSA lookup), or 'check annotations' (annotations of one check run), or 'repo metadata' (default branch, description, visibility, URLs, and other flat repository facts), or 'pr comments' (inline review comments and replies), or 'pr reviews' (review bodies and verdicts), or 'issue comments' (conversation comments on an issue or PR), or 'issue timeline' (conversation-adjacent events for an issue or PR; a PR number reads that PR's timeline through the same issue field), or 'pr threads' (GraphQL review threads, resolved and outdated included), or 'org team' (one organization team object by bare org login and team slug, a single unpaged object), or 'job logs' (one GitHub Actions job's raw log text by repo plus job_id, keeping the first and last 50 KiB; logs exist only once the job completes, so an in-progress or unknown job returns HTTP 404). 'pr comments', 'pr reviews', and 'issue comments' require repo plus a positive safe-integer pr (or issue) number and return verbatim REST arrays with independent bounded continuation paging but no resolved/outdated thread state; 'issue timeline' requires repo plus a positive safe-integer issue number (a PR number reads that PR's timeline) and returns the verbatim event array with bounded continuation paging, narrowable with jq, e.g. [.[] | select(.event == \"reviewed\" or .event == \"commented\") | {event, actor: (.actor.login // .user.login), at: .created_at, body}]; 'pr threads' requires repo plus a positive safe-integer pr number and returns the GraphQL reviewThreads nodes with that state and bounded cursor continuation; 'org team' requires a bare org login plus a team slug and returns one organization team object, or 'pr batch' (up to 15 pull requests across repositories named as OWNER/REPO#N targets in one call, one envelope per target, with optional fields, account, and jq). All but 'job logs' accept optional jq, and every API operation also accepts an optional `account` naming an authenticated gh login to issue the reads (omitted means the ambient active login); native subcommands reject `account`. Native commands take flags in args; API operations take structured fields (repo, path, ref, jq, ...) and work outside a git worktree. Only allowlisted flags and fields are accepted; output is capped and nothing mutates.";
 
@@ -332,7 +320,7 @@ export default function ghReadExtension(pi: ExtensionAPI): void {
 		],
 		parameters: ghReadParams,
 		renderCall(args, theme, context) {
-			const text = context?.expanded === true ? ghReadExpandedLine(args, theme) : ghReadCallLine(args, theme);
+			const text = context?.expanded === true ? expandedCallRow("gh_read", args, theme, ["subcommand"]) : ghReadCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
 		async execute(_id, params, signal, _onUpdate, ctx) {

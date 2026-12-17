@@ -447,48 +447,40 @@ test("fs_list gists ls, stat, wc, fallback, size rounding, and failure", () => {
 });
 
 test("jira_read gists ticket status, comment counts, spilled state, and falls back otherwise", () => {
-	const jiraResult = (result: Record<string, unknown>, text = "a\nb") => ({
+	const jiraResult = (summary: Record<string, unknown>, text = "a\nb") => ({
 		content: [{ type: "text", text }],
-		details: { result },
+		details: { summary },
 	});
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", data: { status: "In Progress" } }), {}),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", status: "In Progress" }), {}),
 		normal("PROJ-1 (In Progress)"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-2", data: { fields: { status: { name: "Done" } } } }), {}),
-		normal("PROJ-2 (Done)"),
-	);
-	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", data: { status: "Open" } }), {}),
+		gistFor("jira_read", jiraResult({ action: "get", status: "Open" }), {}),
 		normal("Open"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", data: { key: "PROJ-9", status: "Open" } }), {}),
-		normal("PROJ-9 (Open)"),
-	);
-	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-3", data: {} }), {}),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-3" }), {}),
 		normal("PROJ-3"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: Array(20).fill({}), total: 57 } }), {}),
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 20, total: 57 }), {}),
 		normal("20/57 comments"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: [{}, {}, {}] } }), {}),
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 3 }), {}),
 		normal("3 comments"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", data: { status: "In Progress" }, spillPath: "/tmp/spill.json" }), {}),
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", status: "In Progress", spilled: true }), {}),
 		normal("PROJ-1 (In Progress), spilled"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: [{}, {}], total: 5 }, spillPath: "/tmp/spill.json" }), {}),
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", shown: 2, total: 5, spilled: true }), {}),
 		normal("2/5 comments, spilled"),
 	);
 	assert.deepEqual(
-		gistFor("jira_read", jiraResult({ action: "comments", data: { comments: [{}] }, spillPath: "" }), {}),
+		gistFor("jira_read", jiraResult({ action: "comments", shown: 1, spilled: false }), {}),
 		normal("1 comments"),
 	);
 	assert.deepEqual(gistFor("jira_read", { content: [{ type: "text", text: "a\nb\nc" }], details: {} }, {}), normal("3 lines"));

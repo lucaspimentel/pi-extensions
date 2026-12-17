@@ -32,6 +32,8 @@ const one = (text: string): GistLine[] => [{ text }];
 const asObject = (value: unknown): Record<string, any> | undefined =>
 	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : undefined;
 
+const nonEmpty = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);
+
 /** The `text` of every text content block, in order. Exported for the renderer's synthesized fallback body. */
 export const textBlocks = (content: unknown): string[] => {
 	if (!Array.isArray(content)) return [];
@@ -261,32 +263,19 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 			return one(`${lineCount(firstText(result.content))} lines${capped ? ", truncated" : ""}`);
 		}
 		case "jira_read": {
-			const r = asObject(details?.result);
-			const data = asObject(r?.data);
-			const spilled = typeof r?.spillPath === "string" && r.spillPath !== "" ? ", spilled" : "";
-			if (r?.action === "get") {
-				const rawStatus = data?.status;
-				const nestedStatus = asObject(asObject(data?.fields)?.status)?.name;
-				const status =
-					typeof rawStatus === "string" && rawStatus !== ""
-						? rawStatus
-						: typeof nestedStatus === "string" && nestedStatus !== ""
-							? nestedStatus
-							: undefined;
-				const ticket =
-					typeof r.ticket === "string" && r.ticket !== ""
-						? r.ticket
-						: typeof data?.key === "string" && data.key !== ""
-							? data.key
-							: undefined;
+			const s = asObject(details?.summary);
+			if (s === undefined) return undefined;
+			const spilled = s.spilled === true ? ", spilled" : "";
+			if (s.action === "get") {
+				const ticket = nonEmpty(s.ticket);
+				const status = nonEmpty(s.status);
 				if (ticket !== undefined && status !== undefined) return one(`${ticket} (${status})${spilled}`);
 				if (ticket !== undefined) return one(`${ticket}${spilled}`);
 				if (status !== undefined) return one(`${status}${spilled}`);
 				return undefined;
 			}
-			if (r?.action === "comments" && Array.isArray(data?.comments)) {
-				const shown = data.comments.length;
-				const count = typeof data.total === "number" && data.total > shown ? `${shown}/${data.total} comments` : `${shown} comments`;
+			if (s.action === "comments" && typeof s.shown === "number") {
+				const count = typeof s.total === "number" && s.total > s.shown ? `${s.shown}/${s.total} comments` : `${s.shown} comments`;
 				return one(`${count}${spilled}`);
 			}
 			return undefined;

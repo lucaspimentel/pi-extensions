@@ -87,9 +87,18 @@ export async function prepareCall(
 	return { ok: true as const, site: snapshot.config.site, config: snapshot.config, cwd, target };
 }
 
+export interface JiraReadSummary {
+	action: "get" | "comments";
+	ticket?: string;
+	status?: string;
+	shown?: number;
+	total?: number;
+	spilled?: boolean;
+}
+
 export interface ToolResultLike {
 	content: Array<{ type: "text"; text: string }>;
-	details: { result: ResultEnvelope };
+	details: { result: ResultEnvelope; summary?: JiraReadSummary };
 	structuredContent: ResultEnvelope;
 	isError: boolean;
 }
@@ -100,7 +109,7 @@ export interface ToolResultLike {
  * it does not fit. A spill failure never converts a successful mutation into
  * an error; complete data always stays in structuredContent.
  */
-export function finalizeEnvelope(envelope: ResultEnvelope, spill: SpillManager | undefined): ToolResultLike {
+export function finalizeEnvelope(envelope: ResultEnvelope, spill: SpillManager | undefined, summary?: JiraReadSummary): ToolResultLike {
 	const full = buildFullText(envelope);
 	let text = full;
 	if (byteLength(full) > TEXT_BUDGET_BYTES) {
@@ -116,9 +125,10 @@ export function finalizeEnvelope(envelope: ResultEnvelope, spill: SpillManager |
 			text = buildSpillFailureText(envelope, "no spill location was available");
 		}
 	}
+	const detailsSummary = summary ? (envelope.spillPath ? { ...summary, spilled: true } : summary) : undefined;
 	return {
 		content: [{ type: "text", text }],
-		details: { result: envelope },
+		details: detailsSummary ? { result: envelope, summary: detailsSummary } : { result: envelope },
 		structuredContent: envelope,
 		isError: !envelope.ok,
 	};
@@ -153,6 +163,7 @@ export function successResult(options: {
 	ticket?: string;
 	data: unknown;
 	spill?: SpillManager;
+	summary?: JiraReadSummary;
 }): ToolResultLike {
 	const envelope: ResultEnvelope = {
 		tool: options.tool,
@@ -162,7 +173,7 @@ export function successResult(options: {
 		ok: true,
 		data: options.data,
 	};
-	return finalizeEnvelope(envelope, options.spill);
+	return finalizeEnvelope(envelope, options.spill, options.summary);
 }
 
 /**

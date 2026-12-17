@@ -14,7 +14,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { executeStructured } from "../guard/policy/structured.ts";
 import { isPlainObject } from "../shared/input.ts";
-import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { expandedCallRow, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
 import { accountDiagnostic, redactTokens, withAccount } from "./account.ts";
 import {
 	GH_WRITE_ACTIONS,
@@ -892,9 +892,7 @@ export function ghWriteCallLine(args: unknown, theme: Theme): string {
 }
 
 export function ghWriteExpandedLine(args: unknown, theme: Theme): string {
-	const title = toolTitle("gh_write", theme);
-	const body = expandedArgs(args, theme, ["action", "repo"]);
-	return body === undefined ? title : `${title}\n${body}`;
+	return expandedCallRow("gh_write", args, theme, ["action", "repo"]);
 }
 
 export function registerGhWrite(pi: ExtensionAPI): void {

@@ -17,7 +17,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { readRefusal } from "../fs/safety.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
-import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { asRecord, expandedCallRow, joinCallArgs, nonEmptyString, toolTitle } from "../shared/read-tool-call.ts";
 import { gitReadCwd } from "./adapters.ts";
 import { runGit } from "./spawn.ts";
 import { gitReadStdoutTransform, normalizeInvocation, SUBCOMMANDS, validateInvocation, type GitSubcommand } from "./validate.ts";
@@ -41,11 +41,6 @@ const gitReadParams = Type.Object({
 	),
 });
 
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-	value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-
-const asText = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);
-
 /**
  * The collapsed call line: the tool name, the operation, then its argv as the
  * command you would type. An invocation that omits `subcommand` and names it in
@@ -58,19 +53,12 @@ function gitReadCallLine(args: unknown, theme: Theme): string {
 	const argv = Array.isArray(record?.["args"])
 		? (record["args"] as unknown[]).filter((arg): arg is string => typeof arg === "string")
 		: [];
-	const named = record === undefined ? undefined : asText(record["subcommand"]);
+	const named = record === undefined ? undefined : nonEmptyString(record["subcommand"]);
 	const subcommand = named ?? argv[0];
 	if (subcommand === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
 	const command = joinCallArgs(named === undefined ? argv.slice(1) : argv);
 	const operation = theme.fg("accent", subcommand);
 	return command === "" ? `${title} ${operation}` : `${title} ${operation} ${theme.fg("toolOutput", command)}`;
-}
-
-/** Expanded: pi's fallback shape, listing every argument (Ctrl+O, `app.tools.expand`). */
-function gitReadExpandedLine(args: unknown, theme: Theme): string {
-	const title = toolTitle("git_read", theme);
-	const body = expandedArgs(args, theme, ["subcommand"]);
-	return body === undefined ? title : `${title}\n${body}`;
 }
 
 interface GitReadDetails {
@@ -99,7 +87,7 @@ export default function gitReadExtension(pi: ExtensionAPI): void {
 		],
 		parameters: gitReadParams,
 		renderCall(args, theme, context) {
-			const text = context?.expanded === true ? gitReadExpandedLine(args, theme) : gitReadCallLine(args, theme);
+			const text = context?.expanded === true ? expandedCallRow("git_read", args, theme, ["subcommand"]) : gitReadCallLine(args, theme);
 			return new Text(text, 0, 0);
 		},
 		async execute(id, params, signal, _onUpdate, ctx) {

@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { isCwdOrAncestorOrRoot, pathExistsLstat, readRefusal, writeRefusal } from "../fs/safety.ts";
 import type { PolicyState } from "../guard/policy/effects.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
-import { expandedArgs, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
+import { expandedCallRow, joinCallArgs, toolTitle } from "../shared/read-tool-call.ts";
 import { buildGitWriteArgv, normalizeGitWrite, writeTargetPaths, type GitWriteAction, type NormalizedGitWrite } from "./adapters.ts";
 import { runGitWrite } from "./spawn.ts";
 
@@ -193,12 +193,8 @@ export function registerGitWrite(pi: ExtensionAPI): void {
 		],
 		parameters: gitWriteParams,
 		renderCall(args, theme, context) {
-			if (context?.expanded === true) {
-				const title = toolTitle("git_write", theme);
-				const body = expandedArgs(args, theme, ["action"]);
-				return new Text(body === undefined ? title : `${title}\n${body}`, 0, 0);
-			}
-			return new Text(gitWriteCallLine(args, theme), 0, 0);
+			const text = context?.expanded === true ? expandedCallRow("git_write", args, theme, ["action"]) : gitWriteCallLine(args, theme);
+			return new Text(text, 0, 0);
 		},
 		async execute(id, params, signal, _onUpdate, ctx) {
 			return executeStructured(pi, "git_write", id, params, ctx, signal, async (snapshot, grant) =>
