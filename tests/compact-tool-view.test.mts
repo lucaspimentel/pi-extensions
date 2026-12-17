@@ -407,12 +407,6 @@ test("a capped gh_read or git_read success says so, like the read row", () => {
 	assert.deepEqual(gistFor("gh_read", success({ subcommand: "repo contents", output_truncated: false }, "a\nb"), {}), normal("2 lines"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "show", truncated: true }, "a\nb"), {}), normal("2 lines, truncated"));
 	assert.deepEqual(gistFor("git_read", success({ subcommand: "status", truncated: false }, "a\nb"), {}), normal("2 lines"));
-	assert.deepEqual(gistFor("fs_list", success({ action: "ls", truncated: true }, "a\nb\n[1 more entries; raise limit]"), {}), normal("3 lines, truncated"));
-	assert.deepEqual(gistFor("fs_list", success({ action: "stat" }, "path: /x\ntype: file"), {}), normal("2 lines"));
-	assert.deepEqual(
-		gistFor("fs_list", { content: [{ type: "text", text: "fs_list: ENOENT" }], details: { action: "stat", failureReason: "ENOENT" }, isError: true }, {}),
-		normal("error: ENOENT"),
-	);
 	assert.deepEqual(gistFor("gh_write", success({ action: "pr_comment", outcome: "applied" }, "gh_write: pr_comment o/r#1\noutcome: applied"), {}), normal("applied"));
 	assert.deepEqual(gistFor("gh_write", success({ action: "resolve", outcome: "already_resolved" }, "gh_write: resolve o/r#1\noutcome: already_resolved"), {}), normal("already_resolved"));
 	assert.deepEqual(
@@ -426,6 +420,78 @@ test("a capped gh_read or git_read success says so, like the read row", () => {
 		gistFor("git_read", { content: [{ type: "text", text: "caps" }], details: { truncated: true, failureReason: "not inside a git worktree" }, isError: true }, {}),
 		normal("error: not inside a git worktree"),
 	);
+});
+
+test("fs_list gists ls, stat, wc, fallback, size rounding, and failure", () => {
+	const success = (details: Record<string, unknown>, text: string) => ({ content: [{ type: "text", text }], details });
+	assert.deepEqual(gistFor("fs_list", success({ action: "ls", truncated: true }, "a\nb\n[1 more entries; raise limit]"), {}), normal("3 lines, truncated"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat" }, "path: /x\ntype: file"), {}), normal("2 lines"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "ls", entryCount: 0 }, "(empty directory)"), {}), normal("empty"));
+	assert.deepEqual(
+		gistFor("fs_list", success({ action: "ls", entryCount: 5, maskedOmitted: 2, truncated: true }, "a\nb"), {}),
+		normal("5 entries, 2 masked, truncated"),
+	);
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat", entryType: "directory", size: 4096 }, "path: /x\ntype: directory"), {}), normal("directory"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat", entryType: "file", size: 1536 }, "path: /x\ntype: file"), {}), normal("file, 1.5 KiB"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat", entryType: "file", size: 1048575 }, "path: /x\ntype: file"), {}), normal("file, 1.0 MiB"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat", entryType: "symlink", size: 12 }, "path: /x\ntype: symlink"), {}), normal("symlink, 12 B"));
+	assert.deepEqual(gistFor("fs_list", success({ action: "stat", entryType: "file" }, "path: /x\ntype: file"), {}), normal("file"));
+	assert.deepEqual(
+		gistFor("fs_list", success({ action: "wc", lines: 120, words: 450, bytes: 3482 }, "120 450 3482 /x"), {}),
+		normal("120 lines, 450 words, 3.4 KiB"),
+	);
+	assert.deepEqual(
+		gistFor("fs_list", { content: [{ type: "text", text: "fs_list: ENOENT" }], details: { action: "stat", failureReason: "ENOENT" }, isError: true }, {}),
+		normal("error: ENOENT"),
+	);
+});
+
+test("jira_read gists ticket status, comment counts, spilled state, and falls back otherwise", () => {
+	const jiraResult = (result: Record<string, unknown>, text = "a\nb") => ({
+		content: [{ type: "text", text }],
+		details: { result },
+	});
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", data: { status: "In Progress" } }), {}),
+		normal("PROJ-1 (In Progress)"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-2", data: { fields: { status: { name: "Done" } } } }), {}),
+		normal("PROJ-2 (Done)"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", data: { status: "Open" } }), {}),
+		normal("Open"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", data: { key: "PROJ-9", status: "Open" } }), {}),
+		normal("PROJ-9 (Open)"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-3", data: {} }), {}),
+		normal("PROJ-3"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: Array(20).fill({}), total: 57 } }), {}),
+		normal("20/57 comments"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: [{}, {}, {}] } }), {}),
+		normal("3 comments"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "get", ticket: "PROJ-1", data: { status: "In Progress" }, spillPath: "/tmp/spill.json" }), {}),
+		normal("PROJ-1 (In Progress), spilled"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "comments", ticket: "PROJ-1", data: { comments: [{}, {}], total: 5 }, spillPath: "/tmp/spill.json" }), {}),
+		normal("2/5 comments, spilled"),
+	);
+	assert.deepEqual(
+		gistFor("jira_read", jiraResult({ action: "comments", data: { comments: [{}] }, spillPath: "" }), {}),
+		normal("1 comments"),
+	);
+	assert.deepEqual(gistFor("jira_read", { content: [{ type: "text", text: "a\nb\nc" }], details: {} }, {}), normal("3 lines"));
 });
 
 test("tools without a typed gist fall back to the line count or image", () => {

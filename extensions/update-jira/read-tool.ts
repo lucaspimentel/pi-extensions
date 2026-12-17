@@ -11,7 +11,10 @@
  * never retained.
  */
 
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import { failureResult, finalizeEnvelope, invalidInput, prepareCall, rejectUnexpectedParams, successResult, type ToolDeps, type ToolResultLike } from "./common.ts";
 import { callGranularOperation, callPrimaryTool, classifyOutcome, extractServerData, parseNestedOutcome, transportFromContext, withCloudId } from "./mcp.ts";
 import { buildIssueDigest } from "./digest.ts";
@@ -82,6 +85,30 @@ function failureFromKind(
 	return failureResult({ ...base, failure: { kind: failure.kind, message: failure.message, evidence: failure.evidence } });
 }
 
+function jiraReadCallLine(args: unknown, theme: Theme): string {
+	const title = toolTitle("jira_read", theme);
+	const rec = asRecord(args);
+	const action = nonEmptyString(rec?.action);
+	if (action === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const ticket = nonEmptyString(rec?.ticketKey);
+	const ticketPart = ticket !== undefined ? ` ${theme.fg("toolOutput", quoteArg(ticket))}` : "";
+	if (action === "get") {
+		const rawTag = rec?.raw === true ? theme.fg("muted", " (raw)") : "";
+		return `${title} ${theme.fg("accent", "get")}${ticketPart}${rawTag}`;
+	}
+	if (action === "comments") {
+		const startTag = typeof rec?.startAt === "number" && Number.isFinite(rec.startAt) && rec.startAt > 0 ? theme.fg("muted", ` (startAt ${rec.startAt})`) : "";
+		return `${title} ${theme.fg("accent", "comments")}${ticketPart}${startTag}`;
+	}
+	return `${title} ${theme.fg("accent", action)}`;
+}
+
+function jiraReadExpanded(args: unknown, theme: Theme): string {
+	const title = toolTitle("jira_read", theme);
+	const body = expandedArgs(args, theme, ["action", "ticketKey"]);
+	return body === undefined ? title : `${title}\n${body}`;
+}
+
 export function createReadTool(deps: ToolDeps) {
 	return {
 		name: "jira_read",
@@ -99,6 +126,10 @@ export function createReadTool(deps: ToolDeps) {
 		parameters: readParameters,
 		annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 		outputSchema: resultOutputSchema,
+		renderCall(args: unknown, theme: Theme, context?: { expanded?: boolean }) {
+			const text = context?.expanded === true ? jiraReadExpanded(args, theme) : jiraReadCallLine(args, theme);
+			return new Text(text, 0, 0);
+		},
 		async execute(_id: string, params: ReadParams, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ToolExecuteContext): Promise<ToolResultLike> {
 			const action = params.action ?? "unknown";
 			const input = validateReadInput(params);

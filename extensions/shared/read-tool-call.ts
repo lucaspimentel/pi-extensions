@@ -1,10 +1,10 @@
 /**
- * Shared call-row helpers for `gh_read` and `git_read`.
+ * Shared call-row helpers for tool renderers.
  *
- * Both tools render their own collapsed call line inline (the operation, its
- * identifying arguments, and the tags that say how the call was narrowed) and
- * share two pure pieces here: how one argument is quoted into a command line,
- * and the expanded view, which mirrors pi's own fallback shape
+ * Callers render their own collapsed call line inline (the operation, its
+ * identifying arguments, and any narrowing tags) and share the common pieces
+ * here: quoting arguments into a command line, formatting the tool title, and
+ * rendering the expanded view, which mirrors pi's own fallback shape
  * (`dist/core/tools/render-utils.js`, `formatToolCallWithArgs`) because that
  * function is not exported from the package root. Nothing is capped or elided:
  * the row wraps, and the expanded view lists every argument pi passed.
@@ -14,6 +14,16 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
+
+/** Narrow an unknown tool-call argument value to a plain object record. */
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+/** Narrow an unknown value to a non-empty string. */
+export function nonEmptyString(value: unknown): string | undefined {
+	return typeof value === "string" && value !== "" ? value : undefined;
+}
 
 /** An argument needs quoting when it holds whitespace or a quote of its own. */
 const NEEDS_QUOTES = /[\s"\\]/;

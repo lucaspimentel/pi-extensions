@@ -898,3 +898,96 @@ test("hooks: zero MCP transport usage", async () => {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// ── Call-row rendering ───────────────────────────────────────────────────────
+
+test("renderCall: jira_read and jira_update format collapsed and expanded call rows", () => {
+	const readTool = createReadTool({} as never);
+	const updateTool = createUpdateTool({} as never);
+	const theme = {
+		fg: (role: string, text: string): string => `<${role}>${text}</${role}>`,
+		bold: (text: string): string => `**${text}**`,
+	};
+	const render = (tool: { renderCall: Function }, args: unknown, context?: { expanded?: boolean }): string =>
+		tool
+			.renderCall(args, theme, context)
+			.render(1000)
+			.map((line: string) => line.trimEnd())
+			.join("\n");
+	const title = (name: string): string => `<toolTitle>**${name}**</toolTitle>`;
+	const accent = (text: string): string => `<accent>${text}</accent>`;
+	const value = (text: string): string => `<toolOutput>${text}</toolOutput>`;
+	const muted = (text: string): string => `<muted>${text}</muted>`;
+
+	assert.equal(render(readTool, { action: "get" }), `${title("jira_read")} ${accent("get")}`);
+	assert.equal(render(readTool, { action: "get", ticketKey: "PROJ-1" }), `${title("jira_read")} ${accent("get")} ${value("PROJ-1")}`);
+	assert.equal(
+		render(readTool, { action: "get", ticketKey: "PROJ-1", raw: true }),
+		`${title("jira_read")} ${accent("get")} ${value("PROJ-1")}${muted(" (raw)")}`,
+	);
+	assert.equal(
+		render(readTool, { action: "comments", ticketKey: "PROJ-1", startAt: 0 }),
+		`${title("jira_read")} ${accent("comments")} ${value("PROJ-1")}`,
+	);
+	assert.equal(
+		render(readTool, { action: "comments", ticketKey: "PROJ-1", startAt: 20 }),
+		`${title("jira_read")} ${accent("comments")} ${value("PROJ-1")}${muted(" (startAt 20)")}`,
+	);
+	assert.equal(render(readTool, {}), `${title("jira_read")} ${value("...")}`);
+
+	assert.equal(
+		render(updateTool, { action: "transition", ticketKey: "PROJ-1", status: "In Progress" }),
+		`${title("jira_update")} ${accent("transition")} ${value("PROJ-1")} ${value('-> "In Progress"')}`,
+	);
+	assert.equal(
+		render(updateTool, { action: "transition", transitionId: "31" }),
+		`${title("jira_update")} ${accent("transition")} ${value("-> 31")}`,
+	);
+	assert.equal(
+		render(updateTool, {
+			action: "comment",
+			ticketKey: "PROJ-1",
+			contentFormat: "html",
+			body: "First line of a very long\nmultiline comment that exceeds forty characters easily",
+		}),
+		`${title("jira_update")} ${accent("comment")} ${value("PROJ-1")}${muted(" (html)")} ${value('"First line of a very long multiline comm..."')}`,
+	);
+	assert.equal(
+		render(updateTool, {
+			action: "comment",
+			ticketKey: "PROJ-1",
+			body: `${"a".repeat(39)}😀 "quoted"`,
+		}),
+		`${title("jira_update")} ${accent("comment")} ${value("PROJ-1")} ${value(`${"a".repeat(39)}😀...`)}`,
+	);
+	assert.equal(
+		render(updateTool, {
+			action: "comment",
+			ticketKey: "PROJ-1",
+			body: 'Say "hi"',
+		}),
+		`${title("jira_update")} ${accent("comment")} ${value("PROJ-1")} ${value('"Say \\"hi\\""')}`,
+	);
+	assert.equal(
+		render(updateTool, { action: "link_pr", ticketKey: "PROJ-1" }),
+		`${title("jira_update")} ${accent("link_pr")} ${value("PROJ-1")}`,
+	);
+	assert.equal(
+		render(updateTool, { action: "link_pr", ticketKey: "PROJ-1", url: "https://github.com/o/r/pull/7" }),
+		`${title("jira_update")} ${accent("link_pr")} ${value("PROJ-1")} ${value("https://github.com/o/r/pull/7")}`,
+	);
+	assert.equal(
+		render(updateTool, { action: "edit", ticketKey: "PROJ-1", fields: { summary: "Secret title", priority: { id: "2" } } }),
+		`${title("jira_update")} ${accent("edit")} ${value("PROJ-1")}${muted(" (summary, priority)")}`,
+	);
+	assert.equal(render(updateTool, {}), `${title("jira_update")} ${value("...")}`);
+
+	assert.equal(
+		render(readTool, { raw: true, ticketKey: "PROJ-1", action: "get" }, { expanded: true }),
+		`${title("jira_read")}\n${muted("  action: get\n  ticketKey: PROJ-1\n  raw: true")}`,
+	);
+	assert.equal(
+		render(updateTool, { status: "Done", ticketKey: "PROJ-1", action: "transition" }, { expanded: true }),
+		`${title("jira_update")}\n${muted("  action: transition\n  ticketKey: PROJ-1\n  status: Done")}`,
+	);
+});

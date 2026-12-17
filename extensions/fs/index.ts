@@ -1,10 +1,13 @@
 /** Guard-enforced structured filesystem tools: fs_list and fs_manage. */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { chmodSync, closeSync, cpSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, rmdirSync, rmSync, renameSync, symlinkSync, unlinkSync, constants } from "node:fs";
 import { join } from "node:path";
 import { maskedReadPathReason, type PolicyState } from "../guard/policy/effects.ts";
 import { executeStructured } from "../guard/policy/structured.ts";
+import { displayPath } from "../shared/display-path.ts";
+import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import { chmodMode, LS_DEFAULT_LIMIT, LS_MAX_LIMIT, normalizeFsList, normalizeFsManage, type FsListAction, type FsManageAction, type NormalizedFsList } from "./adapters.ts";
 import { containsProtectedDescendant, isCwdOrAncestorOrRoot, isProtectedLexicalOrReal, pathExistsLstat, readRefusal, tryRealpath, writeRefusal } from "./safety.ts";
 
@@ -16,6 +19,71 @@ interface FsToolDetails {
 	failureReason?: string;
 	truncated?: boolean;
 	maskedOmitted?: number;
+	entryCount?: number;
+	entryType?: "file" | "directory" | "symlink" | "other";
+	size?: number;
+	lines?: number;
+	words?: number;
+	bytes?: number;
+}
+
+function pathArg(value: unknown, cwd: string): string {
+	const text = nonEmptyString(value);
+	return text !== undefined ? quoteArg(displayPath(text, cwd)) : "...";
+}
+
+function recursiveTag(theme: Theme, rec: Record<string, unknown>): string {
+	return rec.recursive === true ? theme.fg("muted", " (recursive)") : "";
+}
+
+function fsExpanded(name: string, args: unknown, theme: Theme): string {
+	const title = toolTitle(name, theme);
+	const body = expandedArgs(args, theme, ["action"]);
+	return body === undefined ? title : `${title}\n${body}`;
+}
+
+function fsListCallLine(args: unknown, theme: Theme, cwd: string): string {
+	const title = toolTitle("fs_list", theme);
+	const rec = asRecord(args);
+	const action = nonEmptyString(rec?.action);
+	if (rec === undefined || action === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const act = theme.fg("accent", action);
+	if (action === "ls") {
+		const rawPath = nonEmptyString(rec.path);
+		const path = rawPath !== undefined ? quoteArg(displayPath(rawPath, cwd)) : ".";
+		const limitTag = Number.isFinite(rec.limit) ? theme.fg("muted", ` (limit ${rec.limit})`) : "";
+		return `${title} ${act} ${theme.fg("toolOutput", path)}${limitTag}`;
+	}
+	if (action === "stat" || action === "wc") {
+		return `${title} ${act} ${theme.fg("toolOutput", pathArg(rec.path, cwd))}`;
+	}
+	return `${title} ${act}`;
+}
+
+function fsManageCallLine(args: unknown, theme: Theme, cwd: string): string {
+	const title = toolTitle("fs_manage", theme);
+	const rec = asRecord(args);
+	const action = nonEmptyString(rec?.action);
+	if (rec === undefined || action === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const act = theme.fg("accent", action);
+	switch (action) {
+		case "mkdir":
+		case "remove":
+			return `${title} ${act} ${theme.fg("toolOutput", pathArg(rec.path, cwd))}${recursiveTag(theme, rec)}`;
+		case "chmod": {
+			const mode = nonEmptyString(rec.mode) ?? "...";
+			return `${title} ${act} ${theme.fg("toolOutput", `${mode} ${pathArg(rec.path, cwd)}`)}`;
+		}
+		case "move":
+		case "copy": {
+			const tag = action === "copy" ? recursiveTag(theme, rec) : "";
+			return `${title} ${act} ${theme.fg("toolOutput", `${pathArg(rec.source, cwd)} -> ${pathArg(rec.destination, cwd)}`)}${tag}`;
+		}
+		case "ln":
+			return `${title} ${act} ${theme.fg("toolOutput", `${pathArg(rec.link, cwd)} -> ${pathArg(rec.target, cwd)}`)}`;
+		default:
+			return `${title} ${act}`;
+	}
 }
 
 function errorResult(tool: string, action: FsListAction | FsManageAction, message: string, extra?: Partial<FsToolDetails>) {
@@ -75,6 +143,7 @@ function lsAction(normalized: Extract<NormalizedFsList, { action: "ls" }>, polic
 	if (maskedOmitted > 0) lines.push(`${maskedOmitted} masked entries omitted`);
 	return okResult(lines.join("\n"), {
 		action: "ls",
+		entryCount: shown.length,
 		...(truncated ? { truncated: true } : {}),
 		...(maskedOmitted > 0 ? { maskedOmitted } : {}),
 	});
@@ -97,7 +166,7 @@ function statAction(normalized: Extract<NormalizedFsList, { action: "stat" }>, p
 		const resolved = tryRealpath(normalized.path);
 		if (resolved !== null) lines.push(`resolved: ${resolved}`);
 	}
-	return okResult(lines.join("\n"), { action: "stat" });
+	return okResult(lines.join("\n"), { action: "stat", entryType: type, size: st.size });
 }
 
 function isAsciiWhitespace(byte: number): boolean {
@@ -136,7 +205,7 @@ function wcAction(normalized: Extract<NormalizedFsList, { action: "wc" }>, polic
 	} finally {
 		closeSync(fd);
 	}
-	return okResult(`${lines} ${words} ${total} ${normalized.path}`, { action: "wc" });
+	return okResult(`${lines} ${words} ${total} ${normalized.path}`, { action: "wc", lines, words, bytes: total });
 }
 
 function runFsList(input: unknown, policy: PolicyState | null, cwd: string, signal?: AbortSignal) {
@@ -335,6 +404,10 @@ export default function fsExtension(pi: ExtensionAPI) {
 		],
 		parameters: fsListParameters,
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+		renderCall(args, theme, context) {
+			const text = context?.expanded === true ? fsExpanded("fs_list", args, theme) : fsListCallLine(args, theme, context?.cwd ?? "");
+			return new Text(text, 0, 0);
+		},
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
 			executeStructured(pi, "fs_list", toolCallId, params, ctx, signal, async (snapshot, grant) =>
 				runFsList(snapshot, grant?.policy ?? null, ctx.cwd, signal)),
@@ -350,6 +423,10 @@ export default function fsExtension(pi: ExtensionAPI) {
 		],
 		parameters: fsManageParameters,
 		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+		renderCall(args, theme, context) {
+			const text = context?.expanded === true ? fsExpanded("fs_manage", args, theme) : fsManageCallLine(args, theme, context?.cwd ?? "");
+			return new Text(text, 0, 0);
+		},
 		execute: (toolCallId, params, signal, _onUpdate, ctx) =>
 			executeStructured(pi, "fs_manage", toolCallId, params, ctx, signal, async (snapshot, grant) =>
 				runFsManage(snapshot, grant?.policy ?? null, ctx.cwd, signal)),

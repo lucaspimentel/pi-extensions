@@ -159,6 +159,7 @@ test("fs_list lists, omits masked entries, truncates, stats, counts wc, and enfo
 
 		const lsRes = await run("fs_list", { action: "ls" });
 		assert.equal(lsRes.isError, undefined);
+		assert.equal(lsRes.details.entryCount, 2);
 		const lsText = lsRes.content[0].text;
 		assert.match(lsText, /alpha\.txt/);
 		assert.match(lsText, /sub\//);
@@ -168,9 +169,18 @@ test("fs_list lists, omits masked entries, truncates, stats, counts wc, and enfo
 		const limited = await run("fs_list", { action: "ls", limit: 1 });
 		assert.match(limited.content[0].text, /1 more entries; raise limit/);
 		assert.equal(limited.details.truncated, true);
+		assert.equal(limited.details.entryCount, 1);
+
+		const statRes = await run("fs_list", { action: "stat", path: "alpha.txt" });
+		assert.equal(statRes.isError, undefined);
+		assert.equal(statRes.details.entryType, "file");
+		assert.equal(statRes.details.size, 14);
 
 		const wcRes = await run("fs_list", { action: "wc", path: "alpha.txt" });
 		assert.equal(wcRes.content[0].text, `2 3 14 ${join(cwd, "alpha.txt")}`);
+		assert.equal(wcRes.details.lines, 2);
+		assert.equal(wcRes.details.words, 3);
+		assert.equal(wcRes.details.bytes, 14);
 
 		const wcDir = await run("fs_list", { action: "wc", path: "sub" });
 		assert.equal(wcDir.isError, true);
@@ -383,4 +393,79 @@ test("fs adapters name each action for the approval dialog", () => {
 	// A path outside the cwd and home is printed absolute.
 	const outside = resolve("/elsewhere/x");
 	assert.equal(fsManageAdapter({ action: "remove", path: outside }, cwd).summary, `remove ${outside}`);
+});
+
+test("fs_list and fs_manage renderCall format collapsed and expanded call rows", () => {
+	const tools = new Map<string, any>();
+	fsExtension({ registerTool: (d: any) => tools.set(d.name, d) } as any);
+	const fsList = tools.get("fs_list");
+	const fsManage = tools.get("fs_manage");
+	const theme = {
+		fg: (role: string, text: string): string => `<${role}>${text}</${role}>`,
+		bold: (text: string): string => `**${text}**`,
+	};
+	const render = (tool: any, args: unknown, context: { expanded?: boolean; cwd?: string } = {}): string =>
+		tool
+			.renderCall(args, theme, context)
+			.render(1000)
+			.map((line: string) => line.trimEnd())
+			.join("\n");
+	const title = (name: string): string => `<toolTitle>**${name}**</toolTitle>`;
+	const accent = (text: string): string => `<accent>${text}</accent>`;
+	const value = (text: string): string => `<toolOutput>${text}</toolOutput>`;
+	const muted = (text: string): string => `<muted>${text}</muted>`;
+
+	assert.equal(render(fsList, { action: "ls" }), `${title("fs_list")} ${accent("ls")} ${value(".")}`);
+	assert.equal(
+		render(fsList, { action: "ls", path: "src", limit: 25 }),
+		`${title("fs_list")} ${accent("ls")} ${value("src")}${muted(" (limit 25)")}`,
+	);
+	assert.equal(
+		render(fsList, { action: "stat", path: "my file.txt" }),
+		`${title("fs_list")} ${accent("stat")} ${value('"my file.txt"')}`,
+	);
+	assert.equal(
+		render(fsList, { action: "wc", path: "dir name/notes.md" }),
+		`${title("fs_list")} ${accent("wc")} ${value('"dir name/notes.md"')}`,
+	);
+	assert.equal(
+		render(fsList, { action: "stat", path: "/work/repo/x" }, { cwd: "/work/repo" }),
+		`${title("fs_list")} ${accent("stat")} ${value("./x")}`,
+	);
+	assert.equal(render(fsList, {}), `${title("fs_list")} ${value("...")}`);
+
+	assert.equal(
+		render(fsManage, { action: "mkdir", path: "out", recursive: true }),
+		`${title("fs_manage")} ${accent("mkdir")} ${value("out")}${muted(" (recursive)")}`,
+	);
+	assert.equal(
+		render(fsManage, { action: "remove", path: "tmp", recursive: true }),
+		`${title("fs_manage")} ${accent("remove")} ${value("tmp")}${muted(" (recursive)")}`,
+	);
+	assert.equal(
+		render(fsManage, { action: "chmod", path: "run.sh", mode: "0755" }),
+		`${title("fs_manage")} ${accent("chmod")} ${value("0755 run.sh")}`,
+	);
+	assert.equal(
+		render(fsManage, { action: "move", source: "a.txt", destination: "b.txt" }),
+		`${title("fs_manage")} ${accent("move")} ${value("a.txt -> b.txt")}`,
+	);
+	assert.equal(
+		render(fsManage, { action: "copy", source: "src", destination: "dst", recursive: true }),
+		`${title("fs_manage")} ${accent("copy")} ${value("src -> dst")}${muted(" (recursive)")}`,
+	);
+	assert.equal(
+		render(fsManage, { action: "ln", target: "/work/repo/real", link: "/work/repo/sym" }, { cwd: "/work/repo" }),
+		`${title("fs_manage")} ${accent("ln")} ${value("./sym -> ./real")}`,
+	);
+	assert.equal(render(fsManage, {}), `${title("fs_manage")} ${value("...")}`);
+
+	assert.equal(
+		render(fsList, { path: "src", limit: 10, action: "ls" }, { expanded: true }),
+		`${title("fs_list")}\n${muted("  action: ls\n  path: src\n  limit: 10")}`,
+	);
+	assert.equal(
+		render(fsManage, { path: "out", action: "mkdir", recursive: true }, { expanded: true }),
+		`${title("fs_manage")}\n${muted("  action: mkdir\n  path: out\n  recursive: true")}`,
+	);
 });

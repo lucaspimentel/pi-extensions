@@ -9,7 +9,10 @@
  * guidance.
  */
 
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { asRecord, expandedArgs, nonEmptyString, quoteArg, toolTitle } from "../shared/read-tool-call.ts";
 import {
 	failureResult,
 	invalidInput,
@@ -210,6 +213,54 @@ function failureFromKind(
 	return failureResult({ ...base, failure: { kind: failure.kind, message: failure.message, evidence: failure.evidence } });
 }
 
+function commentSnippet(body: string): string {
+	const collapsed = body.replace(/\s+/g, " ").trim();
+	const chars = [...collapsed];
+	return chars.length > 40 ? `${chars.slice(0, 40).join("").trimEnd()}...` : collapsed;
+}
+
+function jiraUpdateCallLine(args: unknown, theme: Theme): string {
+	const title = toolTitle("jira_update", theme);
+	const rec = asRecord(args);
+	const action = nonEmptyString(rec?.action);
+	if (action === undefined) return `${title} ${theme.fg("toolOutput", "...")}`;
+	const ticket = nonEmptyString(rec?.ticketKey);
+	const ticketPart = ticket !== undefined ? ` ${theme.fg("toolOutput", quoteArg(ticket))}` : "";
+	switch (action) {
+		case "transition": {
+			const dest = nonEmptyString(rec?.status) ?? nonEmptyString(rec?.transitionId);
+			const arrow = dest !== undefined ? ` ${theme.fg("toolOutput", `-> ${quoteArg(dest)}`)}` : "";
+			return `${title} ${theme.fg("accent", "transition")}${ticketPart}${arrow}`;
+		}
+		case "comment": {
+			const htmlTag = rec?.contentFormat === "html" ? theme.fg("muted", " (html)") : "";
+			const body = nonEmptyString(rec?.body);
+			const snippet = body !== undefined ? commentSnippet(body) : "";
+			const bodyPart = snippet !== "" ? ` ${theme.fg("toolOutput", quoteArg(snippet))}` : "";
+			return `${title} ${theme.fg("accent", "comment")}${ticketPart}${htmlTag}${bodyPart}`;
+		}
+		case "link_pr": {
+			const url = nonEmptyString(rec?.url);
+			const urlPart = url !== undefined ? ` ${theme.fg("toolOutput", quoteArg(url))}` : "";
+			return `${title} ${theme.fg("accent", "link_pr")}${ticketPart}${urlPart}`;
+		}
+		case "edit": {
+			const fields = asRecord(rec?.fields);
+			const keys = fields !== undefined ? Object.keys(fields) : [];
+			const keysTag = keys.length > 0 ? theme.fg("muted", ` (${keys.join(", ")})`) : "";
+			return `${title} ${theme.fg("accent", "edit")}${ticketPart}${keysTag}`;
+		}
+		default:
+			return `${title} ${theme.fg("accent", action)}`;
+	}
+}
+
+function jiraUpdateExpanded(args: unknown, theme: Theme): string {
+	const title = toolTitle("jira_update", theme);
+	const body = expandedArgs(args, theme, ["action", "ticketKey"]);
+	return body === undefined ? title : `${title}\n${body}`;
+}
+
 export function createUpdateTool(deps: ToolDeps) {
 	return {
 		name: "jira_update",
@@ -231,6 +282,10 @@ export function createUpdateTool(deps: ToolDeps) {
 		parameters: updateParameters,
 		annotations: { readOnlyHint: false, openWorldHint: true },
 		outputSchema: resultOutputSchema,
+		renderCall(args: unknown, theme: Theme, context?: { expanded?: boolean }) {
+			const text = context?.expanded === true ? jiraUpdateExpanded(args, theme) : jiraUpdateCallLine(args, theme);
+			return new Text(text, 0, 0);
+		},
 		async execute(_id: string, params: UpdateParams, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ToolExecuteContext): Promise<ToolResultLike> {
 			const action = params.action ?? "unknown";
 			const input = validateUpdateInput(params);

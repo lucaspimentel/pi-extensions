@@ -52,6 +52,19 @@ const hasImageBlock = (content: unknown): boolean =>
 /** Line count exactly as the settled design specifies: `text.split("\n").length`. */
 const lineCount = (text: string | undefined): number => (text ?? "").split("\n").length;
 
+/** Compact binary byte size: raw bytes below 1024, else KiB/MiB/GiB with one decimal. */
+const humanSize = (n: number): string => {
+	if (n < 1024) return `${n} B`;
+	const units = ["KiB", "MiB", "GiB"] as const;
+	let value = n / 1024;
+	let unitIndex = 0;
+	while (Math.round(value * 10) >= 10240 && unitIndex < units.length - 1) {
+		value /= 1024;
+		unitIndex++;
+	}
+	return `${value.toFixed(1)} ${units[unitIndex]}`;
+};
+
 /** Text blocks beyond the first, one dimmed line each. `codemode` suppresses these (see `gistFor`). */
 const extraLines = (content: unknown): GistLine[] => {
 	if (!Array.isArray(content)) return [];
@@ -221,14 +234,62 @@ const detailGist = (toolName: string, result: GistResult, args: unknown): GistLi
 		}
 		case "gh_read":
 		case "git_read":
-		case "git_write":
-		case "fs_list": {
+		case "git_write": {
 			// These are line-count rows (their payloads are heterogeneous, so there is
 			// no count noun), and report a capped result the way the read row
 			// does. The suffix is for a success only: a failure line already carries
 			// its reason, and appending `, truncated` to `timed out` would read badly.
 			const capped = details?.output_truncated === true || details?.truncated === true || details?.windowed === true;
 			return one(`${lineCount(firstText(result.content))} lines${capped ? ", truncated" : ""}`);
+		}
+		case "fs_list": {
+			const action = details?.action;
+			if (action === "ls" && typeof details?.entryCount === "number") {
+				const base = details.entryCount === 0 && details.truncated !== true ? "empty" : `${details.entryCount} entries`;
+				const masked = typeof details.maskedOmitted === "number" && details.maskedOmitted > 0 ? `, ${details.maskedOmitted} masked` : "";
+				const truncated = details.truncated === true ? ", truncated" : "";
+				return one(`${base}${masked}${truncated}`);
+			}
+			if (action === "stat" && typeof details?.entryType === "string") {
+				if (details.entryType === "directory") return one("directory");
+				return one(typeof details.size === "number" ? `${details.entryType}, ${humanSize(details.size)}` : details.entryType);
+			}
+			if (action === "wc" && typeof details?.lines === "number" && typeof details?.words === "number" && typeof details?.bytes === "number") {
+				return one(`${details.lines} lines, ${details.words} words, ${humanSize(details.bytes)}`);
+			}
+			const capped = details?.truncated === true;
+			return one(`${lineCount(firstText(result.content))} lines${capped ? ", truncated" : ""}`);
+		}
+		case "jira_read": {
+			const r = asObject(details?.result);
+			const data = asObject(r?.data);
+			const spilled = typeof r?.spillPath === "string" && r.spillPath !== "" ? ", spilled" : "";
+			if (r?.action === "get") {
+				const rawStatus = data?.status;
+				const nestedStatus = asObject(asObject(data?.fields)?.status)?.name;
+				const status =
+					typeof rawStatus === "string" && rawStatus !== ""
+						? rawStatus
+						: typeof nestedStatus === "string" && nestedStatus !== ""
+							? nestedStatus
+							: undefined;
+				const ticket =
+					typeof r.ticket === "string" && r.ticket !== ""
+						? r.ticket
+						: typeof data?.key === "string" && data.key !== ""
+							? data.key
+							: undefined;
+				if (ticket !== undefined && status !== undefined) return one(`${ticket} (${status})${spilled}`);
+				if (ticket !== undefined) return one(`${ticket}${spilled}`);
+				if (status !== undefined) return one(`${status}${spilled}`);
+				return undefined;
+			}
+			if (r?.action === "comments" && Array.isArray(data?.comments)) {
+				const shown = data.comments.length;
+				const count = typeof data.total === "number" && data.total > shown ? `${shown}/${data.total} comments` : `${shown} comments`;
+				return one(`${count}${spilled}`);
+			}
+			return undefined;
 		}
 		case "exec": {
 			const capped = details?.truncated === true;

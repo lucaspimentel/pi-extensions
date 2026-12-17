@@ -219,9 +219,11 @@ Every entry below is `gist`.
 | `ffgrep` | `N matches in M files` from `details.{totalMatched,totalFiles}` |
 | `fffind` | `N files` from `details.totalMatched` |
 | `python`, `node` | suppressed (`[]`) when `details.status === "ok"`; otherwise `details.status` (`runtime_error`, ...) |
-| `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `jira_read`, `subagent_list` | generic `N lines` |
+| `web_fetch`, `web_search`, `session_search`, `session_excerpt`, `subagent_list` | generic `N lines` |
+| `jira_read` | `get`: `KEY (Status)` (ticket from `result.ticket` or `data.key`, reading `data.status` or raw `data.fields.status.name`, or whichever of key/status is present); `comments`: `N/M comments` when `total > shown`, else `N comments`; appends `, spilled` when `spillPath` is set; falls back to generic `N lines` when `details.result` lacks those fields |
 | `jira_update`, `request_read_access`, `fs_manage` | suppressed (`[]`) on success |
-| `gh_read`, `git_read`, `fs_list` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git or `fs_list`), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (these tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
+| `gh_read`, `git_read` | `N lines`, plus `, truncated` when the result hit a cap (`details.output_truncated` for an API result, `details.truncated` for git), the wording the `read` row uses. A failure does not take the suffix: `timed out` from `details.timedOut`, then `exit N` from a non-zero `details.exitCode`, then `error: <details.failureReason>` (these tools set one on every failure), then the generic `error: <first line>`. No count noun: their payloads are heterogeneous (JSON arrays, file text, check annotations, PR diffs) |
+| `fs_list` | `ls`: `empty` (0 entries, not truncated) or `N entries`, plus `, M masked` when `maskedOmitted > 0` and `, truncated` when `truncated`; `stat`: `directory`, `<entryType>, <size>`, or `<entryType>` when `size` is absent; `wc`: `L lines, W words, <size>`; falls back to `N lines[, truncated]` when the typed fields are absent |
 | `write` | suppressed (`[]`) on success (`write`'s call block already previews the written content) |
 | `codemode` | see the `codemode` section below |
 | `tool_search` | `N tools loaded` from `details.loaded`, or `no matches` when the array is empty; without a `loaded` array the generic line count applies |
