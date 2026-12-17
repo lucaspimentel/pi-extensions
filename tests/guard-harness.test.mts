@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { initTheme } from "@earendil-works/pi-coding-agent";
+import fsExtension from "../extensions/fs/index.ts";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import { INHERIT_ENV, serializeInheritance } from "../extensions/guard/policy/inheritance.ts";
 import guardExtension from "../extensions/guard/index.ts";
@@ -21,8 +22,9 @@ function makeTempDir(prefix: string): string {
 }
 
 interface Harness {
+	api: unknown;
 	handlers: Record<string, Array<(event: unknown, ctx: unknown) => unknown>>;
-	commands: Array<{ name: string }>;
+	commands: Array<{ name: string; source?: string; sourceInfo?: { path?: string; baseDir?: string } | null }>;
 	shortcuts: Array<{ shortcut: string; handler: (ctx: unknown) => Promise<void> }>;
 	eventListeners: Record<string, Array<(data: unknown) => void>>;
 	emitted: Array<[string, unknown]>;
@@ -42,6 +44,7 @@ const harnesses: Harness[] = [];
 
 function makeHarness(tools: Harness["tools"] = []): Harness {
 	const h: Harness = {
+		api: undefined,
 		handlers: {},
 		commands: [],
 		shortcuts: [],
@@ -87,6 +90,7 @@ function makeHarness(tools: Harness["tools"] = []): Harness {
 			},
 		},
 	};
+	h.api = api;
 	(guardExtension as (api: unknown) => void)(api);
 	harnesses.push(h);
 	return h;
@@ -1817,6 +1821,153 @@ test("queued re-evaluation: web_fetch hits the re-evaluation cap and records an 
 		toolName: "web_fetch",
 		inputA: { url: "https://cap.example.com/a" },
 		inputB: { url: "https://cap.example.com/b" },
+	});
+});
+
+test("harness: skill directories auto-allow reads across tools without entering readRoots or guard:profile", async () => {
+	await withTempHome(async () => {
+		const base = makeTempDir("guard-skill-harness-");
+		const cwd = path.join(base, "repo");
+		const agentDir = path.join(base, "agent");
+		const regularSkillDir = path.join(agentDir, "skills", "regular-skill");
+		const targetSkillDir = path.join(base, "shared-skills", "linked-skill");
+		const linkedSkillDir = path.join(agentDir, "skills", "linked-skill");
+		const outsideDir = path.join(base, "outside");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(regularSkillDir, "references"), { recursive: true });
+		fs.mkdirSync(path.join(targetSkillDir, "scripts"), { recursive: true });
+		fs.mkdirSync(outsideDir, { recursive: true });
+		fs.writeFileSync(path.join(regularSkillDir, "SKILL.md"), "# regular\n");
+		fs.writeFileSync(path.join(regularSkillDir, "references", "ref.md"), "ref\n");
+		fs.writeFileSync(path.join(regularSkillDir, ".env"), "SECRET=1\n");
+		fs.writeFileSync(path.join(targetSkillDir, "SKILL.md"), "# linked\n");
+		fs.writeFileSync(path.join(targetSkillDir, "scripts", "helper.sh"), "echo hi\n");
+		fs.writeFileSync(path.join(outsideDir, "outside.txt"), "outside\n");
+		fs.writeFileSync(path.join(agentDir, "auth.json"), "{}\n");
+		fs.writeFileSync(path.join(agentDir, "guard.json"), "{}\n");
+		if (process.platform !== "win32") {
+			fs.symlinkSync(targetSkillDir, linkedSkillDir);
+			fs.symlinkSync(path.join(outsideDir, "outside.txt"), path.join(targetSkillDir, "escape.txt"));
+		}
+
+		const h = makeHarness();
+		(fsExtension as (api: unknown) => void)(h.api);
+		h.commands.push(
+			{ name: "minimal" },
+			{ name: "skill:regular-skill", source: "skill", sourceInfo: { path: path.join(regularSkillDir, "SKILL.md"), baseDir: regularSkillDir } },
+			...(process.platform !== "win32"
+				? [{ name: "skill:linked-skill", source: "skill", sourceInfo: { path: path.join(linkedSkillDir, "SKILL.md"), baseDir: linkedSkillDir } }]
+				: []),
+		);
+
+		let selectCalls = 0;
+		const ctx = harnessCtx(h, cwd);
+		(ctx.ui as Record<string, unknown>).select = async () => {
+			selectCalls++;
+			return undefined;
+		};
+
+		await h.handlers.session_start[0]({}, ctx);
+
+		// guard:profile readRoots must not include skill directories
+		const profileEvents = h.emitted.filter(([c]) => c === "guard:profile");
+		assert.ok(profileEvents.length >= 1);
+		assert.deepEqual((profileEvents[profileEvents.length - 1][1] as { readRoots: string[] }).readRoots, []);
+
+		// /guard list shows read roots: (none) and skill roots: <N> loaded
+		h.notifications.length = 0;
+		await h.commandHandlers.get("guard")!("list", ctx);
+		const listText = h.notifications.join("\n");
+		assert.match(listText, /^read roots: \(none\)$/m);
+		const expectedSkillRootsCount = process.platform !== "win32" ? 3 : 1;
+		assert.match(listText, new RegExp(`^skill roots: ${expectedSkillRootsCount} loaded$`, "m"));
+
+		const toolCall = h.handlers.tool_call[0];
+		const fsList = h.registeredTools.get("fs_list")!;
+
+		for (const profile of ["work", "readonly"] as const) {
+			await h.commandHandlers.get("guard")!(`profile ${profile}`, ctx);
+			const beforePrompts = selectCalls;
+
+			// read and ffgrep on regular skill and companion files auto-allow without prompting
+			assert.equal(await toolCall({ toolName: "read", toolCallId: `r1-${profile}`, input: { path: path.join(regularSkillDir, "SKILL.md") } }, ctx), undefined);
+			assert.equal(await toolCall({ toolName: "read", toolCallId: `r2-${profile}`, input: { path: path.join(regularSkillDir, "references", "ref.md") } }, ctx), undefined);
+			const decisionsBeforeGrep = h.emitted.length;
+			assert.equal(await toolCall({ toolName: "ffgrep", toolCallId: `g1-${profile}`, input: { pattern: "ref", path: regularSkillDir } }, ctx), undefined);
+			const grepDecision = h.emitted.slice(decisionsBeforeGrep).find(([c]) => c === "guard:decision")?.[1] as { toolName?: string; action?: string } | undefined;
+			assert.equal(grepDecision?.toolName, "ffgrep");
+			assert.equal(grepDecision?.action, "allow");
+
+			// fs_list auto-allows on regular and symlinked skill dirs
+			const lsReg = await fsList.execute(`fl1-${profile}`, { action: "ls", path: regularSkillDir }, undefined, undefined, ctx);
+			assert.equal(lsReg.isError, undefined);
+			assert.equal(selectCalls, beforePrompts);
+
+			// read-only bash auto-allows
+			await execBash(h, `cat "${path.join(regularSkillDir, "SKILL.md")}"`, ctx);
+			assert.equal(selectCalls, beforePrompts);
+
+			if (process.platform !== "win32") {
+				// symlinked skill directory works via both lexical and real paths
+				assert.equal(await toolCall({ toolName: "read", toolCallId: `r3-${profile}`, input: { path: path.join(linkedSkillDir, "SKILL.md") } }, ctx), undefined);
+				assert.equal(await toolCall({ toolName: "read", toolCallId: `r4-${profile}`, input: { path: path.join(targetSkillDir, "scripts", "helper.sh") } }, ctx), undefined);
+				const lsLinked = await fsList.execute(`fl2-${profile}`, { action: "ls", path: linkedSkillDir }, undefined, undefined, ctx);
+				assert.equal(lsLinked.isError, undefined);
+				assert.equal(selectCalls, beforePrompts);
+
+				// symlink inside skill dir pointing outside prompts for read and is refused for fs_list
+				const promptsBeforeEscape = selectCalls;
+				const escapeRead = await toolCall({ toolName: "read", toolCallId: `re-${profile}`, input: { path: path.join(linkedSkillDir, "escape.txt") } }, ctx) as { block?: boolean } | undefined;
+				assert.equal(escapeRead?.block, true);
+				assert.equal(selectCalls, promptsBeforeEscape + 1);
+
+				const escapeLs = await fsList.execute(`fle-${profile}`, { action: "stat", path: path.join(linkedSkillDir, "escape.txt") }, undefined, undefined, ctx);
+				assert.equal(escapeLs.isError, true);
+			}
+
+			// secret-mask files inside a skill dir are still hard-denied without prompting
+			const promptsBeforeSecret = selectCalls;
+			const envRead = await toolCall({ toolName: "read", toolCallId: `rs-${profile}`, input: { path: path.join(regularSkillDir, ".env") } }, ctx) as { block?: boolean; reason?: string } | undefined;
+			assert.equal(envRead?.block, true);
+			assert.match(envRead?.reason ?? "", /secret mask/);
+			assert.equal(selectCalls, promptsBeforeSecret);
+
+			// sibling non-skill paths under simulated .pi/agent still prompt
+			const promptsBeforeSibling = selectCalls;
+			const authRead = await toolCall({ toolName: "read", toolCallId: `ra-${profile}`, input: { path: path.join(agentDir, "auth.json") } }, ctx) as { block?: boolean } | undefined;
+			assert.equal(authRead?.block, true);
+			assert.equal(selectCalls, promptsBeforeSibling + 1);
+			const guardRead = await toolCall({ toolName: "read", toolCallId: `rg-${profile}`, input: { path: path.join(agentDir, "guard.json") } }, ctx) as { block?: boolean } | undefined;
+			assert.equal(guardRead?.block, true);
+			assert.equal(selectCalls, promptsBeforeSibling + 2);
+		}
+
+		// before_agent_start and /guard reload refresh skillReadRoots when commands change
+		await h.commandHandlers.get("guard")!("profile work", ctx);
+		const lateSkillDir = path.join(base, "late-skill");
+		fs.mkdirSync(lateSkillDir, { recursive: true });
+		fs.writeFileSync(path.join(lateSkillDir, "SKILL.md"), "# late\n");
+		h.commands.push({ name: "skill:late-skill", source: "skill", sourceInfo: { path: path.join(lateSkillDir, "SKILL.md"), baseDir: lateSkillDir } });
+
+		await h.handlers.before_agent_start[0](stateEvent(), ctx);
+		const promptsBeforeLate = selectCalls;
+		assert.equal(await toolCall({ toolName: "read", toolCallId: "r-late", input: { path: path.join(lateSkillDir, "SKILL.md") } }, ctx), undefined);
+		assert.equal(selectCalls, promptsBeforeLate);
+
+		// Remove all skills and verify /guard reload clears skill roots and reports (none)
+		h.commands.length = 0;
+		await h.commandHandlers.get("guard")!("reload", ctx);
+		h.notifications.length = 0;
+		await h.commandHandlers.get("guard")!("list", ctx);
+		const reloadedList = h.notifications.join("\n");
+		assert.match(reloadedList, /^read roots: \(none\)$/m);
+		assert.match(reloadedList, /^skill roots: \(none\)$/m);
+		const promptsAfterReload = selectCalls;
+		const lateBlocked = await toolCall({ toolName: "read", toolCallId: "r-late-after", input: { path: path.join(lateSkillDir, "SKILL.md") } }, ctx) as { block?: boolean } | undefined;
+		assert.equal(lateBlocked?.block, true);
+		assert.equal(selectCalls, promptsAfterReload + 1);
+
+		await h.handlers.session_shutdown[0]({}, ctx);
 	});
 });
 

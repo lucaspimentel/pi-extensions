@@ -12,15 +12,15 @@ import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { pathInsideAllowedRoots } from "./policy/bashtier.ts";
 import { decideHostShellCommand, explainHostShellCommand, qualifyingSwitchRungs, type Decision, type HostShellExplanation } from "./policy/bash-eval.ts";
 import { addToConfigScopeInTransaction, createConfigReloader, dedupe, loadConfig, loadUserConfigRaw, mergeConfig, projectConfigPath, saveToolRulesInTransaction, userConfigPath, withAddedTopLevelRules, withGuardConfigTransaction, type ConfigReloader, type GuardConfigTransaction, type ResolvedGuardConfig } from "./policy/config.ts";
-import { evaluateEffect, isExfilCapableFetch, sessionSearchRoot, toEffectEvalContext, type PolicyState } from "./policy/effects.ts";
+import { evaluateEffect, isExfilCapableFetch, readRootList, sessionSearchRoot, toEffectEvalContext, type PolicyState } from "./policy/effects.ts";
 import { CHILD_CONTRACT_ACK, CHILD_CONTRACT_REQUEST, EXTENSION_PRESENT_ACK, EXTENSION_PRESENT_REQUEST, SUBAGENT_SNAPSHOT_ACK, SUBAGENT_SNAPSHOT_REQUEST, type SubagentAckBase } from "./policy/handshake.ts";
 import { constraintFromParse, INHERIT_ENV, INHERITANCE_VERSION, parseInheritance, type InheritanceConstraint, type InheritanceContract } from "./policy/inheritance.ts";
 import { backupConfigFile, computeMigration } from "./policy/migrate.ts";
 import { GUARD_GUIDELINES_SECTION, GUARD_ROUTING_GUIDELINES, GUARD_STATE_FALLBACK, GUARD_STATE_SECTION, renderGuardStateSection } from "./policy/mode-line.ts";
 import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
-import { clearWorkspaceRootsCache, discoverWorkspaceRoots, normalizeRootList } from "./policy/paths.ts";
+import { clearWorkspaceRootsCache } from "./policy/paths.ts";
 import { ALL_PROFILES, DEFAULT_PROFILE, isProfile, nextProfile, PROFILE_LADDER, type Profile } from "./policy/profiles.ts";
-import { readGrantSuggestion, validateReadGrant, validateReadRootSave } from "./policy/read-grants.ts";
+import { discoverSkillReadRoots, readGrantSuggestion, validateReadGrant, validateReadRootSave } from "./policy/read-grants.ts";
 import { classificationName, formatExactToolRule, isMcpToolName, isValidRuleToolName, mcpPrefillRule, mcpRuleMatches, parseTopLevelRule, webFetchAllowPrefill, webFetchDenyPrefill, webFetchRuleMatches, type ExecRule, type McpRule, type ToolRule, type WebFetchRule } from "./policy/rules.ts";
 import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStructuredRuleLines, parseWebFetchRuleLines, planAllowSave, planDenyRules, validateMcpSave, validateShellAllowSave, validateShellSave, validateWebFetchSave, type SuggestedPatch } from "./policy/save.ts";
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
@@ -107,10 +107,30 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	let debugEnabled = false;
 	const sessionGrants = new SessionGrantStore();
 	let sessionReadRoots: string[] = [];
+	let skillReadRoots: readonly string[] = [];
+	let lastSkillPathsKey: string | null = null;
 	let annotationSnapshot: Array<{ name: string; annotations?: ToolAnnotations }> | null = null;
 	let shellAstNotified = false;
 	let promptRecordWarned = false;
 	let lastReloadWarningKey: string | null = null;
+
+	function refreshSkillReadRoots(force = false): void {
+		try {
+			const commands = pi.getCommands?.();
+			const key = Array.isArray(commands)
+				? commands
+					.filter((c) => c?.source === "skill" && typeof c.sourceInfo?.path === "string")
+					.map((c) => c.sourceInfo.path)
+					.join("\0")
+				: "";
+			if (!force && key === lastSkillPathsKey) return;
+			skillReadRoots = discoverSkillReadRoots(commands);
+			lastSkillPathsKey = key;
+		} catch {
+			skillReadRoots = [];
+			lastSkillPathsKey = null;
+		}
+	}
 
 	function isSessionOperational(): boolean {
 		return sessionInitialized && !blockedInheritance && state !== null && config !== null && sessionCwd !== null;
@@ -152,6 +172,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		return {
 			...cfg,
 			readRoots,
+			skillReadRoots: skillReadRoots.length > 0 ? skillReadRoots : undefined,
 			hostBash: shellAllow.length === 0 ? cfg.hostBash : { ...cfg.hostBash, allow: dedupe([...cfg.hostBash.allow, ...shellAllow]) },
 			toolRules: toolAllow.length === 0 ? cfg.toolRules : { ...cfg.toolRules, allow: [...cfg.toolRules.allow, ...toolAllow] },
 			execRules: execAllow.length === 0 ? cfg.execRules : { ...cfg.execRules, allow: [...cfg.execRules.allow, ...execAllow] },
@@ -537,7 +558,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	}
 
 	function readPathCovered(p: string, cwd: string): boolean {
-		const roots = [...discoverWorkspaceRoots(cwd), ...normalizeRootList(effectiveConfig().readRoots, cwd, homedir())];
+		const roots = readRootList(effectiveConfig(), cwd);
 		if (!pathInsideAllowedRoots(p, cwd, roots)) return false;
 		const resolvedPath = isAbsolute(p) ? p : resolve(cwd, p);
 		try {
@@ -599,6 +620,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			shellAstNotified = true;
 			notify(ctx, `guard: bash parser unavailable (${astStatus.diagnostic ?? "unknown reason"}); host shell commands fail closed to a prompt`, "warning");
 		}
+		refreshSkillReadRoots(true);
 		publish(ctx);
 	}
 
@@ -606,6 +628,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	pi.on("session_tree", async (_event, ctx) => { await startSession(ctx, false); });
 
 	pi.on("before_agent_start", (event, ctx) => {
+		refreshSkillReadRoots();
 		const inherited = state?.inherited ?? null;
 		let line: string | null;
 		try {
@@ -638,6 +661,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		dialogs.invalidate("approval expired during shutdown");
 		sessionInitialized = false;
 		sessionCwd = null;
+		skillReadRoots = [];
+		lastSkillPathsKey = null;
 	});
 
 	// ── Prompt records ───────────────────────────────────────────────────────
@@ -2045,6 +2070,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			`session dir-write grants: ${dirWriteList.map((grant) => formatScope(grant.scope)).join("; ") || "(none)"}`,
 			...(shellAstStatus().available ? [] : [`bash parser: UNAVAILABLE (${shellAstStatus().diagnostic ?? "unknown reason"}); host shell commands fail closed to a prompt`]),
 			`read roots: ${cfg.readRoots.join(", ") || "(none)"}`,
+			`skill roots: ${cfg.skillReadRoots?.length ? `${cfg.skillReadRoots.length} loaded` : "(none)"}`,
 			`write roots: ${cfg.writeRoots.join(", ") || "(none)"}`,
 			`debug: ${debugEnabled ? "on" : "off"}`,
 		].join("\n"));
@@ -2095,6 +2121,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				lastReloadWarningKey = null;
 				reloader = createConfigReloader(ctx.cwd);
 				const nextConfig = reloader.get();
+				refreshSkillReadRoots(true);
 				transition({ ...state }, nextConfig, ctx);
 				for (const warning of (nextConfig as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
 				warnUnknownStructuredTools(ctx, nextConfig);

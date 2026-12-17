@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { isWithin, sensitiveHostPaths } from "./host-paths.ts";
 import { normalizeMatchPath } from "./paths.ts";
 
@@ -67,4 +67,50 @@ export function readGrantSuggestion(path: string, cwd: string): string {
 		dir = parent;
 	}
 	return dir;
+}
+
+export interface SkillCommandLike {
+	source?: unknown;
+	sourceInfo?: { path?: unknown } | null;
+}
+
+function isSafeSkillRoot(dir: string, sensitive: readonly string[], home: string): boolean {
+	if (dir === "/" || /^[A-Za-z]:\/?$/.test(dir) || dir === home) return false;
+	// One-direction check: skills live under ~/.pi/agent (a sensitive path), so only roots that enclose a sensitive path are rejected.
+	return !sensitive.some((p) => isWithin(p, dir));
+}
+
+/**
+ * Derive read roots from loaded Pi skill commands. Returns deduplicated
+ * resolved directory paths (plus realpath targets when resolvable) for
+ * entries with `source === "skill"` and an absolute file path, rejecting
+ * broad roots that would expose home or sensitive host paths.
+ */
+export function discoverSkillReadRoots(commands: readonly SkillCommandLike[] | undefined): string[] {
+	if (!Array.isArray(commands)) return [];
+	let home: string | null = null;
+	let sensitive: readonly string[] | null = null;
+	const roots = new Set<string>();
+	for (const cmd of commands) {
+		if (cmd?.source !== "skill") continue;
+		const info = cmd.sourceInfo;
+		if (!info || typeof info.path !== "string") continue;
+		const pathStr = info.path.trim();
+		if (!pathStr || !isAbsolute(pathStr)) continue;
+		const lexical = resolve(dirname(pathStr));
+		if (roots.has(lexical)) continue;
+		if (sensitive === null) {
+			home = resolve(homedir());
+			sensitive = sensitiveHostPaths(home);
+		}
+		if (!isSafeSkillRoot(lexical, sensitive, home!)) continue;
+		roots.add(lexical);
+		try {
+			const real = realpathSync(lexical);
+			if (!roots.has(real) && isSafeSkillRoot(real, sensitive, home!)) roots.add(real);
+		} catch {
+			// Ignore missing or unreadable targets so startup never breaks.
+		}
+	}
+	return [...roots];
 }

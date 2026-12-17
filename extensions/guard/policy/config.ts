@@ -102,6 +102,8 @@ export interface ResolvedGuardConfig {
 	/** Invalid structured tool-rule configuration must not weaken enrolled tools. */
 	toolRulesInvalid?: boolean;
 	readRoots: string[];
+	/** Runtime-only read roots from loaded Pi skills (never read from or written to guard.json). */
+	skillReadRoots?: readonly string[];
 	writeRoots: string[];
 	/** Phase 1 compat defaults. */
 	bashValidators: Record<string, string>;

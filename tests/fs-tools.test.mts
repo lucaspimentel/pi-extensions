@@ -5,7 +5,10 @@ import { join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import fsExtension, { WC_MAX_BYTES } from "../extensions/fs/index.ts";
 import { chmodMode, fsListAdapter, fsManageAdapter } from "../extensions/fs/adapters.ts";
+import { readRefusal } from "../extensions/fs/safety.ts";
 import guard from "../extensions/guard/index.ts";
+import { mergeConfig } from "../extensions/guard/policy/config.ts";
+import { discoverSkillReadRoots } from "../extensions/guard/policy/read-grants.ts";
 
 async function fsHarness(fn: (h: {
 	cwd: string;
@@ -468,4 +471,68 @@ test("fs_list and fs_manage renderCall format collapsed and expanded call rows",
 		render(fsManage, { path: "out", action: "mkdir", recursive: true }, { expanded: true }),
 		`${title("fs_manage")}\n${muted("  action: mkdir\n  path: out\n  recursive: true")}`,
 	);
+});
+
+test("readRefusal allows symlinked skill directories in skillReadRoots while refusing escaping symlinks and secret masks", () => {
+	const base = mkdtempSync(join(tmpdir(), "fs-tools-skill-"));
+	try {
+		const cwd = join(base, "work");
+		const skillTarget = join(base, "real-skill");
+		const skillLink = join(base, "skills", "linked-skill");
+		const outside = join(base, "outside");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(join(skillTarget, "references"), { recursive: true });
+		mkdirSync(join(base, "skills"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(join(skillTarget, "SKILL.md"), "# Linked skill\n");
+		writeFileSync(join(skillTarget, "references", "guide.md"), "guide\n");
+		writeFileSync(join(skillTarget, ".env"), "SECRET=1\n");
+		writeFileSync(join(outside, "secret.txt"), "outside\n");
+
+		const baseSkillReadRoots = discoverSkillReadRoots([
+			{ source: "skill", sourceInfo: { path: join(skillTarget, "SKILL.md"), baseDir: skillTarget } },
+		]);
+		const basePolicy = {
+			profile: "work" as const,
+			config: { ...mergeConfig({}, {}, cwd), skillReadRoots: baseSkillReadRoots },
+			cwd,
+			interactive: true,
+			inherited: false,
+		};
+		assert.equal(readRefusal(join(skillTarget, "SKILL.md"), basePolicy), null);
+		assert.equal(readRefusal(join(skillTarget, "references", "guide.md"), basePolicy), null);
+		const baseMasked = readRefusal(join(skillTarget, ".env"), basePolicy);
+		assert.ok(baseMasked !== null && /secret-masked path/.test(baseMasked));
+
+		if (process.platform === "win32") return;
+
+		symlinkSync(skillTarget, skillLink);
+		symlinkSync(join(outside, "secret.txt"), join(skillTarget, "escape.txt"));
+
+		const skillReadRoots = discoverSkillReadRoots([
+			{ source: "skill", sourceInfo: { path: join(skillLink, "SKILL.md"), baseDir: skillLink } },
+		]);
+		const policy = {
+			profile: "work" as const,
+			config: { ...mergeConfig({}, {}, cwd), skillReadRoots },
+			cwd,
+			interactive: true,
+			inherited: false,
+		};
+
+		// Symlinked skill directory and companion files are allowed without readRoots
+		assert.equal(readRefusal(join(skillLink, "SKILL.md"), policy), null);
+		assert.equal(readRefusal(join(skillLink, "references", "guide.md"), policy), null);
+		assert.equal(readRefusal(join(skillTarget, "SKILL.md"), policy), null);
+
+		// Symlink escaping the skill directory is refused
+		const escaped = readRefusal(join(skillLink, "escape.txt"), policy);
+		assert.ok(escaped !== null && /resolves outside/.test(escaped));
+
+		// Secret-masked file inside the skill directory is refused
+		const masked = readRefusal(join(skillLink, ".env"), policy);
+		assert.ok(masked !== null && /secret-masked path/.test(masked));
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
 });

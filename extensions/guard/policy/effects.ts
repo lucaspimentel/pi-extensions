@@ -116,13 +116,22 @@ export function sessionSearchRoot(env: NodeJS.ProcessEnv = process.env, home: st
 	return join(base, "sessions");
 }
 
+export function effectiveReadRoots(config: ResolvedGuardConfig): readonly string[] {
+	return config.skillReadRoots?.length ? [...config.readRoots, ...config.skillReadRoots] : config.readRoots;
+}
+
+export function readRootList(
+	config: ResolvedGuardConfig,
+	cwd: string = config.cwd,
+	workspaceRoots: readonly string[] = discoverWorkspaceRoots(cwd),
+	home: string = homedir(),
+): string[] {
+	return [...workspaceRoots, ...normalizeRootList(effectiveReadRoots(config), cwd, home)];
+}
+
 export function pathInsideReadRoots(path: string | undefined, config: ResolvedGuardConfig): boolean {
 	if (path === undefined || path.trim() === "") return true;
-	const roots = [
-		...discoverWorkspaceRoots(config.cwd),
-		...normalizeRootList(config.readRoots, config.cwd, homedir()),
-	];
-	return pathInsideAllowedRoots(path, config.cwd, roots);
+	return pathInsideAllowedRoots(path, config.cwd, readRootList(config));
 }
 
 export function pathInsideWriteRoots(path: string, config: ResolvedGuardConfig): boolean {
@@ -201,7 +210,6 @@ function evalExecRules(commandLine: string, config: ResolvedGuardConfig): { acti
 function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): EffectDecision {
 	const home = homedir();
 	const workspaceRoots = ctx.workspaceRoots ?? discoverWorkspaceRoots(ctx.cwd);
-	const readRoots = [...workspaceRoots, ...normalizeRootList(ctx.config.readRoots, ctx.cwd, home)];
 	const writeRoots = [...workspaceRoots, ...normalizeRootList(ctx.config.writeRoots, ctx.cwd, home)];
 	const isProtected = makeIsProtectedPath(ctx.config, workspaceRoots);
 	const ruleAction = effect.ruleAction ?? ctx.ruleAction;
@@ -225,6 +233,7 @@ function rawEvaluateEffect(effect: PolicyEffect, ctx: EffectEvalContext): Effect
 		if (ruleAction === "ask") return { action: "prompt", reason: ruleReason ?? "asked by rule", headline: ruleReason ?? "asked by rule" };
 		if (ctx.profile === "yolo") return { action: "allow", reason: "read allowed in yolo" };
 		if (ruleAction === "allow") return { action: "allow", reason: ruleReason ?? "allowed by rule" };
+		const readRoots = readRootList(ctx.config, ctx.cwd, workspaceRoots, home);
 		if (pathInsideAllowedRoots(effect.path, ctx.cwd, readRoots)) {
 			return { action: "allow", reason: "read inside workspace/read roots" };
 		}

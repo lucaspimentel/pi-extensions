@@ -15,7 +15,7 @@ import {
 	type StructuredRedirect,
 } from "./bashtier.ts";
 import type { ResolvedGuardConfig } from "./config.ts";
-import { evaluateEffect, maskedReadPathReason, toEffectEvalContext, type PolicyState } from "./effects.ts";
+import { effectiveReadRoots, evaluateEffect, maskedReadPathReason, toEffectEvalContext, type PolicyState } from "./effects.ts";
 import { DEFAULT_MASK_EXCEPTIONS, DEFAULT_MASK_PATTERNS, isMaskedName } from "./names.ts";
 import type { Profile } from "./profiles.ts";
 import { parseRule, ruleMatches, rulePatternAllowsRedirect, ruleToolForNamespace } from "./rules.ts";
@@ -170,11 +170,12 @@ function hostTierAllowReason(step: HostTierInput, config: ResolvedGuardConfig): 
 	if (hostTierVetoReason(step.argv, step.hasParameterExpansion, config) !== null) return null;
 	if (step.requiresRedirectAwareAllow) return null;
 	const hasInput = hasBlockingInputRedirect(step.redirects);
-	if (isReadOnlyBashArgv(step.argv, config.cwd, config.readRoots, hasInput)) {
+	const readRoots = effectiveReadRoots(config);
+	if (isReadOnlyBashArgv(step.argv, config.cwd, readRoots, hasInput)) {
 		return "read-only host command (tightened tier)";
 	}
 	if (hasInput) return null;
-	const validatorReason = validatorApprovedBashArgv(step.argv, config.cwd, config.bashValidators, config.readRoots);
+	const validatorReason = validatorApprovedBashArgv(step.argv, config.cwd, config.bashValidators, readRoots);
 	if (validatorReason !== null) return validatorReason;
 	if (isNoopCd(step.tierNoopCdSubject, config.cwd)) return "no-op cd";
 	if (step.pureAssignment) return "pure shell variable assignment";

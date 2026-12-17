@@ -106,6 +106,7 @@ Explicit rules always run first: `deny > ask > allow` (except `secret-read`, whi
 
 - Workspace roots = `[cwd]` plus, when `cwd` is inside a git repository, all worktree paths sharing the same git common directory (`git worktree list` / reading `.git` commondir without spawning if trivial, cached per `cwd`).
 - Configured `readRoots` and `writeRoots` extend read and write containment as today.
+- Loaded Pi skill directories (derived at runtime from `pi.getCommands()` entries with `source === "skill"`, resolved both lexically and via `realpathSync`) are auto-allowed for reads across read tools and read-only `bash` without being added to `readRoots` or `guard:profile`, while `secretMasks`, explicit `deny`/`ask` rules, and `.pi/agent` interactive read-grant exclusions remain unchanged.
 - `request_read_access` remains available for explicit session/persistent read grants outside roots, classified as `meta` so it never double-prompts.
 
 ### Non-Git Directory Handling

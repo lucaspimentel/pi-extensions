@@ -7,9 +7,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+	decideHostShellCommand,
+} from "../extensions/guard/policy/bash-eval.ts";
 import {
 	addToConfigScope,
 	createConfigReloader,
@@ -22,8 +25,10 @@ import {
 	type GuardConfig,
 } from "../extensions/guard/policy/config.ts";
 import {
+	effectiveReadRoots,
 	evaluateEffect,
 	evaluateEffects,
+	pathInsideReadRoots,
 	type EffectEvalContext,
 	type PolicyEffect,
 } from "../extensions/guard/policy/effects.ts";
@@ -36,6 +41,10 @@ import {
 	discoverWorkspaceRoots,
 	inGitRepo,
 } from "../extensions/guard/policy/paths.ts";
+import {
+	discoverSkillReadRoots,
+} from "../extensions/guard/policy/read-grants.ts";
+import { analyzeSync } from "./shellast-sync.mts";
 import {
 	detectSandbox,
 	nextProfile,
@@ -865,6 +874,151 @@ test("discoverWorkspaceRoots invalidates cache automatically when linked worktre
 		execFileSync("git", ["worktree", "remove", "-f", wtDir], { cwd: mainDir });
 		const afterRemove = discoverWorkspaceRoots(mainDir);
 		assert.equal(afterRemove.includes(realWt), false, "removed worktree should drop from cache without calling clearWorkspaceRootsCache()");
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("discoverSkillReadRoots extracts, resolves, deduplicates, and filters skill directories", () => {
+	const base = makeTempDir("guard-skill-roots-");
+	try {
+		const skillDir = join(base, "skills", "my-skill");
+		const targetDir = join(base, "real-skill-target");
+		const symlinkDir = join(base, "skills", "linked-skill");
+		const flatSkillsDir = join(base, "flat-skills");
+		mkdirSync(skillDir, { recursive: true });
+		mkdirSync(targetDir, { recursive: true });
+		mkdirSync(flatSkillsDir, { recursive: true });
+		writeFileSync(join(skillDir, "SKILL.md"), "# Skill\n", "utf8");
+		writeFileSync(join(targetDir, "SKILL.md"), "# Linked Skill\n", "utf8");
+		writeFileSync(join(flatSkillsDir, "flat.md"), "# Flat Skill\n", "utf8");
+		if (process.platform !== "win32") {
+			symlinkSync(targetDir, symlinkDir);
+		}
+
+		assert.deepEqual(discoverSkillReadRoots(undefined), []);
+
+		const roots = discoverSkillReadRoots([
+			// Non-skill commands ignored
+			{ source: "prompt", sourceInfo: { path: join(base, "prompts", "foo.md"), baseDir: join(base, "prompts") } },
+			{ source: "extension", sourceInfo: { path: join(base, "ext", "index.ts") } },
+			// Minimal or malformed entries ignored
+			{ source: "skill", sourceInfo: null },
+			{ source: "skill", sourceInfo: {} },
+			{ source: "skill", sourceInfo: { path: "" } },
+			{ source: "skill", sourceInfo: { path: "<inline:skill>" } },
+			// Relative path ignored
+			{ source: "skill", sourceInfo: { path: "relative/SKILL.md", baseDir: "relative" } },
+			// Broad/sensitive parent dirs rejected (even if a flat skill or baseDir points there)
+			{ source: "skill", sourceInfo: { path: "/SKILL.md" } },
+			{ source: "skill", sourceInfo: { path: join(homedir(), "flat.md") } },
+			{ source: "skill", sourceInfo: { path: join(homedir(), ".pi", "agent", "flat.md") } },
+			{ source: "skill", sourceInfo: { path: join(skillDir, "SKILL.md"), baseDir: base } },
+			{},
+			// Regular skill directory derived from dirname(path)
+			{ source: "skill", sourceInfo: { path: join(skillDir, "SKILL.md") } },
+			// Duplicate entry (unnormalized path segment)
+			{ source: "skill", sourceInfo: { path: join(skillDir, ".", "SKILL.md") } },
+			// Flat single-file skill uses dirname(path)
+			{ source: "skill", sourceInfo: { path: join(flatSkillsDir, "flat.md") } },
+			// Symlinked skill directory includes both lexical and realpath
+			...(process.platform !== "win32"
+				? [{ source: "skill", sourceInfo: { path: join(symlinkDir, "SKILL.md") } }]
+				: []),
+		]);
+
+		assert.ok(roots.includes(skillDir));
+		assert.ok(roots.includes(flatSkillsDir));
+		if (process.platform !== "win32") {
+			assert.ok(roots.includes(symlinkDir));
+			assert.ok(roots.includes(targetDir));
+		}
+		// Deduplicated
+		assert.equal(new Set(roots).size, roots.length);
+		// Ignored non-skill and overly broad paths must not appear
+		assert.equal(roots.includes(join(base, "prompts")), false);
+		assert.equal(roots.includes(join(base, "ext")), false);
+		assert.equal(roots.includes("/"), false);
+		assert.equal(roots.includes(homedir()), false);
+		assert.equal(roots.includes(join(homedir(), ".pi", "agent")), false);
+		assert.equal(roots.includes(base), false);
+	} finally {
+		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("skillReadRoots allow reads and read-only bash on skill files while keeping secret masks and sibling paths protected", () => {
+	const base = makeTempDir("guard-skill-effects-");
+	try {
+		const cwd = join(base, "workspace");
+		const agentDir = join(base, ".pi", "agent");
+		const skillDir = join(agentDir, "skills", "dd-pup");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(join(skillDir, "references"), { recursive: true });
+		mkdirSync(join(skillDir, "scripts"), { recursive: true });
+		writeFileSync(join(skillDir, "SKILL.md"), "# dd-pup\n", "utf8");
+		writeFileSync(join(skillDir, "references", "guide.md"), "guide\n", "utf8");
+		writeFileSync(join(skillDir, "scripts", "run.sh"), "echo ok\n", "utf8");
+		writeFileSync(join(skillDir, ".env"), "TOKEN=secret\n", "utf8");
+		writeFileSync(join(skillDir, "server.pem"), "KEY\n", "utf8");
+		writeFileSync(join(agentDir, "auth.json"), "{}\n", "utf8");
+		writeFileSync(join(agentDir, "guard.json"), "{}\n", "utf8");
+
+		const cfg = {
+			...mergeConfig({}, {}, cwd),
+			skillReadRoots: [skillDir],
+		};
+
+		// effectiveReadRoots merges without mutating readRoots
+		assert.deepEqual(cfg.readRoots, []);
+		assert.deepEqual(effectiveReadRoots(cfg), [skillDir]);
+		assert.equal(pathInsideReadRoots(join(skillDir, "SKILL.md"), cfg), true);
+		assert.equal(pathInsideReadRoots(join(skillDir, "references", "guide.md"), cfg), true);
+		assert.equal(pathInsideReadRoots(join(agentDir, "auth.json"), cfg), false);
+
+		for (const profile of ["work", "readonly"] as const) {
+			const ctx = makeCtx({ cwd, config: cfg, profile });
+			const policy = { profile, config: cfg, cwd, interactive: true, inherited: false, sandbox: false };
+
+			// Skill files auto-allow
+			assert.equal(evaluateEffect({ kind: "read", path: join(skillDir, "SKILL.md") }, ctx).action, "allow");
+			assert.equal(evaluateEffect({ kind: "read", path: join(skillDir, "references", "guide.md") }, ctx).action, "allow");
+			assert.equal(evaluateEffect({ kind: "read", path: join(skillDir, "scripts", "run.sh") }, ctx).action, "allow");
+
+			// Read-only bash against skill files auto-allows
+			const catSkill = decideHostShellCommand(
+				{ kind: "host-shell", shell: "host-bash", command: `cat "${join(skillDir, "SKILL.md")}"` },
+				policy,
+				analyzeSync(`cat "${join(skillDir, "SKILL.md")}"`),
+			);
+			assert.equal(catSkill.action, "allow");
+			const lsRefs = decideHostShellCommand(
+				{ kind: "host-shell", shell: "host-bash", command: `ls "${join(skillDir, "references")}"` },
+				policy,
+				analyzeSync(`ls "${join(skillDir, "references")}"`),
+			);
+			assert.equal(lsRefs.action, "allow");
+
+			// Secret-masked files inside a skill dir remain hard-denied
+			assert.equal(evaluateEffect({ kind: "read", path: join(skillDir, ".env") }, ctx).action, "deny");
+			assert.equal(evaluateEffect({ kind: "read", path: join(skillDir, "server.pem") }, ctx).action, "deny");
+			const catEnv = decideHostShellCommand(
+				{ kind: "host-shell", shell: "host-bash", command: `cat "${join(skillDir, ".env")}"` },
+				policy,
+				analyzeSync(`cat "${join(skillDir, ".env")}"`),
+			);
+			assert.equal(catEnv.action, "deny");
+
+			// Sibling non-skill files in .pi/agent still prompt (and bash outside roots denies in readonly)
+			assert.equal(evaluateEffect({ kind: "read", path: join(agentDir, "auth.json") }, ctx).action, "prompt");
+			assert.equal(evaluateEffect({ kind: "read", path: join(agentDir, "guard.json") }, ctx).action, "prompt");
+			const catAuth = decideHostShellCommand(
+				{ kind: "host-shell", shell: "host-bash", command: `cat "${join(agentDir, "auth.json")}"` },
+				policy,
+				analyzeSync(`cat "${join(agentDir, "auth.json")}"`),
+			);
+			assert.equal(catAuth.action, profile === "readonly" ? "deny" : "prompt");
+		}
 	} finally {
 		rmSync(base, { recursive: true, force: true });
 	}

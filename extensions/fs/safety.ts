@@ -8,7 +8,7 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { pathInsideAllowedRoots } from "../guard/policy/bashtier.ts";
-import { maskedReadPathReason, pathInsideReadRoots, pathInsideWriteRoots, type PolicyState } from "../guard/policy/effects.ts";
+import { effectiveReadRoots, maskedReadPathReason, pathInsideReadRoots, pathInsideWriteRoots, type PolicyState } from "../guard/policy/effects.ts";
 import { discoverWorkspaceRoots, normalizeRootList } from "../guard/policy/paths.ts";
 import { makeIsProtectedPath } from "../guard/policy/protected.ts";
 
@@ -60,7 +60,7 @@ export function readRefusal(lexical: string, policy: PolicyState | null, options
 	if (maskedReadPathReason(real, policy.config) !== null) {
 		return `${lexical} resolves to a secret-masked path (${real})`;
 	}
-	if (pathInsideReadRoots(lexical, policy.config) && !insideSet(real, rootSet(policy.cwd, policy.config.readRoots))) {
+	if (pathInsideReadRoots(lexical, policy.config) && !insideSet(real, rootSet(policy.cwd, effectiveReadRoots(policy.config)))) {
 		return `${lexical} resolves outside cwd and every read root (${real})`;
 	}
 	return null;
