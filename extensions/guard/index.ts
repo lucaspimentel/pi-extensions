@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Type } from "typebox";
 import { createGuardEditorStage, createGuardPickerStage } from "./ask-components.ts";
 import { createGuardAskSelect } from "./ask-overlay.ts";
-import { DialogGate, formatBurstKey, type DialogBurstContext } from "./dialogs.ts";
+import { DialogGate, DialogReevaluateError, formatBurstKey, type DialogBurstContext } from "./dialogs.ts";
 import { filterSearchResult, type SearchResultEvent } from "./filter.ts";
 import { pathInsideAllowedRoots } from "./policy/bashtier.ts";
 import { decideHostShellCommand, explainHostShellCommand, qualifyingSwitchRungs, type Decision, type HostShellExplanation } from "./policy/bash-eval.ts";
@@ -18,7 +18,7 @@ import { constraintFromParse, INHERIT_ENV, INHERITANCE_VERSION, parseInheritance
 import { backupConfigFile, computeMigration } from "./policy/migrate.ts";
 import { GUARD_GUIDELINES_SECTION, GUARD_ROUTING_GUIDELINES, GUARD_STATE_FALLBACK, GUARD_STATE_SECTION, renderGuardStateSection } from "./policy/mode-line.ts";
 import { PROTECTED_TOP_LEVEL } from "./policy/names.ts";
-import { clearWorkspaceRootsCache } from "./policy/paths.ts";
+import { clearWorkspaceRootsCache, discoverWorkspaceRoots, normalizeRootList } from "./policy/paths.ts";
 import { ALL_PROFILES, DEFAULT_PROFILE, isProfile, nextProfile, PROFILE_LADDER, type Profile } from "./policy/profiles.ts";
 import { readGrantSuggestion, validateReadGrant, validateReadRootSave } from "./policy/read-grants.ts";
 import { classificationName, formatExactToolRule, isMcpToolName, isValidRuleToolName, mcpPrefillRule, mcpRuleMatches, parseTopLevelRule, webFetchAllowPrefill, webFetchDenyPrefill, webFetchRuleMatches, type ExecRule, type McpRule, type ToolRule, type WebFetchRule } from "./policy/rules.ts";
@@ -75,10 +75,20 @@ function ackNonce(request: Record<string, unknown> | null): string | null {
 
 const CAPABILITY_LIMITED_NOTE = " Only a session grant was offerable: this host cannot open the root editor for persistent saves.";
 
+// A stream of policy transitions cannot starve a call forever.
+const MAX_QUEUED_REEVALUATIONS = 32;
+const REEVALUATION_LIMIT_DETAIL = "approval expired after repeated policy changes";
+const REEVALUATION_LIMIT_REASON = `guard: ${REEVALUATION_LIMIT_DETAIL}`;
+
+function assertReevaluationWithinLimit(count: number, base: () => PromptRecordBase): void {
+	if (count > MAX_QUEUED_REEVALUATIONS) throw promptRefusal("expired", REEVALUATION_LIMIT_REASON, base);
+}
+
 type GrantOutcome =
 	| { kind: "granted"; scope: "session" | "project" | "user"; root: string; savedTo?: string }
 	| { kind: "denied" }
-	| { kind: "refused"; diagnostic: string };
+	| { kind: "refused"; diagnostic: string }
+	| { kind: "reevaluate" };
 
 export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRegistry = STRUCTURED_ADAPTERS) {
 	const parsedInheritance = parseInheritance(process.env[INHERIT_ENV]);
@@ -234,16 +244,22 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		expired: string,
 		prompt: (dialogSignal: AbortSignal, burst: DialogBurstContext) => Promise<T>,
 		burstKey?: string,
-	): Promise<{ outcome: T; dialogMs: number }> {
+	): Promise<{ outcome: T; dialogMs: number } | null> {
 		const started = Date.now();
-		const outcome = await dialogs.run({ signal, burstKey }, async (dialogSignal, burst) => {
-			dialogSignal.throwIfAborted();
-			assertDialogCurrent(epoch, ctx, cwd, expired);
-			const result = await admittedDialog(ctx, () => prompt(dialogSignal, burst));
-			dialogSignal.throwIfAborted();
-			assertDialogCurrent(epoch, ctx, cwd, expired);
-			return result;
-		});
+		let outcome: T;
+		try {
+			outcome = await dialogs.run({ signal, burstKey }, async (dialogSignal, burst) => {
+				dialogSignal.throwIfAborted();
+				assertDialogCurrent(epoch, ctx, cwd, expired);
+				const result = await admittedDialog(ctx, () => prompt(dialogSignal, burst));
+				dialogSignal.throwIfAborted();
+				assertDialogCurrent(epoch, ctx, cwd, expired);
+				return result;
+			});
+		} catch (err) {
+			if (err instanceof DialogReevaluateError) return null;
+			throw err;
+		}
 		assertCallActive(signal);
 		return { outcome, dialogMs: Date.now() - started };
 	}
@@ -307,7 +323,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		commandGuard?: { epoch: number; check: () => void },
 	): void {
 		assertSessionOperational();
-		dialogs.invalidate("approval expired after a policy change");
+		dialogs.invalidate("approval expired after a policy change", { reevaluateQueued: true });
 		if (persistence && persistence.epoch !== policyEpoch) {
 			throw new RuntimeNotReadyError("guard: stale policy transition; retry the request");
 		}
@@ -515,6 +531,25 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		}
 	}
 
+	function reevaluatedDecision(call: GuardCall, ctx: ExtensionContext, nested: boolean): Decision {
+		refreshConfigFromReloader(ctx);
+		return withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
+	}
+
+	function readPathCovered(p: string, cwd: string): boolean {
+		const roots = [...discoverWorkspaceRoots(cwd), ...normalizeRootList(effectiveConfig().readRoots, cwd, homedir())];
+		if (!pathInsideAllowedRoots(p, cwd, roots)) return false;
+		const resolvedPath = isAbsolute(p) ? p : resolve(cwd, p);
+		try {
+			const realPath = realpathSync(resolvedPath);
+			if (realPath !== resolvedPath && !pathInsideAllowedRoots(realPath, cwd, roots)) return false;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw err;
+		}
+		return true;
+	}
+
 	function warnUnknownStructuredTools(ctx: ExtensionContext, cfg: ResolvedGuardConfig): void {
 		const unknown = new Set<string>();
 		for (const slot of ["allow", "ask", "deny"] as const) {
@@ -719,6 +754,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const evaluate = (policy: PolicyState) => decideStructuredCall(tool, original, policy.config, (effect, ruleOverride) => structuredEffectSafety(tool, effect, policy, ruleOverride));
 		let defaultRuleStrings: string[] | undefined;
 		let defaultParsed: ToolRule[] | undefined;
+		let reevaluations = 0;
 		for (;;) {
 			refreshConfigFromReloader(ctx);
 			assertSessionOperational();
@@ -790,7 +826,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const canSaveAllow = canSave && rulesAllowCall;
 			const canSessionAllow = rulesAllowCall && resolveWorkspaceScope(cwd) !== null;
 			const burstKey = formatBurstKey(tool, subjects, decision.reason);
-			const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, signal, "guard: structured approval expired", async (dialogSignal, burst) => {
+			const lease = await runPromptLease(ctx, epoch, cwd, signal, "guard: structured approval expired", async (dialogSignal, burst) => {
 				const displayedQueued = burst.matchingCount();
 				const res = await runStructuredPrompt({
 					io: promptIO(ctx),
@@ -821,6 +857,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				}
 				return res;
 			}, burstKey);
+			if (lease === null) {
+				assertReevaluationWithinLimit(++reevaluations, base);
+				continue;
+			}
+			const { outcome, dialogMs } = lease;
 			assertCallActive(signal);
 			assertDialogCurrent(epoch, ctx, cwd, "guard: structured approval expired");
 			if (outcome.kind === "allow-burst") {
@@ -914,6 +955,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		const shellCall = mapping.call;
 		const baseFor = (action: PromptAction | undefined, reason: string): PromptRecordBase => recordBaseFor(toolName, mapping, reason, action, analysis, nested, toolCallId);
 
+		let reevaluations = 0;
 		for (;;) {
 			refreshConfigFromReloader(ctx);
 			assertSessionOperational();
@@ -950,7 +992,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			const burstSubjects = analyzedSubjects.length > 0 ? analyzedSubjects : [shellCall.command];
 			const burstKey = formatBurstKey(toolName, burstSubjects, labeled.reason);
 
-			const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
+			const lease = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
 				const displayedQueued = burst.matchingCount();
 				const res = await runExecutionPrompt({
 					io: promptIO(ctx),
@@ -980,6 +1022,11 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				}
 				return res;
 			}, burstKey);
+			if (lease === null) {
+				assertReevaluationWithinLimit(++reevaluations, refusalBase);
+				continue;
+			}
+			const { outcome, dialogMs } = lease;
 
 			if (outcome.kind === "allow-burst") {
 				assertCallActive(undefined);
@@ -1175,222 +1222,240 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		toolName: string,
 		mapping: ReturnType<typeof mappedCall>,
 		ctx: ExtensionContext,
-		decision: Decision,
+		initialDecision: Decision,
 		toolCallId: string,
 		nested: boolean,
 	): Promise<{ block: true; reason: string } | undefined> {
-		const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
-		assertSessionOperational();
-		const epoch = policyEpoch;
-		const cwd = sessionCwd!;
-		if (decision.action === "deny") {
-			const reasonText = `guard: ${decision.reason}`;
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
-			return { block: true, reason: reasonText };
-		}
-		if (decision.action === "allow") return undefined;
-		if (!ctx.hasUI) {
-			const reasonText = "guard: headless read prompts deny";
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
-			return { block: true, reason: reasonText };
-		}
-		const mapped = mapping.call;
-		if (mapped.kind !== "local-read" || !mapped.path) return undefined;
-		let requestPath = mapped.path;
-		const resolvedRequest = isAbsolute(requestPath) ? requestPath : resolve(ctx.cwd, requestPath);
-		try {
-			const realRequest = realpathSync(resolvedRequest);
-			if (realRequest !== resolvedRequest && pathInsideAllowedRoots(resolvedRequest, ctx.cwd, [])) {
-				requestPath = realRequest;
+		let reevaluations = 0;
+		for (;;) {
+			const decision = reevaluations === 0 ? initialDecision : reevaluatedDecision(mapping.call, ctx, nested);
+			const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
+			assertSessionOperational();
+			const epoch = policyEpoch;
+			const cwd = sessionCwd!;
+			if (decision.action === "deny") {
+				const reasonText = `guard: ${decision.reason}`;
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
+				return { block: true, reason: reasonText };
 			}
-		} catch { /* missing targets use lexical path */ }
-		let suggestedRoot: string | undefined;
-		try {
-			suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
-		} catch {
-			// Reserved/ineligible root (e.g. /tmp on Linux): still allow one-shot approval.
-			suggestedRoot = undefined;
-		}
-		const prePromptSignature = configSignature(loadConfig(ctx.cwd));
-		const burstKey = formatBurstKey(toolName, [requestPath], decision.reason);
-		const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
-			const displayedQueued = burst.matchingCount();
-			const res = await runReadGrantPrompt({
-				io: promptIO(ctx),
-				signal: dialogSignal,
-				originSuffix: originSuffix(nested),
-				toolLabel: toolName,
-				allowOnce: true,
-				queuedCount: displayedQueued,
-				requestPath,
-				suggestedRoot,
-				scopes: ["project", "user"],
-				parseReadRoot: (text) => parseReadRootInput(text, ctx.cwd),
-				validateRoot: (candidate) => {
-					try { validateReadRootSave(candidate, requestPath, ctx.cwd); return { ok: true as const }; }
-					catch (err) { return { ok: false as const, error: err instanceof Error ? err.message : String(err) }; }
-				},
-				destination: (scope) => configDestination(ctx, scope),
-			});
-			if (res.kind === "allow-burst") {
-				dialogSignal.throwIfAborted();
+			if (decision.action === "allow") return undefined;
+			if (!ctx.hasUI) {
+				const reasonText = "guard: headless read prompts deny";
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
+				return { block: true, reason: reasonText };
+			}
+			const mapped = mapping.call;
+			if (mapped.kind !== "local-read" || !mapped.path) return undefined;
+			let requestPath = mapped.path;
+			const resolvedRequest = isAbsolute(requestPath) ? requestPath : resolve(ctx.cwd, requestPath);
+			try {
+				const realRequest = realpathSync(resolvedRequest);
+				if (realRequest !== resolvedRequest && pathInsideAllowedRoots(resolvedRequest, ctx.cwd, [])) {
+					requestPath = realRequest;
+				}
+			} catch { /* missing targets use lexical path */ }
+			let suggestedRoot: string | undefined;
+			try {
+				suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
+			} catch {
+				// Reserved/ineligible root (e.g. /tmp on Linux): still allow one-shot approval.
+				suggestedRoot = undefined;
+			}
+			const prePromptSignature = configSignature(loadConfig(ctx.cwd));
+			const burstKey = formatBurstKey(toolName, [requestPath], decision.reason);
+			const lease = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
+				const displayedQueued = burst.matchingCount();
+				const res = await runReadGrantPrompt({
+					io: promptIO(ctx),
+					signal: dialogSignal,
+					originSuffix: originSuffix(nested),
+					toolLabel: toolName,
+					allowOnce: true,
+					queuedCount: displayedQueued,
+					requestPath,
+					suggestedRoot,
+					scopes: ["project", "user"],
+					parseReadRoot: (text) => parseReadRootInput(text, ctx.cwd),
+					validateRoot: (candidate) => {
+						try { validateReadRootSave(candidate, requestPath, ctx.cwd); return { ok: true as const }; }
+						catch (err) { return { ok: false as const, error: err instanceof Error ? err.message : String(err) }; }
+					},
+					destination: (scope) => configDestination(ctx, scope),
+				});
+				if (res.kind === "allow-burst") {
+					dialogSignal.throwIfAborted();
+					assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
+					burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+				}
+				return res;
+			}, burstKey);
+			if (lease === null) {
+				assertReevaluationWithinLimit(++reevaluations, () => base(REEVALUATION_LIMIT_REASON));
+				continue;
+			}
+			const { outcome, dialogMs } = lease;
+			if (outcome.kind === "allow-burst") {
+				assertCallActive(undefined);
+				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-				burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+				const freshDecision = withCodemodeOrigin(decisionForCall(mapped, policyFor(ctx), null), nested);
+				if (freshDecision.action === "deny") {
+					recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
+					return { block: true, reason: `guard: ${freshDecision.reason}` };
+				}
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
 			}
-			return res;
-		}, burstKey);
-		if (outcome.kind === "allow-burst") {
-			assertCallActive(undefined);
-			refreshConfigFromReloader(ctx);
-			assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-			const freshDecision = decisionForCall(mapped, policyFor(ctx), null);
-			if (freshDecision.action === "deny") {
-				recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
-				return { block: true, reason: `guard: ${freshDecision.reason}` };
+			if (outcome.kind === "allow-once") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
 			}
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
-		}
-		if (outcome.kind === "allow-once") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
-		}
-		if (outcome.kind === "no-grant") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "no-grant", { dialogMs }));
-			return { block: true, reason: `guard: read outside workspace/read roots denied (${requestPath})` };
-		}
-		if (outcome.kind === "deny") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
-			deliverSteering(outcome.steering, undefined, epoch, cwd);
-			return { block: true, reason: "guard: read denied" };
-		}
-		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), outcome.kind, {
-			dialogMs,
-			scope: outcome.kind === "grant-session" ? "session" : outcome.scope,
-			root: outcome.kind === "save-root" ? outcome.root : suggestedRoot,
-		}));
-		const root = outcome.kind === "save-root"
-			? validateReadRootSave(outcome.root, requestPath, ctx.cwd)
-			: suggestedRoot;
-		if (!root) {
-			throw new Error("guard: no eligible read root available for grant");
-		}
-		if (outcome.kind === "grant-session") {
-			transition({ ...state! }, config!, ctx, {
+			if (outcome.kind === "no-grant") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "no-grant", { dialogMs }));
+				return { block: true, reason: `guard: read outside workspace/read roots denied (${requestPath})` };
+			}
+			if (outcome.kind === "deny") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
+				deliverSteering(outcome.steering, undefined, epoch, cwd);
+				return { block: true, reason: "guard: read denied" };
+			}
+			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), outcome.kind, {
+				dialogMs,
+				scope: outcome.kind === "grant-session" ? "session" : outcome.scope,
+				root: outcome.kind === "save-root" ? outcome.root : suggestedRoot,
+			}));
+			const root = outcome.kind === "save-root"
+				? validateReadRootSave(outcome.root, requestPath, ctx.cwd)
+				: suggestedRoot;
+			if (!root) {
+				throw new Error("guard: no eligible read root available for grant");
+			}
+			if (outcome.kind === "grant-session") {
+				transition({ ...state! }, config!, ctx, {
+					epoch,
+					beforeCommit: () => {
+						if (configSignature(loadConfig(ctx.cwd)) !== prePromptSignature) {
+							throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", () => base("guard: config changed while waiting; nothing saved or executed"));
+						}
+						validateReadGrant(root, ctx.cwd);
+						sessionReadRoots = [...new Set([...sessionReadRoots, root])];
+						return config!;
+					},
+				});
+				return undefined;
+			}
+			const diskConfig = loadConfig(ctx.cwd);
+			const target = { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] };
+			commitConfigUpdate({
 				epoch,
-				beforeCommit: () => {
-					if (configSignature(loadConfig(ctx.cwd)) !== prePromptSignature) {
-						throw promptRefusal("expired", "guard: config changed while waiting; nothing saved or executed", () => base("guard: config changed while waiting; nothing saved or executed"));
-					}
-					validateReadGrant(root, ctx.cwd);
-					sessionReadRoots = [...new Set([...sessionReadRoots, root])];
-					return config!;
+				ctx,
+				targetConfig: target,
+				expectedSignature: prePromptSignature,
+				expiredMessage: "guard: config changed while waiting; nothing saved or executed",
+				expiredBase: () => base("guard: config changed while waiting; nothing saved or executed"),
+				onLocked: (tx) => {
+					validateReadRootSave(root, requestPath, ctx.cwd);
+					addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
 				},
 			});
 			return undefined;
 		}
-		const diskConfig = loadConfig(ctx.cwd);
-		const target = { ...diskConfig, readRoots: [...new Set([...diskConfig.readRoots, root])] };
-		commitConfigUpdate({
-			epoch,
-			ctx,
-			targetConfig: target,
-			expectedSignature: prePromptSignature,
-			expiredMessage: "guard: config changed while waiting; nothing saved or executed",
-			expiredBase: () => base("guard: config changed while waiting; nothing saved or executed"),
-			onLocked: (tx) => {
-				validateReadRootSave(root, requestPath, ctx.cwd);
-				addToConfigScopeInTransaction(tx, outcome.scope, { readRoots: [root] }, { cwd: ctx.cwd });
-			},
-		});
-		return undefined;
 	}
 
 	async function enforceLocalWrite(
 		toolName: string,
 		mapping: ReturnType<typeof mappedCall>,
 		ctx: ExtensionContext,
-		decision: Decision,
+		initialDecision: Decision,
 		toolCallId: string,
 		nested: boolean,
 	): Promise<{ block: true; reason: string } | undefined> {
-		const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
-		assertSessionOperational();
-		const epoch = policyEpoch;
-		const cwd = sessionCwd!;
-		if (decision.action === "deny") {
-			const reasonText = `guard: ${decision.reason}`;
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
-			return { block: true, reason: reasonText };
-		}
-		if (decision.action === "allow") return undefined;
-		if (!ctx.hasUI) {
-			const reasonText = "guard: headless write/edit prompts deny";
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
-			return { block: true, reason: reasonText };
-		}
-		const mapped = mapping.call;
-		if (mapped.kind !== "local-write") return undefined;
-		const targetPath = mapped.path ?? "";
-		const workspaceScope = resolveWorkspaceScope(ctx.cwd);
-		const canSessionDirGrant = targetPath.trim() !== ""
-			&& decision.reason.startsWith("write in non-git directory")
-			&& workspaceScope !== null
-			&& pathWithinScope(workspaceScope, targetPath, ctx.cwd);
-		const burstKey = formatBurstKey(toolName, [targetPath], decision.reason);
-		const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
-			const displayedQueued = burst.matchingCount();
-			const res = await runWriteEditPrompt({
-				io: promptIO(ctx),
-				signal: dialogSignal,
-				toolName,
-				path: targetPath,
-				decision,
-				queuedCount: displayedQueued,
-				canSessionDirGrant,
-			});
-			if (res.kind === "allow-burst") {
-				dialogSignal.throwIfAborted();
-				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-				burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+		let reevaluations = 0;
+		for (;;) {
+			const decision = reevaluations === 0 ? initialDecision : reevaluatedDecision(mapping.call, ctx, nested);
+			const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
+			assertSessionOperational();
+			const epoch = policyEpoch;
+			const cwd = sessionCwd!;
+			if (decision.action === "deny") {
+				const reasonText = `guard: ${decision.reason}`;
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
+				return { block: true, reason: reasonText };
 			}
-			return res;
-		}, burstKey);
-		if (outcome.kind === "allow-burst") {
-			assertCallActive(undefined);
-			refreshConfigFromReloader(ctx);
-			assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-			const freshDecision = decisionForCall(mapped, policyFor(ctx), null);
-			if (freshDecision.action === "deny") {
-				recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
+			if (decision.action === "allow") return undefined;
+			if (!ctx.hasUI) {
+				const reasonText = "guard: headless write/edit prompts deny";
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
+				return { block: true, reason: reasonText };
+			}
+			const mapped = mapping.call;
+			if (mapped.kind !== "local-write") return undefined;
+			const targetPath = mapped.path ?? "";
+			const workspaceScope = resolveWorkspaceScope(ctx.cwd);
+			const canSessionDirGrant = targetPath.trim() !== ""
+				&& decision.reason.startsWith("write in non-git directory")
+				&& workspaceScope !== null
+				&& pathWithinScope(workspaceScope, targetPath, ctx.cwd);
+			const burstKey = formatBurstKey(toolName, [targetPath], decision.reason);
+			const lease = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
+				const displayedQueued = burst.matchingCount();
+				const res = await runWriteEditPrompt({
+					io: promptIO(ctx),
+					signal: dialogSignal,
+					toolName,
+					path: targetPath,
+					decision,
+					queuedCount: displayedQueued,
+					canSessionDirGrant,
+				});
+				if (res.kind === "allow-burst") {
+					dialogSignal.throwIfAborted();
+					assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
+					burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+				}
+				return res;
+			}, burstKey);
+			if (lease === null) {
+				assertReevaluationWithinLimit(++reevaluations, () => base(REEVALUATION_LIMIT_REASON));
+				continue;
+			}
+			const { outcome, dialogMs } = lease;
+			if (outcome.kind === "allow-burst") {
+				assertCallActive(undefined);
+				refreshConfigFromReloader(ctx);
+				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
+				const freshDecision = withCodemodeOrigin(decisionForCall(mapped, policyFor(ctx), null), nested);
+				if (freshDecision.action === "deny") {
+					recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
+					return { block: true, reason: `guard: ${freshDecision.reason}` };
+				}
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
+			}
+			if (outcome.kind === "allow-once") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
+			}
+			if (outcome.kind === "session-dir-allow") {
+				const scope = resolveWorkspaceScope(ctx.cwd);
+				if (!scope) throw promptRefusal("error", "guard: the workspace identity could not be resolved; nothing granted or executed", () => base(decision.reason));
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "session-allow", { dialogMs, scope: "session" }));
+				transition({ ...state! }, config!, ctx, {
+					epoch,
+					beforeCommit: () => {
+						sessionGrants.addDirWrite(scope);
+						return config!;
+					},
+				});
+				notify(ctx, `guard: directory write granted for this session (${scope.workspace}; memory only, nothing was written to the config)`);
+				const freshDecision = decisionForCall(mapped, policyFor(ctx), null);
+				if (freshDecision.action === "allow") return undefined;
 				return { block: true, reason: `guard: ${freshDecision.reason}` };
 			}
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
+			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
+			deliverSteering(outcome.kind === "deny-once" ? outcome.steering : undefined, undefined, epoch, cwd);
+			return { block: true, reason: "guard: write/edit denied" };
 		}
-		if (outcome.kind === "allow-once") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
-		}
-		if (outcome.kind === "session-dir-allow") {
-			const scope = resolveWorkspaceScope(ctx.cwd);
-			if (!scope) throw promptRefusal("error", "guard: the workspace identity could not be resolved; nothing granted or executed", () => base(decision.reason));
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "session-allow", { dialogMs, scope: "session" }));
-			transition({ ...state! }, config!, ctx, {
-				epoch,
-				beforeCommit: () => {
-					sessionGrants.addDirWrite(scope);
-					return config!;
-				},
-			});
-			notify(ctx, `guard: directory write granted for this session (${scope.workspace}; memory only, nothing was written to the config)`);
-			const freshDecision = decisionForCall(mapped, policyFor(ctx), null);
-			if (freshDecision.action === "allow") return undefined;
-			return { block: true, reason: `guard: ${freshDecision.reason}` };
-		}
-		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
-		deliverSteering(outcome.kind === "deny-once" ? outcome.steering : undefined, undefined, epoch, cwd);
-		return { block: true, reason: "guard: write/edit denied" };
 	}
 
 	async function enforceRemoteRule(
@@ -1398,179 +1463,188 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		input: Record<string, unknown>,
 		mapping: ReturnType<typeof mappedCall>,
 		ctx: ExtensionContext,
-		decision: Decision,
+		initialDecision: Decision,
 		toolCallId: string,
 		nested: boolean,
 	): Promise<{ block: true; reason: string } | undefined> {
-		const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
-		assertSessionOperational();
-		const epoch = policyEpoch;
-		const cwd = sessionCwd!;
-		if (decision.action === "deny") {
-			const reasonText = `guard: ${decision.reason}`;
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
-			return { block: true, reason: reasonText };
-		}
-		if (decision.action === "allow") return undefined;
-		if (!ctx.hasUI) {
-			const reasonText = `guard: headless ${toolName} prompts deny`;
-			recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
-			return { block: true, reason: reasonText };
-		}
-		const call = mapping.call;
-		if (call.kind !== "web-fetch" && call.kind !== "remote-read" && call.kind !== "remote-write") return undefined;
-		const spec = call.kind === "web-fetch"
-			? {
-				allowPrefill: webFetchAllowPrefill(call.url) ?? undefined,
-				denyPrefill: webFetchDenyPrefill(call.url),
-				validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateWebFetchSave(call, candidate, intent, rules),
-				parseRules: parseWebFetchRuleLines,
-				toolLabel: "web_fetch",
-				targetLabel: "URL",
-				targetValue: call.url,
+		let reevaluations = 0;
+		for (;;) {
+			const decision = reevaluations === 0 ? initialDecision : reevaluatedDecision(mapping.call, ctx, nested);
+			const base = (reasonText: string): PromptRecordBase => recordBaseFor(toolName, mapping, reasonText, promptActionFor(decision.action), null, nested, toolCallId);
+			assertSessionOperational();
+			const epoch = policyEpoch;
+			const cwd = sessionCwd!;
+			if (decision.action === "deny") {
+				const reasonText = `guard: ${decision.reason}`;
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), decision.nonInteractive ? "headless-deny" : "deny"));
+				return { block: true, reason: reasonText };
 			}
-			: (() => {
-				const prefill = mcpPrefillRule(toolName, input);
-				return {
-					allowPrefill: prefill,
-					denyPrefill: prefill,
-					validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateMcpSave(call, candidate, intent, rules),
-					parseRules: parseMcpRuleLines,
-					toolLabel: toolName,
-					targetLabel: "Tool",
-					targetValue: classificationName(toolName, input),
-				};
-			})();
-		const currentPolicy = policyFor(ctx);
-		const isRemoteWrite = call.kind === "remote-write";
-		const allowPrefillValid = Boolean(spec.allowPrefill) && spec.validate(currentPolicy, "allow", [spec.allowPrefill!]).ok;
-		const canSaveAllow = !isRemoteWrite && decision.provenance !== "explicit-ask" && allowPrefillValid;
-		const canSaveDeny = !isRemoteWrite && spec.validate(currentPolicy, "deny", [spec.denyPrefill]).ok;
-		const canSessionAllow = decision.provenance !== "explicit-ask" && allowPrefillValid && resolveWorkspaceScope(ctx.cwd) !== null;
-		const prePromptSignature = configSignature(loadConfig(ctx.cwd));
-		const burstKey = formatBurstKey(toolName, [spec.targetValue], decision.reason);
-		const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
-			const displayedQueued = burst.matchingCount();
-			const res = await runRemoteRulePrompt({
-				io: promptIO(ctx),
-				signal: dialogSignal,
-				toolLabel: spec.toolLabel,
-				targetLabel: spec.targetLabel,
-				targetValue: spec.targetValue,
-				decision,
-				scopes: ["project", "user"],
-				queuedCount: displayedQueued,
-				isRemoteWrite,
-				canSessionAllow,
-				canSaveAllow,
-				canSaveDeny,
-				allowPrefill: spec.allowPrefill,
-				denyPrefill: spec.denyPrefill,
-				parseRules: spec.parseRules,
-				validateRules: (intent, rules) => spec.validate(policyFor(ctx), intent, rules),
-				destination: (scope) => configDestination(ctx, scope),
-			});
-			if (res.kind === "allow-burst") {
-				dialogSignal.throwIfAborted();
+			if (decision.action === "allow") return undefined;
+			if (!ctx.hasUI) {
+				const reasonText = `guard: headless ${toolName} prompts deny`;
+				recordPrompt(ctx, () => buildPromptRecord(base(reasonText), "headless-deny"));
+				return { block: true, reason: reasonText };
+			}
+			const call = mapping.call;
+			if (call.kind !== "web-fetch" && call.kind !== "remote-read" && call.kind !== "remote-write") return undefined;
+			const spec = call.kind === "web-fetch"
+				? {
+					allowPrefill: webFetchAllowPrefill(call.url) ?? undefined,
+					denyPrefill: webFetchDenyPrefill(call.url),
+					validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateWebFetchSave(call, candidate, intent, rules),
+					parseRules: parseWebFetchRuleLines,
+					toolLabel: "web_fetch",
+					targetLabel: "URL",
+					targetValue: call.url,
+				}
+				: (() => {
+					const prefill = mcpPrefillRule(toolName, input);
+					return {
+						allowPrefill: prefill,
+						denyPrefill: prefill,
+						validate: (candidate: PolicyState, intent: "allow" | "deny", rules: readonly string[]) => validateMcpSave(call, candidate, intent, rules),
+						parseRules: parseMcpRuleLines,
+						toolLabel: toolName,
+						targetLabel: "Tool",
+						targetValue: classificationName(toolName, input),
+					};
+				})();
+			const currentPolicy = policyFor(ctx);
+			const isRemoteWrite = call.kind === "remote-write";
+			const allowPrefillValid = Boolean(spec.allowPrefill) && spec.validate(currentPolicy, "allow", [spec.allowPrefill!]).ok;
+			const canSaveAllow = !isRemoteWrite && decision.provenance !== "explicit-ask" && allowPrefillValid;
+			const canSaveDeny = !isRemoteWrite && spec.validate(currentPolicy, "deny", [spec.denyPrefill]).ok;
+			const canSessionAllow = decision.provenance !== "explicit-ask" && allowPrefillValid && resolveWorkspaceScope(ctx.cwd) !== null;
+			const prePromptSignature = configSignature(loadConfig(ctx.cwd));
+			const burstKey = formatBurstKey(toolName, [spec.targetValue], decision.reason);
+			const lease = await runPromptLease(ctx, epoch, cwd, undefined, "guard: approval expired; nothing saved or executed", async (dialogSignal, burst) => {
+				const displayedQueued = burst.matchingCount();
+				const res = await runRemoteRulePrompt({
+					io: promptIO(ctx),
+					signal: dialogSignal,
+					toolLabel: spec.toolLabel,
+					targetLabel: spec.targetLabel,
+					targetValue: spec.targetValue,
+					decision,
+					scopes: ["project", "user"],
+					queuedCount: displayedQueued,
+					isRemoteWrite,
+					canSessionAllow,
+					canSaveAllow,
+					canSaveDeny,
+					allowPrefill: spec.allowPrefill,
+					denyPrefill: spec.denyPrefill,
+					parseRules: spec.parseRules,
+					validateRules: (intent, rules) => spec.validate(policyFor(ctx), intent, rules),
+					destination: (scope) => configDestination(ctx, scope),
+				});
+				if (res.kind === "allow-burst") {
+					dialogSignal.throwIfAborted();
+					assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
+					burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+				}
+				return res;
+			}, burstKey);
+			if (lease === null) {
+				assertReevaluationWithinLimit(++reevaluations, () => base(REEVALUATION_LIMIT_REASON));
+				continue;
+			}
+			const { outcome, dialogMs } = lease;
+			if (outcome.kind === "allow-burst") {
+				assertCallActive(undefined);
+				refreshConfigFromReloader(ctx);
 				assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-				burst.resolveMatchingQueued({ kind: "allow-burst" as const }, displayedQueued);
+				const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
+				if (freshDecision.action === "deny") {
+					recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
+					return { block: true, reason: `guard: ${freshDecision.reason}` };
+				}
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
 			}
-			return res;
-		}, burstKey);
-		if (outcome.kind === "allow-burst") {
-			assertCallActive(undefined);
-			refreshConfigFromReloader(ctx);
-			assertDialogCurrent(epoch, ctx, cwd, "guard: approval expired; nothing saved or executed");
-			const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
-			if (freshDecision.action === "deny") {
-				recordPrompt(ctx, () => buildPromptRecord(base(freshDecision.reason), freshDecision.nonInteractive ? "headless-deny" : "deny", { dialogMs }));
+			if (outcome.kind === "allow-once") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
+				return undefined;
+			}
+			if (outcome.kind === "session-allow") {
+				const scope = resolveWorkspaceScope(ctx.cwd);
+				if (!scope) throw promptRefusal("error", "guard: the workspace identity could not be resolved; nothing granted or executed", () => base(decision.reason));
+				const remoteKind = call.kind === "web-fetch" ? "web-fetch" : "mcp";
+				const diskConfig = loadConfig(ctx.cwd);
+				if (configSignature(diskConfig) !== prePromptSignature) {
+					throw promptRefusal("expired", "guard: config changed while waiting; nothing granted or executed", () => base(decision.reason));
+				}
+				transition({ ...state! }, diskConfig, ctx, {
+					epoch,
+					beforeCommit: () => {
+						if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) {
+							throw promptRefusal("expired", "guard: config changed while waiting; nothing granted or executed", () => base(decision.reason));
+						}
+						sessionGrants.addRemoteRules(scope, remoteKind, outcome.rules);
+						return diskConfig;
+					},
+				});
+				announceSessionAllow(ctx, scope, outcome.rules.length);
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "session-allow", {
+					dialogMs,
+					rules: outcome.rules,
+					scope: "session",
+				}));
+				const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
+				if (freshDecision.action === "allow") return undefined;
 				return { block: true, reason: `guard: ${freshDecision.reason}` };
 			}
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
-		}
-		if (outcome.kind === "allow-once") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "allow-once", { dialogMs }));
-			return undefined;
-		}
-		if (outcome.kind === "session-allow") {
-			const scope = resolveWorkspaceScope(ctx.cwd);
-			if (!scope) throw promptRefusal("error", "guard: the workspace identity could not be resolved; nothing granted or executed", () => base(decision.reason));
-			const remoteKind = call.kind === "web-fetch" ? "web-fetch" : "mcp";
-			const diskConfig = loadConfig(ctx.cwd);
-			if (configSignature(diskConfig) !== prePromptSignature) {
-				throw promptRefusal("expired", "guard: config changed while waiting; nothing granted or executed", () => base(decision.reason));
+			if (outcome.kind === "deny-once") {
+				recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
+				deliverSteering(outcome.steering, undefined, epoch, cwd);
+				return { block: true, reason: `guard: ${toolName} denied` };
 			}
-			transition({ ...state! }, diskConfig, ctx, {
-				epoch,
-				beforeCommit: () => {
-					if (configSignature(loadConfig(ctx.cwd)) !== configSignature(diskConfig)) {
-						throw promptRefusal("expired", "guard: config changed while waiting; nothing granted or executed", () => base(decision.reason));
-					}
-					sessionGrants.addRemoteRules(scope, remoteKind, outcome.rules);
-					return diskConfig;
-				},
-			});
-			announceSessionAllow(ctx, scope, outcome.rules.length);
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "session-allow", {
+			const diskConfig = loadConfig(ctx.cwd);
+			const latestCheck = spec.validate(policyWithSessionOverlays(ctx, diskConfig), outcome.intent, outcome.rules);
+			if (!latestCheck.ok) {
+				return blockWithRecord(ctx, () => base(decision.reason), `guard: the reviewed rules no longer ${outcome.intent} this call (${latestCheck.error}); nothing saved or executed`, dialogMs);
+			}
+			let owningEpoch = epoch;
+			try {
+				owningEpoch = commitConfigUpdate({
+					epoch,
+					ctx,
+					targetConfig: diskConfig,
+					expectedSignature: prePromptSignature,
+					expiredMessage: "guard: config changed while waiting; nothing saved or executed",
+					expiredBase: () => base(decision.reason),
+					onLocked: (tx, fresh) => {
+						const freshCheck = spec.validate(policyWithSessionOverlays(ctx, fresh), outcome.intent, outcome.rules);
+						if (!freshCheck.ok) {
+							throw promptRefusal("refused-rules", `guard: the reviewed rules no longer ${outcome.intent} this call (${freshCheck.error}); nothing saved`, () => base(decision.reason));
+						}
+						addToConfigScopeInTransaction(tx, outcome.scope, { [outcome.intent]: outcome.rules }, { cwd: ctx.cwd });
+					},
+				});
+			} catch (err) {
+				if (err instanceof PromptRefusalError) {
+					recordRefusal(ctx, () => base(decision.reason), err);
+					return { block: true, reason: err.message };
+				}
+				return blockWithRecord(ctx, () => base(decision.reason), `guard: save failed; ${toolName} denied: ${String(err)}`, dialogMs);
+			}
+			announceSave(ctx, outcome.scope, outcome.intent, outcome.rules.length);
+			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), outcome.intent === "allow" ? "save-allow" : "save-deny", {
 				dialogMs,
 				rules: outcome.rules,
-				scope: "session",
+				scope: outcome.scope,
 			}));
+			if (outcome.intent === "deny") {
+				deliverSteering(outcome.steering, undefined, owningEpoch, cwd);
+				return { block: true, reason: `guard: ${toolName} denied` };
+			}
+			if (!isSessionOperational() || policyEpoch !== owningEpoch || sessionCwd !== cwd || ctx.cwd !== cwd) {
+				return { block: true, reason: "guard: approval expired after a policy change" };
+			}
 			const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
 			if (freshDecision.action === "allow") return undefined;
 			return { block: true, reason: `guard: ${freshDecision.reason}` };
 		}
-		if (outcome.kind === "deny-once") {
-			recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), "deny-once", { dialogMs }));
-			deliverSteering(outcome.steering, undefined, epoch, cwd);
-			return { block: true, reason: `guard: ${toolName} denied` };
-		}
-		const diskConfig = loadConfig(ctx.cwd);
-		const latestCheck = spec.validate(policyWithSessionOverlays(ctx, diskConfig), outcome.intent, outcome.rules);
-		if (!latestCheck.ok) {
-			return blockWithRecord(ctx, () => base(decision.reason), `guard: the reviewed rules no longer ${outcome.intent} this call (${latestCheck.error}); nothing saved or executed`, dialogMs);
-		}
-		let owningEpoch = epoch;
-		try {
-			owningEpoch = commitConfigUpdate({
-				epoch,
-				ctx,
-				targetConfig: diskConfig,
-				expectedSignature: prePromptSignature,
-				expiredMessage: "guard: config changed while waiting; nothing saved or executed",
-				expiredBase: () => base(decision.reason),
-				onLocked: (tx, fresh) => {
-					const freshCheck = spec.validate(policyWithSessionOverlays(ctx, fresh), outcome.intent, outcome.rules);
-					if (!freshCheck.ok) {
-						throw promptRefusal("refused-rules", `guard: the reviewed rules no longer ${outcome.intent} this call (${freshCheck.error}); nothing saved`, () => base(decision.reason));
-					}
-					addToConfigScopeInTransaction(tx, outcome.scope, { [outcome.intent]: outcome.rules }, { cwd: ctx.cwd });
-				},
-			});
-		} catch (err) {
-			if (err instanceof PromptRefusalError) {
-				recordRefusal(ctx, () => base(decision.reason), err);
-				return { block: true, reason: err.message };
-			}
-			return blockWithRecord(ctx, () => base(decision.reason), `guard: save failed; ${toolName} denied: ${String(err)}`, dialogMs);
-		}
-		announceSave(ctx, outcome.scope, outcome.intent, outcome.rules.length);
-		recordPrompt(ctx, () => buildPromptRecord(base(decision.reason), outcome.intent === "allow" ? "save-allow" : "save-deny", {
-			dialogMs,
-			rules: outcome.rules,
-			scope: outcome.scope,
-		}));
-		if (outcome.intent === "deny") {
-			deliverSteering(outcome.steering, undefined, owningEpoch, cwd);
-			return { block: true, reason: `guard: ${toolName} denied` };
-		}
-		if (!isSessionOperational() || policyEpoch !== owningEpoch || sessionCwd !== cwd || ctx.cwd !== cwd) {
-			return { block: true, reason: "guard: approval expired after a policy change" };
-		}
-		const freshDecision = withCodemodeOrigin(decisionForCall(call, policyFor(ctx), null), nested);
-		if (freshDecision.action === "allow") return undefined;
-		return { block: true, reason: `guard: ${freshDecision.reason}` };
 	}
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -1654,27 +1728,37 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			};
 			if (signal?.aborted) return refuse("cancelled", "No read grant: call aborted.");
 			if (!isAbsolute(requestPath)) return errorResult("request_read_access requires an absolute path; resolve the path first.");
-			refreshConfigFromReloader(ctx);
-			assertSessionOperational();
-			const cwd = sessionCwd!;
-			const epoch = policyEpoch;
-			const decision = decisionForCall(mappedCall("request_read_access", { path: requestPath }).call, policyFor(ctx), null);
-			if (signal?.aborted) return refuse("cancelled", "No read grant: call aborted.");
-			if (!isSessionOperational() || policyEpoch !== epoch) return refuse("expired", "No read grant: the guard session changed; nothing was approved or saved.");
-			try { assertSessionOperational(); } catch (err) { return refuseError(err, `No read grant: ${err instanceof Error ? err.message : String(err)}`, promptActionFor(decision.action)); }
-			if (sessionCwd !== cwd || ctx.cwd !== cwd) return refuse("expired", "No read grant: guard cwd changed; awaiting session replacement.", promptActionFor(decision.action));
-			if (decision.action === "deny") return refuse(decision.nonInteractive ? "headless-deny" : "deny", `No read grant: guard denied the request (${withCodemodeOrigin(decision, nested).reason}). No previously run code was replayed.`, "deny");
-			if (decision.action === "prompt" && !ctx.hasUI) return refuse("headless-deny", "No read grant: no interactive UI is available to approve read access. Ask the user in an interactive session, or have the user add a covering read root to the guard config.", "prompt");
-			const outcome = await requestReadGrant(requestPath, ctx, signal, id, promptActionFor(decision.action));
-			if (outcome.kind === "granted") {
-				const savedTo = outcome.savedTo ? ` Saved to ${outcome.savedTo}.` : "";
-				return { content: [{ type: "text", text: `Read-only grant added for ${outcome.root} (${outcome.scope} scope).${savedTo} Nothing was re-run; previously run code was not replayed.` }], details: undefined };
+			let reevaluations = 0;
+			for (;;) {
+				refreshConfigFromReloader(ctx);
+				assertSessionOperational();
+				const cwd = sessionCwd!;
+				const epoch = policyEpoch;
+				const decision = decisionForCall(mappedCall("request_read_access", { path: requestPath }).call, policyFor(ctx), null);
+				if (signal?.aborted) return refuse("cancelled", "No read grant: call aborted.");
+				if (!isSessionOperational() || policyEpoch !== epoch) return refuse("expired", "No read grant: the guard session changed; nothing was approved or saved.");
+				try { assertSessionOperational(); } catch (err) { return refuseError(err, `No read grant: ${err instanceof Error ? err.message : String(err)}`, promptActionFor(decision.action)); }
+				if (sessionCwd !== cwd || ctx.cwd !== cwd) return refuse("expired", "No read grant: guard cwd changed; awaiting session replacement.", promptActionFor(decision.action));
+				if (decision.action === "deny") return refuse(decision.nonInteractive ? "headless-deny" : "deny", `No read grant: guard denied the request (${withCodemodeOrigin(decision, nested).reason}). No previously run code was replayed.`, "deny");
+				if (reevaluations > 0 && decision.action === "allow" && readPathCovered(requestPath, ctx.cwd)) {
+					return { content: [{ type: "text", text: `Read access to ${requestPath} is already covered by current workspace/read roots. Nothing was saved; re-run the read yourself.` }], details: undefined };
+				}
+				if (decision.action === "prompt" && !ctx.hasUI) return refuse("headless-deny", "No read grant: no interactive UI is available to approve read access. Ask the user in an interactive session, or have the user add a covering read root to the guard config.", "prompt");
+				const outcome = await requestReadGrant(requestPath, ctx, signal, id, promptActionFor(decision.action));
+				if (outcome.kind === "reevaluate") {
+					if (++reevaluations > MAX_QUEUED_REEVALUATIONS) return refuse("expired", `No read grant: ${REEVALUATION_LIMIT_DETAIL}; nothing was approved or saved.`, promptActionFor(decision.action));
+					continue;
+				}
+				if (outcome.kind === "granted") {
+					const savedTo = outcome.savedTo ? ` Saved to ${outcome.savedTo}.` : "";
+					return { content: [{ type: "text", text: `Read-only grant added for ${outcome.root} (${outcome.scope} scope).${savedTo} Nothing was re-run; previously run code was not replayed.` }], details: undefined };
+				}
+				if (outcome.kind === "denied") {
+					const note = customStagesFor(ctx) ? "" : CAPABILITY_LIMITED_NOTE;
+					return errorResult(`Read request denied.${note} No read grant was made and no previously run code was replayed.`);
+				}
+				return errorResult(outcome.diagnostic);
 			}
-			if (outcome.kind === "denied") {
-				const note = customStagesFor(ctx) ? "" : CAPABILITY_LIMITED_NOTE;
-				return errorResult(`Read request denied.${note} No read grant was made and no previously run code was replayed.`);
-			}
-			return errorResult(outcome.diagnostic);
 		},
 	});
 
@@ -1704,7 +1788,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			assertSessionOperational();
 			const suggestedRoot = validateReadGrant(readGrantSuggestion(requestPath, ctx.cwd), ctx.cwd);
 			const prePromptSignature = configSignature(loadConfig(ctx.cwd));
-			const { outcome, dialogMs } = await runPromptLease(ctx, epoch, cwd, signal, "Read grant expired; nothing saved or replayed.", (dialogSignal) => runReadGrantPrompt({
+			const lease = await runPromptLease(ctx, epoch, cwd, signal, "Read grant expired; nothing saved or replayed.", (dialogSignal) => runReadGrantPrompt({
 				io: promptIO(ctx),
 				signal: dialogSignal,
 				originSuffix: originSuffix(nested),
@@ -1718,6 +1802,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				},
 				destination: (scope) => configDestination(ctx, scope),
 			}));
+			if (lease === null) return { kind: "reevaluate" };
+			const { outcome, dialogMs } = lease;
 			if (outcome.kind === "no-grant" || outcome.kind === "allow-once" || outcome.kind === "allow-burst") return refuse("no-grant", `No read grant: the request was not approved.${capabilityNote}`);
 			if (outcome.kind === "deny") {
 				recordPrompt(ctx, () => buildPromptRecord(base(`Read-only access requested: ${requestPath}`), "deny-once", { dialogMs }));

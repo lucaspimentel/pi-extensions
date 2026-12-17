@@ -200,6 +200,15 @@ When parallel tool calls (e.g. a `codemode` fan-out) enqueue multiple prompts:
 - If count N > 1, the active dialog includes `Allow all N queued` (and `Deny all N queued` if desired, or single deny).
 - Choosing `Allow all N queued` resolves those queued entries with `allow-once` after each entry revalidates its own policy/config state, and writes one `guard-prompt-v2` record per call so audit telemetry stays complete.
 
+### Queued Prompt Re-evaluation
+
+When a policy transition occurs (rule save, session grant, profile switch, `/guard reload`, or config auto-reload), prompts still queued in `DialogGate` have never been displayed:
+- `transition(...)` calls `dialogs.invalidate(..., { reevaluateQueued: true })`, rejecting still-queued entries with `DialogReevaluateError` (a subclass of `DialogCancelledError`). Open dialogs, session replacement, shutdown, cwd change, and caller aborts still cancel hard with a plain `DialogCancelledError`.
+- On `DialogReevaluateError`, the enforcement loop reloads config and re-evaluates under the new policy epoch: `allow` runs without prompting, `deny` blocks with the new deny reason, and `prompt` opens a fresh dialog under the new epoch.
+- A per-call cap (`MAX_QUEUED_REEVALUATIONS`) fails closed with `guard: approval expired after repeated policy changes` so a stream of transitions cannot starve a call indefinitely. A failed `transition(...)` (for example a stale epoch or rejected `beforeCommit` check) has already invalidated queued entries; they re-evaluate under the unchanged policy and consume one retry.
+- Internal queued re-evaluations do not write an `expired` `guard-prompt-v2` record; only a final outcome (including hitting the cap) is recorded, and an auto-allow writes no record.
+- `request_read_access` returns a non-error "already covered" result on a re-evaluation pass only when the path is actually covered by current workspace or effective `readRoots`; the initial pass always opens the dialog even if the decision is `allow`.
+
 ---
 
 ## 7. Configuration and Auto-Reload

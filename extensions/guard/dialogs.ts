@@ -40,6 +40,12 @@ interface Entry {
  */
 export class DialogCancelledError extends Error {}
 
+/**
+ * Raised only for still-queued entries by `invalidate(reason, { reevaluateQueued: true })`:
+ * nothing was displayed, so the caller may re-evaluate under the new policy.
+ */
+export class DialogReevaluateError extends DialogCancelledError {}
+
 /** Reason passed to AbortSignal when the caller's own signal aborted. */
 function callerAbortReason(signal: AbortSignal): unknown {
 	const reason = signal.reason;
@@ -80,15 +86,19 @@ export class DialogGate {
 	 * synchronously. Called at policy and lifecycle boundaries. Safe to call
 	 * repeatedly and when nothing is pending. Does not wait for bodies to
 	 * settle: an open body that observes its signal settles on its own, and
-	 * the lease is held until it does.
+	 * the lease is held until it does. When `opts.reevaluateQueued` is true,
+	 * still-queued entries reject with `DialogReevaluateError` instead of a
+	 * plain `DialogCancelledError` so callers can re-evaluate under the new
+	 * policy; open dialogs still receive a plain `DialogCancelledError`.
 	 */
-	invalidate(reason: string): void {
+	invalidate(reason: string, opts: { reevaluateQueued?: boolean } = {}): void {
 		const error = new DialogCancelledError(`guard: dialog cancelled: ${reason}`);
+		const queuedError = opts.reevaluateQueued ? new DialogReevaluateError(error.message) : error;
 		for (const entry of [...this.pending]) {
 			if (entry.state === "queued" && !entry.settled) {
 				entry.settled = true;
 				entry.release();
-				entry.settleEarly?.(error);
+				entry.settleEarly?.(queuedError);
 			} else {
 				entry.controller.abort(error);
 			}

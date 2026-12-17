@@ -16,7 +16,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { DialogGate, formatBurstKey } from "../extensions/guard/dialogs.ts";
+import { DialogCancelledError, DialogGate, DialogReevaluateError, formatBurstKey } from "../extensions/guard/dialogs.ts";
 import { homedir } from "node:os";
 import { projectConfigPath, userConfigPath } from "../extensions/guard/policy/config.ts";
 import guardExtension from "../extensions/guard/index.ts";
@@ -666,6 +666,47 @@ test("gate: invalidation cancels queued requests promptly and aborts the open di
 	assert.equal(await gate.run({}, async () => "fresh"), "fresh", "fresh requests are accepted after invalidation");
 });
 
+test("gate: invalidate with reevaluateQueued rejects queued waiters with DialogReevaluateError while open dialogs get plain DialogCancelledError", async () => {
+	const gate = new DialogGate();
+	let release1!: () => void;
+	const block1 = new Promise<void>((resolve) => { release1 = resolve; });
+	let seen: AbortSignal | undefined;
+	const p1 = gate.run({}, async (signal) => { seen = signal; await block1; return "one"; });
+	const p2 = gate.run({}, async () => "two");
+	await tick();
+	gate.invalidate("policy transition", { reevaluateQueued: true });
+	await assert.rejects(
+		p2,
+		(err: unknown) => err instanceof DialogReevaluateError && err instanceof DialogCancelledError && /cancel.*policy transition/.test(err.message),
+		"queued waiter rejects with DialogReevaluateError carrying the cancellation message",
+	);
+	assert.equal(seen?.aborted, true, "open dialog signal is aborted");
+	assert.ok(seen?.reason instanceof DialogCancelledError, "open dialog abort reason is DialogCancelledError");
+	assert.equal(seen?.reason instanceof DialogReevaluateError, false, "open dialog abort reason is not DialogReevaluateError");
+	release1();
+	await assert.rejects(
+		p1,
+		(err: unknown) => err instanceof DialogCancelledError && !(err instanceof DialogReevaluateError),
+		"open dialog rejects with plain DialogCancelledError",
+	);
+
+	// Plain invalidate() without reevaluateQueued rejects queued waiters with a plain DialogCancelledError.
+	const fresh = new DialogGate();
+	let release3!: () => void;
+	const block3 = new Promise<void>((resolve) => { release3 = resolve; });
+	const p3 = fresh.run({}, async () => { await block3; return "three"; });
+	const p4 = fresh.run({}, async () => "four");
+	await tick();
+	fresh.invalidate("x");
+	await assert.rejects(
+		p4,
+		(err: unknown) => err instanceof DialogCancelledError && !(err instanceof DialogReevaluateError),
+		"plain invalidate rejects queued waiter with plain DialogCancelledError",
+	);
+	release3();
+	await assert.rejects(p3, DialogCancelledError);
+});
+
 test("gate: a body that resolves after cancellation hands its caller a cancellation error", async () => {
 	const gate = new DialogGate();
 	const controller = new AbortController();
@@ -931,7 +972,7 @@ test("shutdown cancels an open approval; nothing is saved", async () => {
 	});
 });
 
-test("a successful save completes and cancels other pending dialogs instead of itself", async () => {
+test("a successful save completes and the queued matching call re-evaluates under the saved rule without prompting", async () => {
 	await withTempHome(async () => {
 		const h = makeHarness();
 		const cwd = makeTempDir("guard-dialogs-save-");
@@ -961,10 +1002,11 @@ test("a successful save completes and cancels other pending dialogs instead of i
 		owned.pressEnter(); // Confirm is the first preview action
 		const result = await saving;
 		assert.equal(result.structuredContent.exit_code, 0, "the saving call executes; its own transition did not cancel it");
+		const otherResult = await other;
+		assert.equal(otherResult.structuredContent.exit_code, 0, "the queued matching call re-evaluates and executes under the saved rule");
+		assert.equal(owned.overlays.length, 4, "no second prompt mounted for the queued call");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
-		assert.equal(saved.allow?.length, 1, "the exact rule was saved");
-		await assert.rejects(other, /expired|cancel/, "the resulting transition invalidated the other pending dialog");
-		assert.equal(saved.allow?.length, 1, "the cancelled dialog added no rule of its own");
+		assert.equal(saved.allow?.length, 1, "the exact rule was saved once");
 	});
 });
 

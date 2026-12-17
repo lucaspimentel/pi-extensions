@@ -9,7 +9,7 @@
 // Run: node --test tests/guard-request-access.test.mts
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -53,6 +53,7 @@ interface Harness {
 	emitted: Array<[string, unknown]>;
 	notifications: string[];
 	steering: Array<{ text: string; deliverAs?: string }>;
+	entries: Array<{ customType: string; data: unknown }>;
 	registeredTools: Map<string, { name: string; label?: string; description?: string; parameters?: unknown; annotations?: Record<string, boolean | undefined>; renderCall?: unknown; execute: (...args: any[]) => Promise<any> }>;
 }
 
@@ -63,6 +64,7 @@ function makeHarness(): Harness {
 		emitted: [],
 		notifications: [],
 		steering: [],
+		entries: [],
 		registeredTools: new Map(),
 	};
 	const api = {
@@ -77,7 +79,7 @@ function makeHarness(): Harness {
 		registerShortcut: () => {},
 		registerFlag: () => {},
 		// Mirrors the real API: guard records its prompts and refusals as custom entries.
-		appendEntry: () => {},
+		appendEntry: (customType: string, data: unknown) => { h.entries.push({ customType, data }); },
 		sendUserMessage: (text: string, options?: { deliverAs?: string }) => { h.steering.push({ text, deliverAs: options?.deliverAs }); },
 		getCommands: () => [],
 		getActiveTools: () => [],
@@ -682,7 +684,7 @@ test("a policy transition while the dialog is open invalidates it and fails clos
 	});
 });
 
-test("the one dialog gate serializes concurrent requests: the winner grants once, the loser sees invalidation", posixGrantPaths, async () => {
+test("the one dialog gate serializes concurrent requests: the winner grants once, the queued loser re-evaluates and reports the path as already covered", posixGrantPaths, async () => {
 	const external = externalDir();
 	await withTempHome(async () => {
 		const h = makeHarness();
@@ -702,12 +704,108 @@ test("the one dialog gate serializes concurrent requests: the winner grants once
 		const lose = await second;
 		assert.equal(win.isError, undefined);
 		assert.match(resultText(win), /session scope/);
-		assert.equal(lose.isError, true);
-		assert.match(resultText(lose), /Read grant refused/);
-		assert.match(resultText(lose), /approval expired|cancelled/);
+		assert.notEqual(lose.isError, true);
+		assert.match(resultText(lose), /already covered/);
+		assert.equal(calls.length, 1, "the queued loser never opened a second dialog");
 		const roots = effectiveReadRoots(h);
 		assert.equal(roots.filter((root) => root === external).length, 1, "no double grant");
 		assert.equal(existsSync(projectConfigPath(cwd)), false, "no duplicated write");
+		await shutdownSession(h);
+	});
+});
+
+test("a queued request whose path is not covered by the winner's grant opens a fresh dialog instead of reporting already covered", posixGrantPaths, async () => {
+	const extA = externalDir();
+	const extB = externalDir();
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = tempDir("guard-req-access-uncovered-");
+		const ctx = harnessCtx(h, cwd);
+		await startSession(h, ctx);
+		const calls: SelectCall[] = [];
+		const gate = deferred<string | undefined>();
+		scriptSelect(ctx, [gate.promise, undefined], calls);
+		const first = tool(h).execute("id-a", { path: path.join(extA, "data.txt") }, undefined, undefined, ctx);
+		await waitFor(() => calls.length === 1);
+		const second = tool(h).execute("id-b", { path: path.join(extB, "data.txt") }, undefined, undefined, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(calls.length, 1, "the second request waits on the open dialog");
+		gate.resolve("Grant for session");
+		const win = await first;
+		const lose = await second;
+		assert.equal(win.isError, undefined);
+		assert.match(resultText(win), /session scope/);
+		assert.equal(calls.length, 2, "the queued loser opened a second dialog because its path was not covered");
+		assert.equal(lose.isError, true);
+		assert.doesNotMatch(resultText(lose), /already covered/);
+		assert.match(resultText(lose), /not approved/);
+		await shutdownSession(h);
+	});
+});
+
+test("queued request_read_access hits the re-evaluation cap and fails closed with an expired record", posixGrantPaths, async () => {
+	const external = externalDir();
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = tempDir("guard-req-access-cap-");
+		const ctx = harnessCtx(h, cwd);
+		await startSession(h, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async () => {
+			selectCalls++;
+			// Intentionally ignore abort signal so the first request holds the lease across reloads.
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const first = tool(h).execute("req-cap-a", { path: path.join(external, "a.txt") }, undefined, undefined, ctx);
+		await waitFor(() => selectCalls === 1);
+		const second = tool(h).execute("req-cap-b", { path: path.join(external, "b.txt") }, undefined, undefined, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		for (let i = 0; i < 33; i++) {
+			await h.commandHandlers.get("guard")!("reload", ctx);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		const resB = await second;
+		assert.equal(resB.isError, true);
+		assert.match(resultText(resB), /No read grant: approval expired after repeated policy changes/);
+		assert.doesNotMatch(resultText(resB), /No read grant: guard:/);
+		assert.equal(selectCalls, 1);
+		releaseA("Grant for session");
+		const resA = await first;
+		assert.equal(resA.isError, true);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		const bRecords = records.filter((r) => r.toolCallId === "req-cap-b");
+		assert.equal(bRecords.length, 1);
+		assert.equal(bRecords[0].outcome, "expired");
+		await shutdownSession(h);
+	});
+});
+
+test("queued request_read_access does not report a symlink pointing outside allowed roots as already covered", posixGrantPaths, async () => {
+	const extA = externalDir();
+	const extB = externalDir();
+	writeFileSync(path.join(extB, "secret.txt"), "secret");
+	const linkPath = path.join(extA, "escape-link.txt");
+	symlinkSync(path.join(extB, "secret.txt"), linkPath);
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = tempDir("guard-req-access-symlink-");
+		const ctx = harnessCtx(h, cwd);
+		await startSession(h, ctx);
+		const calls: SelectCall[] = [];
+		const gate = deferred<string | undefined>();
+		scriptSelect(ctx, [gate.promise, undefined], calls);
+		const first = tool(h).execute("sym-a", { path: path.join(extA, "data.txt") }, undefined, undefined, ctx);
+		await waitFor(() => calls.length === 1);
+		const second = tool(h).execute("sym-b", { path: linkPath }, undefined, undefined, ctx);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		gate.resolve("Grant for session");
+		const win = await first;
+		const lose = await second;
+		assert.equal(win.isError, undefined);
+		assert.equal(calls.length, 2, "symlink to uncovered external target must open a fresh dialog");
+		assert.equal(lose.isError, true);
+		assert.doesNotMatch(resultText(lose), /already covered/);
 		await shutdownSession(h);
 	});
 });

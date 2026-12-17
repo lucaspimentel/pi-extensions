@@ -90,8 +90,8 @@ async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = ada
 	};
 	try {
 		await handlers.session_start[0]({}, ctx);
-		const call = async (input: unknown) => {
-			try { await executeStructured(api as any, toolName, "test", input, ctx, ctx.signal, async (snapshot) => { executed.push(snapshot); }); }
+		const call = async (input: unknown, toolCallId = "test") => {
+			try { await executeStructured(api as any, toolName, toolCallId, input, ctx, ctx.signal, async (snapshot) => { executed.push(snapshot); }); }
 			catch (err) { return { block: true, reason: String(err) }; }
 		};
 		await fn({ handlers, ctx, answers, notifications, cwd, home, api, call, entries, emitted, commands, executed });
@@ -716,4 +716,30 @@ test("TUI editor save flow validates edits, saves a glob to top-level allow, and
 		assert.equal(await outside, undefined);
 		assert.equal(executed.length, 3);
 	}, writeAdapter);
+});
+
+test("queued structured call re-evaluates and auto-allows under session grant without prompting", async () => {
+	await harness(async ({ call, ctx, cwd, entries, executed }) => {
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		ctx.ui.select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
+		const first = call(input, "structured-reeval-a");
+		const second = call(input, "structured-reeval-b");
+		const deadline = Date.now() + 2_000;
+		while (selectCalls < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+		assert.equal(selectCalls, 1);
+		releaseA("Allow for this session");
+		const [res1, res2] = await Promise.all([first, second]);
+		assert.equal(res1, undefined);
+		assert.equal(res2, undefined);
+		assert.equal(executed.length, 2);
+		assert.equal(selectCalls, 1);
+		assert.ok(!entries.some((r: any) => r.outcome === "expired"), "no expired record written");
+		assert.ok(!entries.some((r: any) => r.toolCallId === "structured-reeval-b"), "queued auto-allow wrote no record");
+	});
 });

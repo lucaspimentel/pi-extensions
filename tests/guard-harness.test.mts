@@ -1572,6 +1572,308 @@ test("/guard prompts summarizes guard-prompt-v2 entries from the current branch"
 	});
 });
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error("waitFor timed out");
+		await new Promise((r) => setTimeout(r, 5));
+	}
+}
+
+test("queued re-evaluation: bash auto-allows under session grant without a second prompt or expired record", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-bash-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "bash", toolCallId: "reeval-bash-a", input: { command: "touch reeval-probe" } }, ctx);
+		const b = toolCall({ toolName: "bash", toolCallId: "reeval-bash-b", input: { command: "touch reeval-probe" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		releaseA("Allow for this session");
+		const [resA, resB] = await Promise.all([a, b]);
+		assert.equal(resA, undefined);
+		assert.equal(resB, undefined);
+		assert.equal(selectCalls, 1);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.ok(!records.some((r) => r.outcome === "expired"), "no expired record written");
+		assert.ok(!records.some((r) => r.toolCallId === "reeval-bash-b"), "queued auto-allow wrote no record");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+if (process.platform !== "win32") {
+	test("queued re-evaluation: read auto-allows under session grant without a second prompt or expired record", async () => {
+		const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), ".pi-guard-reeval-read-")));
+		tempDirs.push(ext);
+		fs.writeFileSync(path.join(ext, "a.txt"), "a");
+		fs.writeFileSync(path.join(ext, "b.txt"), "b");
+		await withTempHome(async () => {
+			const h = makeHarness();
+			const cwd = makeTempDir("guard-reeval-read-");
+			const ctx = harnessCtx(h, cwd);
+			await h.handlers.session_start[0]({}, ctx);
+			let releaseA!: (choice: string | undefined) => void;
+			let selectCalls = 0;
+			(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+				selectCalls++;
+				assert.ok(options.includes("Grant for session"), `expected Grant for session in ${options.join(", ")}`);
+				return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+			};
+			const toolCall = h.handlers["tool_call"][0];
+			const a = toolCall({ toolName: "read", toolCallId: "reeval-read-a", input: { path: path.join(ext, "a.txt") } }, ctx);
+			const b = toolCall({ toolName: "read", toolCallId: "reeval-read-b", input: { path: path.join(ext, "b.txt") } }, ctx);
+			await waitFor(() => selectCalls === 1);
+			releaseA("Grant for session");
+			const [resA, resB] = await Promise.all([a, b]);
+			assert.equal(resA, undefined);
+			assert.equal(resB, undefined);
+			assert.equal(selectCalls, 1);
+			const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+			assert.ok(!records.some((r) => r.outcome === "expired"), "no expired record written");
+			assert.ok(!records.some((r) => r.toolCallId === "reeval-read-b"), "queued auto-allow wrote no record");
+			await h.handlers.session_shutdown[0]({}, ctx);
+		});
+	});
+}
+
+test("queued re-evaluation: write auto-allows under session dir grant without a second prompt or expired record", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-write-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "write", toolCallId: "reeval-write-a", input: { file_path: path.join(cwd, "a.txt"), content: "a" } }, ctx);
+		const b = toolCall({ toolName: "write", toolCallId: "reeval-write-b", input: { file_path: path.join(cwd, "b.txt"), content: "b" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		releaseA("Allow for this session");
+		const [resA, resB] = await Promise.all([a, b]);
+		assert.equal(resA, undefined);
+		assert.equal(resB, undefined);
+		assert.equal(selectCalls, 1);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.ok(!records.some((r) => r.outcome === "expired"), "no expired record written");
+		assert.ok(!records.some((r) => r.toolCallId === "reeval-write-b"), "queued auto-allow wrote no record");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: web_fetch auto-allows under session grant without a second prompt or expired record", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-webfetch-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "web_fetch", toolCallId: "reeval-wf-a", input: { url: "https://reeval.example.com/page" } }, ctx);
+		const b = toolCall({ toolName: "web_fetch", toolCallId: "reeval-wf-b", input: { url: "https://reeval.example.com/page" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		releaseA("Allow for this session");
+		const [resA, resB] = await Promise.all([a, b]);
+		assert.equal(resA, undefined);
+		assert.equal(resB, undefined);
+		assert.equal(selectCalls, 1);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.ok(!records.some((r) => r.outcome === "expired"), "no expired record written");
+		assert.ok(!records.some((r) => r.toolCallId === "reeval-wf-b"), "queued auto-allow wrote no record");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: switching to readonly denies the queued call with the new deny reason while failing the open dialog closed", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-deny-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, _options: string[], opts?: { signal?: AbortSignal }) => {
+			selectCalls++;
+			return await new Promise<string | undefined>((resolve) => {
+				if (opts?.signal?.aborted) { resolve(undefined); return; }
+				opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+			});
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "bash", toolCallId: "reeval-deny-a", input: { command: "touch reeval-deny-probe" } }, ctx);
+		const b = toolCall({ toolName: "bash", toolCallId: "reeval-deny-b", input: { command: "touch reeval-deny-probe" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		await h.commandHandlers.get("guard")!("profile readonly", ctx);
+		const [resA, resB] = await Promise.all([a, b]) as Array<{ block?: boolean; reason?: string } | undefined>;
+		assert.equal(resA?.block, true);
+		assert.match(resA?.reason ?? "", /expired|cancel/);
+		assert.equal(resB?.block, true);
+		assert.doesNotMatch(resB?.reason ?? "", /expired/);
+		assert.match(resB?.reason ?? "", /readonly/);
+		assert.equal(selectCalls, 1);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		const bRecords = records.filter((r) => r.toolCallId === "reeval-deny-b");
+		assert.equal(bRecords.length, 1);
+		assert.equal(bRecords[0].outcome, "deny");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: queued call re-prompts when the session grant does not cover it", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-reprompt-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[]) => {
+			selectCalls++;
+			if (selectCalls === 1) {
+				assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
+				return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+			}
+			assert.ok(options.includes("Allow once"), `expected Allow once in ${options.join(", ")}`);
+			return "Allow once";
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "bash", toolCallId: "reeval-rep-a", input: { command: "touch reeval-a" } }, ctx);
+		const b = toolCall({ toolName: "bash", toolCallId: "reeval-rep-b", input: { command: "touch reeval-b" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		releaseA("Allow for this session");
+		const [resA, resB] = await Promise.all([a, b]);
+		assert.equal(resA, undefined);
+		assert.equal(resB, undefined);
+		assert.equal(selectCalls, 2);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.ok(!records.some((r) => r.outcome === "expired"), "no expired record written");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: open dialog fails closed on /guard reload while queued call re-prompts cleanly", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-reload-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async (_title: string, options: string[], opts?: { signal?: AbortSignal }) => {
+			selectCalls++;
+			if (selectCalls === 1) {
+				return await new Promise<string | undefined>((resolve) => {
+					if (opts?.signal?.aborted) { resolve(undefined); return; }
+					opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+				});
+			}
+			assert.ok(options.includes("Allow once"), `expected Allow once in ${options.join(", ")}`);
+			return "Allow once";
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "bash", toolCallId: "reeval-rel-a", input: { command: "touch reeval-rel-a" } }, ctx);
+		const b = toolCall({ toolName: "bash", toolCallId: "reeval-rel-b", input: { command: "touch reeval-rel-b" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		await h.commandHandlers.get("guard")!("reload", ctx);
+		const [resA, resB] = await Promise.all([a, b]) as Array<{ block?: boolean; reason?: string } | undefined>;
+		assert.equal(resA?.block, true);
+		assert.match(resA?.reason ?? "", /expired|cancel/);
+		assert.equal(resB, undefined);
+		assert.equal(selectCalls, 2);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		assert.ok(!records.some((r) => r.toolCallId === "reeval-rel-b" && r.outcome === "expired"), "queued call wrote no expired record");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: repeated policy transitions hit the re-evaluation cap and fail closed", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-cap-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async () => {
+			selectCalls++;
+			// Intentionally ignore abort signal so A holds the lease across reloads.
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "bash", toolCallId: "reeval-cap-a", input: { command: "touch reeval-cap-a" } }, ctx);
+		const b = toolCall({ toolName: "bash", toolCallId: "reeval-cap-b", input: { command: "touch reeval-cap-b" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		for (let i = 0; i < 33; i++) {
+			await h.commandHandlers.get("guard")!("reload", ctx);
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		const resB = await b as { block?: boolean; reason?: string } | undefined;
+		assert.equal(resB?.block, true);
+		assert.match(resB?.reason ?? "", /approval expired after repeated policy changes/);
+		assert.equal(selectCalls, 1);
+		releaseA("Allow once");
+		const resA = await a as { block?: boolean; reason?: string } | undefined;
+		assert.equal(resA?.block, true);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string });
+		const bRecords = records.filter((r) => r.toolCallId === "reeval-cap-b");
+		assert.equal(bRecords.length, 1);
+		assert.equal(bRecords[0].outcome, "expired");
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
+test("queued re-evaluation: web_fetch hits the re-evaluation cap and records an expired refusal", async () => {
+	await withTempHome(async () => {
+		const h = makeHarness();
+		const cwd = makeTempDir("guard-reeval-wf-cap-");
+		const ctx = harnessCtx(h, cwd);
+		await h.handlers.session_start[0]({}, ctx);
+		let releaseA!: (choice: string | undefined) => void;
+		let selectCalls = 0;
+		(ctx.ui as Record<string, unknown>).select = async () => {
+			selectCalls++;
+			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
+		};
+		const toolCall = h.handlers["tool_call"][0];
+		const a = toolCall({ toolName: "web_fetch", toolCallId: "reeval-wf-cap-a", input: { url: "https://cap.example.com/a" } }, ctx);
+		const b = toolCall({ toolName: "web_fetch", toolCallId: "reeval-wf-cap-b", input: { url: "https://cap.example.com/b" } }, ctx);
+		await waitFor(() => selectCalls === 1);
+		for (let i = 0; i < 33; i++) {
+			await h.commandHandlers.get("guard")!("reload", ctx);
+			await new Promise((r) => setTimeout(r, 0));
+		}
+		const resB = await b as { block?: boolean; reason?: string } | undefined;
+		assert.equal(resB?.block, true);
+		assert.match(resB?.reason ?? "", /approval expired after repeated policy changes/);
+		assert.equal(selectCalls, 1);
+		releaseA("Allow once");
+		const resA = await a as { block?: boolean; reason?: string } | undefined;
+		assert.equal(resA?.block, true);
+		const records = h.entries.filter((e) => e.customType === "guard-prompt-v2").map((e) => e.data as { toolCallId: string; outcome: string; reason: string });
+		const bRecords = records.filter((r) => r.toolCallId === "reeval-wf-cap-b");
+		assert.equal(bRecords.length, 1);
+		assert.equal(bRecords[0].outcome, "expired");
+		assert.match(bRecords[0].reason, /approval expired after repeated policy changes/);
+		await h.handlers.session_shutdown[0]({}, ctx);
+	});
+});
+
 // ── Runner ────────────────────────────────────────────────────────────────────
 
 let passed = 0;
