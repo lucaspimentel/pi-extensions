@@ -52,7 +52,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.7.0",
-    "@earendil-works/pi-tui": "^1.5.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "@types/html-to-text": "^9.0.4",
     "@types/node": "^26",
     "typescript": "^7.0.2"
@@ -61,7 +61,7 @@
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "^1.5.0",
     "@earendil-works/pi-coding-agent": "^1.7.0",
-    "@earendil-works/pi-tui": "^1.5.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "typebox": "*"
   }
 }
