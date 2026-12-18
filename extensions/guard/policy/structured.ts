@@ -126,7 +126,9 @@ export interface StructuredCall {
 	identity: string;
 	/** One-line, display-only description of the whole call. Never authorizes. */
 	summary: string;
-	/** Display-only hint: the summary already names the single effect's target. */
+	/** Display-only working directory for the call. Never authorizes. */
+	directory?: string;
+	/** Display-only hint: the summary names the effect targets. */
 	summaryCoversEffects?: boolean;
 	effects: readonly StructuredEffect[];
 }
@@ -151,6 +153,9 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 	if (typeof call.summary !== "string" || !call.summary.trim()) throw new Error("invalid structured call summary");
 	if (call.summaryCoversEffects !== undefined && typeof call.summaryCoversEffects !== "boolean") {
 		throw new Error("invalid structured call summaryCoversEffects");
+	}
+	if (call.directory !== undefined && (typeof call.directory !== "string" || !call.directory.trim())) {
+		throw new Error("invalid structured call directory");
 	}
 	const effects: StructuredEffect[] = call.effects.map((effect) => {
 		if (!effect || typeof effect !== "object" || typeof effect.subject !== "string" || !effect.subject) throw new Error("invalid structured effect");
@@ -179,6 +184,7 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 	return {
 		identity: call.identity,
 		summary: call.summary,
+		...(call.directory !== undefined ? { directory: call.directory } : {}),
 		...(call.summaryCoversEffects !== undefined ? { summaryCoversEffects: call.summaryCoversEffects } : {}),
 		effects,
 	};

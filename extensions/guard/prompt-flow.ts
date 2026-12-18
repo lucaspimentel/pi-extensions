@@ -16,12 +16,13 @@
  * result.
  */
 
+import { isAbsolute, relative, sep } from "node:path";
 import type { ConfigScope } from "./policy/config.ts";
 import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult, type SuggestedPatch } from "./policy/save.ts";
 import type { ToolRule } from "./policy/rules.ts";
 import type { Decision, HostShellExplanation } from "./policy/bash-eval.ts";
 import type { Profile } from "./policy/profiles.ts";
-import type { StructuredCall } from "./policy/structured.ts";
+import type { StructuredCall, StructuredEffect } from "./policy/structured.ts";
 import { displayPath } from "../shared/display-path.ts";
 import type { GuardPickerStep } from "./ask-components.ts";
 
@@ -269,34 +270,131 @@ export interface StructuredTitleInput {
 	cwd: string;
 }
 
+function isCleanDisplayText(text: string): boolean {
+	return sanitizeDisplayText(text) === text;
+}
+
 /**
  * `text` occurs in `summary` as a whole space-delimited run, so `/a` never
  * matches inside `/a.bak` and a path with spaces still matches.
  */
 function namesWhole(summary: string, text: string): boolean {
-	return ` ${summary} `.includes(` ${text} `);
+	return text.length > 0 && ` ${summary} `.includes(` ${text} `);
 }
 
-/**
- * The collapse test: one effect, the adapter says its summary names it, and
- * the summary really does. The checks run on raw strings before shortening and
- * sanitizing: the raw path or its shortened spelling (or a remote subject) must
- * appear as a whole space-delimited run. A wrong flag or absent summary text
- * only costs a row, never hides the effect.
- */
-function summaryNamesEffect(call: StructuredCall, cwd: string): boolean {
-	if (call.effects.length !== 1 || call.summaryCoversEffects !== true) return false;
-	const [effect] = call.effects;
-	const target = effect.kind === "remote-write" ? effect.subject : effect.path;
-	// A target the dialog cannot print verbatim gets its row: the summary would
-	// be the only description of an effect the user cannot compare text for.
-	if (sanitizeDisplayText(target) !== target) return false;
-	if (effect.kind === "remote-write") return namesWhole(call.summary, effect.subject);
-	if (effect.kind === "local-exec") {
-		if (sanitizeDisplayText(effect.subject) !== effect.subject) return false;
-		return namesWhole(call.summary, effect.subject) && (namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd)));
+function namesPath(summary: string, path: string, cwd: string): boolean {
+	return namesWhole(summary, path) || namesWhole(summary, displayPath(path, cwd));
+}
+
+function relativeInside(base: string, target: string): string | undefined {
+	const rel = relative(base, target);
+	if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel)) {
+		return undefined;
 	}
-	return namesWhole(call.summary, effect.path) || namesWhole(call.summary, displayPath(effect.path, cwd));
+	return rel;
+}
+
+function verifiedDirectory(call: StructuredCall): string | undefined {
+	if (call.directory === undefined || !isCleanDisplayText(call.directory)) return undefined;
+	return call.effects.some((effect) => effect.kind !== "remote-write" && effect.path === call.directory)
+		? call.directory
+		: undefined;
+}
+
+function localAnchor(call: StructuredCall, cwd: string, activeDirectory: string | undefined): string | undefined {
+	if (activeDirectory !== undefined) return activeDirectory;
+	const covered = new Set<string>();
+	for (const effect of call.effects) {
+		if (effect.kind === "remote-write") continue;
+		if (isCleanDisplayText(effect.path) && namesPath(call.summary, effect.path, cwd)) {
+			covered.add(effect.path);
+		}
+	}
+	return covered.size === 1 ? [...covered][0] : undefined;
+}
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesRemoteToken(summary: string, token: string): boolean {
+	if (!token) return false;
+	const re = new RegExp(`(?<![A-Za-z0-9_./#-])` + escapeRegExp(token) + `(?![A-Za-z0-9_./#-])`, "i");
+	return re.test(summary);
+}
+
+function remoteSubjectTokens(subject: string, activeDirectory: string | undefined): string[] | null {
+	const firstColon = subject.indexOf(":");
+	if (firstColon === -1) return null;
+	let rest = subject.slice(firstColon + 1);
+	if (activeDirectory !== undefined && rest.startsWith(`${activeDirectory}:`)) {
+		rest = rest.slice(activeDirectory.length + 1);
+	}
+	const rawSegments = rest.split(":").filter((segment) => segment.length > 0);
+	if (rawSegments.length === 0) return null;
+	const tokens: string[] = [];
+	for (const segment of rawSegments) {
+		if (segment.includes("->")) {
+			for (const part of segment.split("->")) {
+				if (part.length > 0) tokens.push(part);
+			}
+			continue;
+		}
+		const runMatch = /^(.+)#run-(\d+)$/.exec(segment);
+		if (runMatch) {
+			tokens.push(runMatch[1], `run ${runMatch[2]}`);
+			continue;
+		}
+		tokens.push(segment);
+	}
+	return tokens.length > 0 ? tokens : null;
+}
+
+function effectCovered(
+	effect: StructuredEffect,
+	call: StructuredCall,
+	cwd: string,
+	activeDirectory: string | undefined,
+	anchor: string | undefined,
+): boolean {
+	if (effect.kind === "remote-write") {
+		if (!isCleanDisplayText(effect.subject)) return false;
+		if (namesWhole(call.summary, effect.subject)) return true;
+		const tokens = remoteSubjectTokens(effect.subject, activeDirectory);
+		return tokens !== null && tokens.every((token) => matchesRemoteToken(call.summary, token));
+	}
+	if (effect.kind === "local-exec") {
+		if (!isCleanDisplayText(effect.subject) || !isCleanDisplayText(effect.path)) return false;
+		return namesWhole(call.summary, effect.subject)
+			&& (namesPath(call.summary, effect.path, cwd) || (activeDirectory !== undefined && effect.path === activeDirectory));
+	}
+	if (!isCleanDisplayText(effect.path)) return false;
+	if (namesPath(call.summary, effect.path, cwd)) return true;
+	if (activeDirectory !== undefined && effect.path === activeDirectory) return true;
+	if (anchor !== undefined) {
+		const rel = relativeInside(anchor, effect.path);
+		if (rel !== undefined && namesWhole(call.summary, rel)) return true;
+	}
+	return false;
+}
+
+function uncoveredEffects(
+	call: StructuredCall,
+	cwd: string,
+	activeDirectory: string | undefined,
+): readonly StructuredEffect[] {
+	if (call.summaryCoversEffects !== true) return call.effects;
+	if (!isCleanDisplayText(call.summary) || `  ${call.summary}`.length > COMMAND_TRUNCATE_BUDGET) return call.effects;
+	const anchor = localAnchor(call, cwd, activeDirectory);
+	return call.effects.filter((effect) => !effectCovered(effect, call, cwd, activeDirectory, anchor));
+}
+
+function formatEffectPath(effectPath: string, cwd: string, activeDirectory: string | undefined): string {
+	if (activeDirectory !== undefined) {
+		const rel = relativeInside(activeDirectory, effectPath);
+		if (rel !== undefined) return rel;
+	}
+	return displayPath(effectPath, cwd);
 }
 
 /** Generic default approval reasons omitted from the `Why:` footer. */
@@ -309,45 +407,42 @@ const GENERIC_APPROVAL_REASONS = new Set([
 ]);
 
 /**
- * The title lines before display formatting: a uniform `Allow <tool>?` header,
- * a structured body (`Command:`/`Directory:` for single `local-exec`, `Action:`
- * plus indented effect rows for all other structured calls), and a conditional
- * `Why:` footer omitted for generic default approval reasons. Paths are
- * shortened to the cwd or home prefix; subjects stay exact. The row cap counts
- * rendered rows, so a remote effect costs two, and the overflow line reports
- * how many effects are hidden.
+ * The title lines before display formatting: a uniform `Allow <tool>?` header
+ * with the indented `summary`, uncovered effect rows (when not verified as
+ * covered by `summary` / `Directory:`), and a grouped `Directory:` / `Why:`
+ * footer. Paths are shortened relative to `activeDirectory` or `cwd` / home;
+ * subjects stay exact. Every effect kind costs one row up to `STRUCTURED_ROW_CAP`.
  */
 function structuredTitleLines(input: StructuredTitleInput): string[] {
 	const { tool, headline, call, cwd } = input;
-	if (call.effects.length === 1 && call.effects[0].kind === "local-exec") {
-		const [effect] = call.effects;
-		const lines = [`Allow ${tool}?`, "", "Command:", `  ${effect.subject}`];
-		const dir = displayPath(effect.path, cwd);
-		if (dir !== ".") lines.push(`Directory: ${dir}`);
-		if (!GENERIC_APPROVAL_REASONS.has(headline)) lines.push("", `Why: ${headline}`);
-		return lines;
-	}
-	const lines = [`Allow ${tool}?`, "", "Action:", `  ${call.summary}`];
-	if (!summaryNamesEffect(call, cwd)) {
-		const width = call.effects.reduce((max, effect) => Math.max(max, effect.kind.length), 0);
-		let rows = 0;
-		let shown = 0;
-		for (const effect of call.effects) {
-			rows += effect.kind === "remote-write" ? 2 : 1;
-			if (rows > STRUCTURED_ROW_CAP) break;
-			shown++;
-			if (effect.kind === "remote-write") {
-				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label}`, `  ${" ".repeat(width)}  (${effect.subject})`);
-			} else if (effect.kind === "local-exec") {
-				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} (${effect.subject}) in ${displayPath(effect.path, cwd)}`);
-			} else {
-				lines.push(`  ${effect.kind.padEnd(width)}  ${effect.label} ${displayPath(effect.path, cwd)}`);
-			}
+	const activeDirectory = verifiedDirectory(call);
+	const lines = [`Allow ${tool}?`, `  ${call.summary}`];
+	const uncovered = uncoveredEffects(call, cwd, activeDirectory);
+	const shown = Math.min(uncovered.length, STRUCTURED_ROW_CAP);
+	for (let i = 0; i < shown; i++) {
+		const effect = uncovered[i];
+		if (effect.kind === "remote-write") {
+			lines.push(`  ${effect.label} (${effect.subject})`);
+		} else if (effect.kind === "local-exec") {
+			lines.push(`  ${effect.label} (${effect.subject}) in ${formatEffectPath(effect.path, cwd, activeDirectory)}`);
+		} else if (effect.kind === "local-write-destructive") {
+			lines.push(`  ${effect.label} ${formatEffectPath(effect.path, cwd, activeDirectory)} (destructive)`);
+		} else {
+			lines.push(`  ${effect.label} ${formatEffectPath(effect.path, cwd, activeDirectory)}`);
 		}
-		const hidden = call.effects.length - shown;
-		if (hidden > 0) lines.push(`  ... ${hidden} more effects`);
 	}
-	if (!GENERIC_APPROVAL_REASONS.has(headline)) lines.push("", `Why: ${headline}`);
+	if (uncovered.length > STRUCTURED_ROW_CAP) {
+		lines.push(`  ... ${uncovered.length - STRUCTURED_ROW_CAP} more effects`);
+	}
+	const footer: string[] = [];
+	if (activeDirectory !== undefined) {
+		const shownDir = displayPath(activeDirectory, cwd);
+		if (shownDir !== ".") footer.push(`Directory: ${shownDir}`);
+	}
+	if (!GENERIC_APPROVAL_REASONS.has(headline)) {
+		footer.push(`Why: ${headline}`);
+	}
+	if (footer.length > 0) lines.push("", ...footer);
 	return lines;
 }
 

@@ -349,12 +349,10 @@ function ghWriteSummary(n: NormalizedGhWrite): string {
 
 export function ghWriteAdapter(input: unknown, _cwd: string): StructuredCall {
 	const n = normalizeGhWrite(input);
-	// The summary never contains the normalized subject, so a remote effect
-	// always prints its subject on the continuation row: no save preview ever
-	// shows it.
 	return {
 		identity: JSON.stringify(n),
 		summary: ghWriteSummary(n),
+		summaryCoversEffects: true,
 		effects: [{ kind: "remote-write", subject: ghWriteSubject(n), label: GH_WRITE_LABELS[n.action] }],
 	};
 }

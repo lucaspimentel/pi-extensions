@@ -1,6 +1,6 @@
 /** Pure input normalization, argv construction, and Guard adapters for git_read and git_write. */
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
 import { displayPath } from "../shared/display-path.ts";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
@@ -31,8 +31,9 @@ export function gitReadAdapter(input: unknown, cwd: string): StructuredCall {
 	}
 	return {
 		identity: JSON.stringify({ subcommand, args, cwd: repoCwd }),
-		summary: `git ${subcommand} in ${displayPath(repoCwd, cwd)}`,
-		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
+		directory: repoCwd,
+		summary: `git ${subcommand}`,
+		summaryCoversEffects: true,
 		effects,
 	};
 }
@@ -557,8 +558,9 @@ export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 	}
 	return {
 		identity: JSON.stringify(n),
+		directory: c,
 		summary: gitWriteSummary(n, cwd),
-		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
+		...(n.action !== "worktree_add" ? { summaryCoversEffects: true } : {}),
 		effects,
 	};
 }
@@ -598,52 +600,54 @@ function countPaths(count: number): string {
 	return count === 1 ? "1 path" : `${count} paths`;
 }
 
+function singleWritePath(n: { cwd: string; paths: string[] }): string {
+	return relative(n.cwd, resolve(n.cwd, n.paths[0])) || ".";
+}
+
 /**
  * One display line for a git write. Never the commit or stash message and never
- * the argv: only the action, its refs and the repository, which is what the
- * approval is about.
+ * the argv: only the action and its refs, which is what the approval is about.
  */
 function gitWriteSummary(n: NormalizedGitWrite, cwd: string): string {
-	const r = displayPath(n.cwd, cwd);
 	switch (n.action) {
 		case "stage":
-			return n.all ? `stage all changes in ${r}` : `stage ${countPaths(n.paths.length)} in ${r}`;
+			return n.all ? "stage all changes" : `stage ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}`;
 		case "commit":
-			return n.amend ? `amend the last commit in ${r}` : `commit staged changes in ${r}`;
+			return n.amend ? "amend the last commit" : "commit staged changes";
 		case "push":
-			return `push ${n.ref} to ${n.remote} from ${r}${n.forceWithLease ? ", force with lease" : ""}${n.setUpstream ? ", set upstream" : ""}`;
+			return `push ${n.ref} to ${n.remote}${n.forceWithLease ? ", force with lease" : ""}${n.setUpstream ? ", set upstream" : ""}`;
 		case "fetch": {
 			let from = "fetch the default remote";
 			if (n.all) from = "fetch all remotes";
 			else if (n.remote !== undefined) from = `fetch ${n.remote}`;
-			return `${from} into ${r}${n.prune ? " with prune" : ""}`;
+			return `${from}${n.prune ? " with prune" : ""}`;
 		}
 		case "pull": {
 			let from = "pull the upstream";
 			if (n.remote !== undefined) from = n.branch !== undefined ? `pull ${n.remote} ${n.branch}` : `pull ${n.remote}`;
-			return `${from} into ${r}${n.rebase ? " (rebase)" : " (fast-forward only)"}`;
+			return `${from}${n.rebase ? " (rebase)" : " (fast-forward only)"}`;
 		}
 		case "rebase":
-			if (n.operation !== "start") return `${n.operation} the rebase in ${r}`;
-			return n.onto !== undefined ? `rebase onto ${n.onto} from ${n.upstream ?? "the upstream"} in ${r}` : `rebase onto ${n.upstream ?? "the upstream"} in ${r}`;
+			if (n.operation !== "start") return `${n.operation} the rebase`;
+			return n.onto !== undefined ? `rebase onto ${n.onto} from ${n.upstream ?? "the upstream"}` : `rebase onto ${n.upstream ?? "the upstream"}`;
 		case "stash":
-			if (n.operation !== "push") return `${n.operation} ${n.stashRef ?? "the latest stash"} in ${r}`;
-			return `stash changes in ${r}${n.includeUntracked ? " including untracked files" : ""}`;
+			if (n.operation !== "push") return `${n.operation} ${n.stashRef ?? "the latest stash"}`;
+			return `stash changes${n.includeUntracked ? " including untracked files" : ""}`;
 		case "restore":
-			return `restore ${countPaths(n.paths.length)} in ${r}${n.staged ? " (staged)" : ""}${n.source !== undefined ? ` from ${n.source}` : ""}`;
+			return `restore ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}${n.staged ? " (staged)" : ""}${n.source !== undefined ? ` from ${n.source}` : ""}`;
 		case "rm":
-			return `remove ${countPaths(n.paths.length)} from ${r}${n.cached ? " (index only)" : ""}${n.recursive ? " recursively" : ""}`;
+			return `remove ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}${n.cached ? " (index only)" : ""}${n.recursive ? " recursively" : ""}`;
 		case "switch":
 			return n.create
-				? `create and switch to ${n.branch}${n.startPoint !== undefined ? ` from ${n.startPoint}` : ""} in ${r}`
-				: `switch to ${n.branch} in ${r}`;
+				? `create and switch to ${n.branch}${n.startPoint !== undefined ? ` from ${n.startPoint}` : ""}`
+				: `switch to ${n.branch}`;
 		case "branch":
-			if (n.operation === "create") return `create branch ${n.branch}${n.startPoint !== undefined ? ` at ${n.startPoint}` : ""} in ${r}`;
-			if (n.operation === "delete") return `delete branch ${n.branch}${n.force ? " (force)" : ""} in ${r}`;
-			return `rename branch ${n.branch} to ${n.newName ?? "the new name"} in ${r}`;
+			if (n.operation === "create") return `create branch ${n.branch}${n.startPoint !== undefined ? ` at ${n.startPoint}` : ""}`;
+			if (n.operation === "delete") return `delete branch ${n.branch}${n.force ? " (force)" : ""}`;
+			return `rename branch ${n.branch} to ${n.newName ?? "the new name"}`;
 		case "worktree_add":
-			return `add worktree ${displayPath(n.path, cwd)}${n.branch !== undefined ? ` on new branch ${n.branch}` : ""}${n.commitish !== undefined ? ` at ${n.commitish}` : ""} from ${r}`;
+			return `add worktree ${displayPath(n.path, cwd)}${n.branch !== undefined ? ` on new branch ${n.branch}` : ""}${n.commitish !== undefined ? ` at ${n.commitish}` : ""}`;
 		case "worktree_remove":
-			return `remove worktree ${displayPath(n.path, cwd)}${n.force ? " (force)" : ""} from ${r}`;
+			return `remove worktree ${displayPath(n.path, cwd)}${n.force ? " (force)" : ""}`;
 	}
 }

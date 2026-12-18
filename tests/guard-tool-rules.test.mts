@@ -233,6 +233,9 @@ test("structured adapters reject malformed output and production enrolls exec, f
 		[{ identity: "x", effects: [effect] }, /summary/],
 		[{ identity: "x", summary: "   ", effects: [effect] }, /summary/],
 		[{ identity: "x", summary: "write a", summaryCoversEffects: "yes", effects: [effect] }, /summaryCoversEffects/],
+		[{ identity: "x", summary: "write a", directory: "", effects: [effect] }, /directory/],
+		[{ identity: "x", summary: "write a", directory: "   ", effects: [effect] }, /directory/],
+		[{ identity: "x", summary: "write a", directory: 123, effects: [effect] }, /directory/],
 		[{ identity: "x", summary: "write a", effects: [{ ...effect, label: "  " }] }, /label/],
 		[{ identity: "x", summary: "write a", effects: [{ kind: "local-write", path: "/work/a", subject: "write:a" }] }, /label/],
 		[{ identity: "x", summary: "write a", effects: [{ ...effect, path: " " }] }, /path or kind/],
@@ -251,7 +254,7 @@ test("execution identity ignores display text and follows the execution argument
 			{ kind: "local-write", path: "/work/b", subject: "move:destination:/work/b", label: "move to" },
 		],
 	};
-	const cosmetic: StructuredCall = { ...base, summary: "move things around", summaryCoversEffects: true, effects: base.effects.map((effect) => ({ ...effect, label: "renamed label" })) as any };
+	const cosmetic: StructuredCall = { ...base, directory: "/work/other", summary: "move things around", summaryCoversEffects: true, effects: base.effects.map((effect) => ({ ...effect, label: "renamed label" })) as any };
 	assert.equal(executionIdentity(base), executionIdentity(cosmetic));
 	const changedSubject: StructuredCall = { ...base, effects: [base.effects[0], { ...base.effects[1], subject: "move:destination:/work/c" }] as any };
 	const changedPath: StructuredCall = { ...base, effects: [base.effects[0], { ...base.effects[1], path: "/work/c" }] as any };
@@ -268,6 +271,7 @@ test("display fields are never read by authorization", () => {
 	Object.defineProperty(effect, "label", { get: boom, enumerable: true });
 	const call = { identity: "write", effects: [effect] } as any;
 	Object.defineProperty(call, "summary", { get: boom, enumerable: true });
+	Object.defineProperty(call, "directory", { get: boom, enumerable: true });
 	const withRules = mergeConfig({ allow: ["write(write:a)"] }, {}, "/work");
 	assert.doesNotThrow(() => executionIdentity(call));
 	assert.equal(decideStructuredCall("write", call, withRules, () => ({ action: "allow", reason: "safe" })).action, "allow");

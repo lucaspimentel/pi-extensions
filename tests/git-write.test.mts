@@ -13,6 +13,7 @@ import {
 } from "../extensions/git-read/adapters.ts";
 import { buildWriteEnv } from "../extensions/git-read/spawn.ts";
 import guard from "../extensions/guard/index.ts";
+import { structuredPromptTitle } from "../extensions/guard/prompt-flow.ts";
 
 async function gitHarness(fn: (h: {
 	cwd: string;
@@ -362,48 +363,75 @@ test("git adapters name each action for the approval dialog without leaking mess
 	const wt = resolve("/work/wt");
 	const dialog = (input: Record<string, unknown>) => {
 		const call = gitWriteAdapter(input, cwd);
-		return [call.summary, call.summaryCoversEffects === true];
+		return [call.summary, call.summaryCoversEffects === true, call.directory];
 	};
-	assert.deepEqual(dialog({ action: "stage", all: true }), ["stage all changes in .", true]);
-	assert.deepEqual(dialog({ action: "stage", paths: ["a.ts", "b.ts"] }), ["stage 2 paths in .", false]);
-	assert.deepEqual(dialog({ action: "commit", message: "secret message" }), ["commit staged changes in .", true]);
-	assert.deepEqual(dialog({ action: "commit", message: "secret message", amend: true }), ["amend the last commit in .", true]);
-	assert.deepEqual(dialog({ action: "push", remote: "origin", ref: "main" }), ["push main to origin from .", false]);
+	assert.deepEqual(dialog({ action: "stage", all: true }), ["stage all changes", true, cwd]);
+	assert.deepEqual(dialog({ action: "stage", paths: ["a.ts", "b.ts"] }), ["stage 2 paths", true, cwd]);
+	assert.deepEqual(dialog({ action: "stage", paths: ["a.ts"] }), ["stage a.ts", true, cwd]);
+	assert.deepEqual(dialog({ action: "commit", message: "secret message" }), ["commit staged changes", true, cwd]);
+	assert.deepEqual(dialog({ action: "commit", message: "secret message", amend: true }), ["amend the last commit", true, cwd]);
+	assert.deepEqual(dialog({ action: "push", remote: "origin", ref: "main" }), ["push main to origin", true, cwd]);
 	assert.deepEqual(
 		dialog({ action: "push", remote: "origin", ref: "main", forceWithLease: true, setUpstream: true }),
-		["push main to origin from ., force with lease, set upstream", false],
+		["push main to origin, force with lease, set upstream", true, cwd],
 	);
-	assert.deepEqual(dialog({ action: "fetch", remote: "origin", prune: true }), ["fetch origin into . with prune", true]);
-	assert.deepEqual(dialog({ action: "fetch", all: true }), ["fetch all remotes into .", true]);
-	assert.deepEqual(dialog({ action: "fetch" }), ["fetch the default remote into .", true]);
-	assert.deepEqual(dialog({ action: "pull", remote: "origin", branch: "main", rebase: true }), ["pull origin main into . (rebase)", true]);
-	assert.deepEqual(dialog({ action: "pull" }), ["pull the upstream into . (fast-forward only)", true]);
-	assert.deepEqual(dialog({ action: "rebase", upstream: "main" }), ["rebase onto main in .", true]);
-	assert.deepEqual(dialog({ action: "rebase", upstream: "main", onto: "base" }), ["rebase onto base from main in .", true]);
-	assert.deepEqual(dialog({ action: "rebase", operation: "continue" }), ["continue the rebase in .", true]);
-	assert.deepEqual(dialog({ action: "stash", operation: "push", includeUntracked: true }), ["stash changes in . including untracked files", true]);
-	assert.deepEqual(dialog({ action: "stash", operation: "pop", stashRef: "stash@{0}" }), ["pop stash@{0} in .", true]);
-	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], staged: true }), ["restore 1 path in . (staged)", false]);
-	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], source: "HEAD~1" }), ["restore 1 path in . from HEAD~1", false]);
-	assert.deepEqual(dialog({ action: "rm", paths: ["a.ts", "b.ts"], cached: true, recursive: true }), ["remove 2 paths from . (index only) recursively", false]);
-	assert.deepEqual(dialog({ action: "switch", branch: "feat" }), ["switch to feat in .", true]);
-	assert.deepEqual(dialog({ action: "switch", branch: "feat", create: true, startPoint: "main" }), ["create and switch to feat from main in .", true]);
-	assert.deepEqual(dialog({ action: "branch", operation: "create", branch: "feat", startPoint: "main" }), ["create branch feat at main in .", true]);
-	assert.deepEqual(dialog({ action: "branch", operation: "delete", branch: "old", force: true }), ["delete branch old (force) in .", true]);
-	assert.deepEqual(dialog({ action: "branch", operation: "rename", branch: "a", newName: "b" }), ["rename branch a to b in .", true]);
-	assert.deepEqual(dialog({ action: "worktree_add", path: "../wt", branch: "feat", commitish: "main" }), [`add worktree ${wt} on new branch feat at main from .`, false]);
-	assert.deepEqual(dialog({ action: "worktree_remove", path: "../wt", force: true }), [`remove worktree ${wt} (force) from .`, false]);
+	assert.deepEqual(dialog({ action: "fetch", remote: "origin", prune: true }), ["fetch origin with prune", true, cwd]);
+	assert.deepEqual(dialog({ action: "fetch", all: true }), ["fetch all remotes", true, cwd]);
+	assert.deepEqual(dialog({ action: "fetch" }), ["fetch the default remote", true, cwd]);
+	assert.deepEqual(dialog({ action: "pull", remote: "origin", branch: "main", rebase: true }), ["pull origin main (rebase)", true, cwd]);
+	assert.deepEqual(dialog({ action: "pull" }), ["pull the upstream (fast-forward only)", true, cwd]);
+	assert.deepEqual(dialog({ action: "rebase", upstream: "main" }), ["rebase onto main", true, cwd]);
+	assert.deepEqual(dialog({ action: "rebase", upstream: "main", onto: "base" }), ["rebase onto base from main", true, cwd]);
+	assert.deepEqual(dialog({ action: "rebase", operation: "continue" }), ["continue the rebase", true, cwd]);
+	assert.deepEqual(dialog({ action: "stash", operation: "push", includeUntracked: true }), ["stash changes including untracked files", true, cwd]);
+	assert.deepEqual(dialog({ action: "stash", operation: "pop", stashRef: "stash@{0}" }), ["pop stash@{0}", true, cwd]);
+	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], staged: true }), ["restore a.ts (staged)", true, cwd]);
+	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts"], source: "HEAD~1" }), ["restore a.ts from HEAD~1", true, cwd]);
+	assert.deepEqual(dialog({ action: "restore", paths: ["a.ts", "b.ts"], staged: true }), ["restore 2 paths (staged)", true, cwd]);
+	assert.deepEqual(dialog({ action: "rm", paths: ["a.ts"], cached: true }), ["remove a.ts (index only)", true, cwd]);
+	assert.deepEqual(dialog({ action: "rm", paths: ["a.ts", "b.ts"], cached: true, recursive: true }), ["remove 2 paths (index only) recursively", true, cwd]);
+	assert.deepEqual(dialog({ action: "switch", branch: "feat" }), ["switch to feat", true, cwd]);
+	assert.deepEqual(dialog({ action: "switch", branch: "feat", create: true, startPoint: "main" }), ["create and switch to feat from main", true, cwd]);
+	assert.deepEqual(dialog({ action: "branch", operation: "create", branch: "feat", startPoint: "main" }), ["create branch feat at main", true, cwd]);
+	assert.deepEqual(dialog({ action: "branch", operation: "delete", branch: "old", force: true }), ["delete branch old (force)", true, cwd]);
+	assert.deepEqual(dialog({ action: "branch", operation: "rename", branch: "a", newName: "b" }), ["rename branch a to b", true, cwd]);
+	assert.deepEqual(dialog({ action: "worktree_add", path: "../wt", branch: "feat", commitish: "main" }), [`add worktree ${wt} on new branch feat at main`, false, cwd]);
+	assert.deepEqual(dialog({ action: "worktree_remove", path: "../wt", force: true }), [`remove worktree ${wt} (force)`, true, cwd]);
 	// The message never reaches the dialog, in any action.
 	for (const input of [{ action: "commit", message: "leaked" }, { action: "stash", operation: "push", message: "leaked" }]) {
 		assert.doesNotMatch(gitWriteAdapter(input, cwd).summary, /leaked/);
 	}
-	// git_read names its subcommand and repository.
+	// git_read names its subcommand and sets directory.
 	const read = gitReadAdapter({ subcommand: "log", cwd: "sub" }, cwd);
-	assert.equal(read.summary, `git log in .${sep}sub`);
+	assert.equal(read.summary, "git log");
+	assert.equal(read.directory, join(cwd, "sub"));
 	assert.equal(read.summaryCoversEffects, true);
 	const global = gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd);
-	assert.equal(global.summaryCoversEffects, undefined, "two effects are never collapsed");
+	assert.equal(global.summaryCoversEffects, true);
+	assert.equal(global.directory, cwd);
 	assert.deepEqual(global.effects.map((effect) => effect.label), ["git config", "read global config"]);
+
+	// End-to-end structuredPromptTitle spot checks.
+	assert.equal(
+		structuredPromptTitle({ tool: "git_write", headline: "requires approval", call: gitWriteAdapter({ action: "stage", paths: ["a.ts"] }, cwd), cwd }),
+		"Allow git_write?\n  stage a.ts",
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "git_write", headline: "requires approval", call: gitWriteAdapter({ action: "stage", paths: ["a.ts", "b.ts"] }, cwd), cwd }),
+		"Allow git_write?\n  stage 2 paths\n  stage a.ts\n  stage b.ts",
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "git_write", headline: "requires approval", call: gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd), cwd }),
+		"Allow git_write?\n  push main to origin",
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "git_write", headline: "requires approval", call: gitWriteAdapter({ action: "worktree_add", path: "../wt", branch: "feat" }, cwd), cwd }),
+		`Allow git_write?\n  add worktree ${wt} on new branch feat\n  update repository . (destructive)\n  create worktree ${wt} (destructive)`,
+	);
+	assert.equal(
+		structuredPromptTitle({ tool: "git_read", headline: "requires approval", call: read, cwd }),
+		`Allow git_read?\n  git log\n\nDirectory: .${sep}sub`,
+	);
 });
 
 test("top-level allow rule git_write(commit:*) authorizes commit in default without allowing commit-amend", async () => {

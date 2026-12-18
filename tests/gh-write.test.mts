@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { PassThrough } from "node:stream";
 import guardExtension from "../extensions/guard/index.ts";
 import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
+import { structuredPromptTitle } from "../extensions/guard/prompt-flow.ts";
 import ghReadExtension from "../extensions/gh-read/index.ts";
 import {
 	ghWriteAdapter,
@@ -839,7 +840,32 @@ test("gh_write names each action for the approval dialog without leaking content
 	]) {
 		assert.doesNotMatch(ghWriteAdapter(input, "/work/repo").summary, /leaked/);
 	}
-	// A gh summary never carries the normalized subject, so the dialog always
-	// shows the effect row.
-	assert.equal(ghWriteAdapter({ ...base, action: "pr_comment", body: "x" }, "/work/repo").summaryCoversEffects, undefined);
+	assert.equal(ghWriteAdapter({ ...base, action: "pr_comment", body: "x" }, "/work/repo").summaryCoversEffects, true);
+
+	// Every gh_write action collapses cleanly in structuredPromptTitle, with and without account.
+	for (const input of [
+		{ ...base, action: "reply", comment_id: 456, body: "x" },
+		{ ...base, action: "resolve", thread_id: "PRRT_kwDO1234" },
+		{ ...base, action: "submit_review", event: "APPROVE" },
+		{ ...base, action: "pr_comment", body: "x" },
+		{ repo: "o/r", pr: 7, action: "pr_edit", title: "x" },
+		{ action: "pr_create", repo: "o/r", title: "x", head: "feat", base: "main" },
+		{ ...base, action: "pr_merge", merge_method: "squash" },
+		{ action: "run_rerun", repo: "o/r", run_id: "42" },
+		{ ...base, action: "pr_comment", body: "x", account: "lucas-pimentel_ddog" },
+	]) {
+		const call = ghWriteAdapter(input, "/work/repo");
+		const title = structuredPromptTitle({ tool: "gh_write", headline: "requires approval", call, cwd: "/work/repo" });
+		assert.equal(title, `Allow gh_write?\n  ${call.summary}`);
+	}
+
+	// Omitting the account from a spoofed summary prevents collapse.
+	const withAccount = ghWriteAdapter({ ...base, action: "pr_comment", body: "x", account: "lucas-pimentel_ddog" }, "/work/repo");
+	const spoofedTitle = structuredPromptTitle({
+		tool: "gh_write",
+		headline: "requires approval",
+		call: { ...withAccount, summary: "comment on DataDog/dd-trace-dotnet#123" },
+		cwd: "/work/repo",
+	});
+	assert.match(spoofedTitle, /\(pr_comment:datadog\/dd-trace-dotnet#123:lucas-pimentel_ddog\)/);
 });

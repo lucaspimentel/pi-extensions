@@ -498,11 +498,9 @@ test("the dialog shows a readable title and the record keeps it", async () => {
 		const lines = title.split("\n");
 		assert.deepEqual(lines, [
 			"Allow test_copy?",
-			"",
-			"Action:",
 			`  copy ${join(cwd, "a")} to ${join(cwd, "b")}`,
-			`  local-read               read .${sep}a`,
-			`  local-write-destructive  write .${sep}b`,
+			`  read .${sep}a`,
+			`  write .${sep}b (destructive)`,
 			"",
 			"Why: destructive write",
 		]);
@@ -573,7 +571,8 @@ test("a record is written for a deny and a headless refusal with the title that 
 test("nested codemode structured prompts show (from codemode script) in Why: even for generic decisions", async () => {
 	const execLikeAdapter = (input: any, cwd: string) => ({
 		identity: JSON.stringify(input),
-		summary: `run ${input.command} in .`,
+		directory: cwd,
+		summary: input.command,
 		summaryCoversEffects: true,
 		effects: [{ kind: "local-exec" as const, path: cwd, subject: input.command, label: "run" }],
 	});
@@ -586,8 +585,6 @@ test("nested codemode structured prompts show (from codemode script) in Why: eve
 		assert.equal(executed.length, 1);
 		assert.deepEqual(titles[0].split("\n"), [
 			"Allow exec?",
-			"",
-			"Command:",
 			"  node --test",
 			"",
 			"Why: exec requires approval (from codemode script)",

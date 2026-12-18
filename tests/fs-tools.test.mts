@@ -389,10 +389,10 @@ test("fs adapters name each action for the approval dialog", () => {
 	assert.deepEqual(fsManageAdapter({ action: "chmod", path: "a", mode: "755" }, cwd).effects[0].label, "chmod 0755");
 	assert.equal(chmodMode(0o1777), "1777");
 	assert.equal(chmodMode(0o5), "0005");
-	// Two-effect actions never claim their summary covers the effects.
-	assert.deepEqual(dialog(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd)), [`move .${sep}a to .${sep}b`, false]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd)), [`copy .${sep}a to .${sep}b recursively`, false]);
-	assert.deepEqual(dialog(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd)), [`link .${sep}b to .${sep}a`, false]);
+	// Two-effect actions also name their targets in the summary.
+	assert.deepEqual(dialog(fsManageAdapter({ action: "move", source: "a", destination: "b" }, cwd)), [`move .${sep}a to .${sep}b`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "copy", source: "a", destination: "b", recursive: true }, cwd)), [`copy .${sep}a to .${sep}b recursively`, true]);
+	assert.deepEqual(dialog(fsManageAdapter({ action: "ln", target: "a", link: "b" }, cwd)), [`link .${sep}b to .${sep}a`, true]);
 	// A path outside the cwd and home is printed absolute.
 	const outside = resolve("/elsewhere/x");
 	assert.equal(fsManageAdapter({ action: "remove", path: outside }, cwd).summary, `remove ${outside}`);

@@ -171,7 +171,7 @@ export function fsManageAdapter(input: unknown, cwd: string): StructuredCall {
 	return {
 		identity: JSON.stringify(normalized),
 		summary,
-		...(effects.length === 1 ? { summaryCoversEffects: true } : {}),
+		summaryCoversEffects: true,
 		effects,
 	};
 }

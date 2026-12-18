@@ -423,7 +423,8 @@ test("Guard STRUCTURED_ADAPTERS enforces readonly, work solo/sandbox, yolo, out-
 test("execAdapter produces local-exec effect with normalized subject and cwd", () => {
 	const repoCwd = resolve("/work/repo");
 	const call = execAdapter({ command: "cargo", args: ["test", "--workspace"] }, repoCwd);
-	assert.equal(call.summary, "run cargo test --workspace in .");
+	assert.equal(call.summary, "cargo test --workspace");
+	assert.equal(call.directory, repoCwd);
 	assert.equal(call.summaryCoversEffects, true);
 	assert.deepEqual(call.effects, [
 		{
