@@ -72,14 +72,15 @@ Model-callable tool registered by `extensions/guard/index.ts` (classified as `me
 
 ## Dialogs, grants, and burst coalescing
 
-- **1-keypress approval menu** (`prompt-flow.ts`, `ask-overlay.ts`, `ask-components.ts`):
+- **Approval menu** (`prompt-flow.ts`, `ask-overlay.ts`, `ask-components.ts`):
   - `Allow once`
   - `Allow all N queued` (shown when `DialogGate` holds multiple matching pending requests)
-  - `Allow for this session` (memory-only grant for structured tools, `exec`, `bash` steps, byte-exact expansion/heredoc/loop `bash` calls, and solo non-git directory writes)
-  - `Save allow (project)` / `Save allow (user)` (writes a clean rule to `.pi/guard.local.json` or `~/.pi/agent/guard.json` when rule-eligible)
-  - `Edit rule...` (optional text editor for custom globs or regexes)
+  - `Allow for this session` (memory-only grant for structured tools, `exec`, `bash` steps, byte-exact expansion/heredoc/loop `bash` calls, and solo non-git directory writes; rule-based grants open the rule editor directly and apply on valid submit)
+  - `Save allow (project)` / `Save allow (user)` (opens the rule editor directly and writes to `.pi/guard.local.json` or `~/.pi/agent/guard.json` on valid submit)
+  - `Save deny (project)` / `Save deny (user)` (opens the step picker when available and rule editor directly, writing the deny rule and collecting optional steering on valid submit)
   - `Deny (steer)` (optional steering instruction handed to `sendUserMessage(deliverAs: "steer")`)
-  - `remote-write` prompts omit persistent 1-click saves (`Allow once`, `Allow all N queued`, `Allow for this session`, and `Deny (steer)` only; persistent `remote-write` allow rules can be added to `guard.json`).
+  - Pressing Esc or submitting empty text in any rule/root editor or step picker returns to the top-level menu.
+  - `remote-write` prompts omit persistent saves (`Allow once`, `Allow all N queued`, `Allow for this session`, and `Deny (steer)` only; persistent `remote-write` allow rules can be added to `guard.json`).
   - Non-interactive contexts (`!ctx.hasUI`, subagent children) deny prompts immediately as `headless-deny`.
 - **`DialogGate` burst coalescing** (`dialogs.ts`): serializes all guard dialogs (`approval`, `read_grant`, `profile_picker`, `migrate_confirm`) without blocking independent tool execution. When pending entries share the same `(tool, normalized subjects, reason)`, `Allow all N queued` resolves those queued entries with `allow-once` after each entry revalidates its own policy/config state and writes one `guard-prompt-v2` record per call.
 - **Queued prompt re-evaluation** (`dialogs.ts`, `index.ts`): on policy transitions (saves, session grants, profile switches, `/guard reload`, config auto-reload), still-queued prompts that were never displayed reject internally with `DialogReevaluateError` and re-evaluate under the new policy (auto-allowing without a prompt, denying with the new reason, or opening a fresh dialog) up to `MAX_QUEUED_REEVALUATIONS` without writing `expired` prompt records; open dialogs, session replacement, shutdown, cwd change, and caller aborts still fail closed. On a re-evaluation pass, `request_read_access` returns a non-error "already covered" result only when current workspace or effective `readRoots` actually cover the path.

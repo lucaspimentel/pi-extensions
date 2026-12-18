@@ -175,14 +175,15 @@ Retain `executeStructured` (`extensions/guard/policy/structured.ts`) and the `gl
 
 Keep the hideable bottom overlay (`ask-overlay.ts`), `DialogGate` serialization (`dialogs.ts`), OSC 7501 `blockedKind: "permission"` + `herdr:blocked`, and optional steering on explicit denial.
 
-Simplify the action menu to direct 1-keypress choices:
+Simplify the action menu to direct choices, with rule-creating actions opening the editor directly and applying on valid submit (Esc or empty submission returns to the menu):
 1. `Allow once`
 2. `Allow all N queued` *(shown only when `DialogGate` holds N > 1 matching pending requests)*
 3. `Allow for this session` *(in-memory grant; available for structured tools, `exec`, `bash` steps, and byte-exact expansion/heredoc/loop `bash` calls)*
-4. `Save allow (project)` *(writes one clean rule to `.pi/guard.local.json`, when rule-eligible)*
-5. `Save allow (user)` *(writes one clean rule to `~/.pi/agent/guard.json`, when rule-eligible)*
-6. `Edit rule...` *(optional escape hatch into the text editor for custom globs/regexes)*
-7. `Deny (steer)`
+4. `Save allow (project)` *(opens rule editor and writes to `.pi/guard.local.json`, when rule-eligible)*
+5. `Save allow (user)` *(opens rule editor and writes to `~/.pi/agent/guard.json`, when rule-eligible)*
+6. `Save deny (project)` *(opens step picker/rule editor and writes deny rule to `.pi/guard.local.json`)*
+7. `Save deny (user)` *(opens step picker/rule editor and writes deny rule to `~/.pi/agent/guard.json`)*
+8. `Deny (steer)`
 
 - Remote-write prompts offer `Allow once`, `Allow all N queued` (when applicable), `Allow for this session` (scoped to exact tool + repo/target), and `Deny (steer)` — no 1-click persistent save (persistent `remote-write` allow rules can still be added manually to `guard.json`).
 - Non-interactive contexts (`!ctx.hasUI`, subagent children) deny prompts immediately as `headless-deny`.
@@ -295,7 +296,7 @@ Preserve the fail-closed synchronous bus handshake (`extensions/guard/policy/han
 ### Files to Keep and Simplify
 - `extensions/guard/index.ts` — `tool_call` enforcement for all tools (including Pi's built-in `bash` and `read`), `request_read_access`, `before_agent_start` state/guidelines, `/guard` commands.
 - `extensions/guard/dialogs.ts` — add burst coalescing to `DialogGate`.
-- `extensions/guard/ask-overlay.ts`, `ask-components.ts`, `prompt-flow.ts` — 1-keypress menu + optional `Edit rule...` stage, `blockedKind: "permission"` on fallbacks.
+- `extensions/guard/ask-overlay.ts`, `ask-components.ts`, `prompt-flow.ts` — flat approval menu + direct rule/root editor stages, `blockedKind: "permission"` on fallbacks.
 - `extensions/guard/filter.ts`, `prompt-record.ts`, `session-shell-rules.ts` (generalized to `session-grants.ts`).
 - `extensions/guard/policy/`: `profiles.ts` (3 profiles), `effects.ts` (new 6-effect classifier/decision table replacing `classes.ts` + `decision.ts` sprawl), `config.ts` (v2 schema + auto-reload), `migrate.ts` (v1 -> v2), `rules.ts`, `shellast.ts`, `bashtier.ts`, `structured.ts`, `paths.ts`, `protected.ts`, `names.ts`, `read-grants.ts`, `inheritance.ts`, `handshake.ts`, `mode-line.ts`.
 

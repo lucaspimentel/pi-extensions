@@ -345,8 +345,30 @@ test("Guard STRUCTURED_ADAPTERS enforces readonly, work solo/sandbox, yolo, out-
 		assert.equal(soloOk.content[0].text, "ok\n");
 
 		// 3. work (solo): save allow rule persists to project config and auto-allows subsequent calls
-		answers.push("Save allow (project)");
-		const savedRes = await tool.execute("tc-save", { command: "git", args: ["status"] }, undefined, undefined, ctx);
+		const prevMode = ctx.mode;
+		const prevCustom = ctx.ui.custom;
+		const prevSetWorkingVisible = ctx.ui.setWorkingVisible;
+		const prevOnTerminalInput = ctx.ui.onTerminalInput;
+		const fakeTui = { terminal: { columns: 120, rows: 40 }, requestRender() {}, hasOverlay: () => false };
+		const stages: any[] = [];
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push(component);
+		});
+		const savedPromise = tool.execute("tc-save", { command: "git", args: ["status"] }, undefined, undefined, ctx);
+		for (let i = 0; i < 200 && stages.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 2; i++) stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\r");
+		for (let i = 0; i < 200 && stages.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		stages[1].handleInput("\r");
+		const savedRes = await savedPromise;
+		ctx.mode = prevMode;
+		ctx.ui.custom = prevCustom;
+		ctx.ui.setWorkingVisible = prevSetWorkingVisible;
+		ctx.ui.onTerminalInput = prevOnTerminalInput;
 		assert.equal(savedRes.content[0].text, "ok\n");
 		const cfg = JSON.parse(readFileSync(projectConfigPath(cwd), "utf8"));
 		assert.ok(Array.isArray(cfg.allow) && cfg.allow.includes("exec(git status)"));

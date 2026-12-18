@@ -744,7 +744,7 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 					if (profile === "work") {
 						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 						assert.equal(unruled.details.outcome, "applied", profile);
-						assert.deepEqual(seenOptions, ["Allow once", "Allow for this session", "Deny (steer)"], profile);
+						assert.deepEqual(seenOptions, ["Allow once", "Deny (steer)"], profile);
 					} else if (profile === "yolo") {
 						const unruled = await ghWrite.execute("call-1b", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 						assert.equal(unruled.details.outcome, "applied", profile);
@@ -760,7 +760,7 @@ test("gh_write integrates with Guard remote-write policy across profiles and nev
 				};
 				const unruled = await ghWrite.execute("call-2", { action: "pr_comment", repo: "o/r", pr: 6, body: "hi" }, undefined, undefined, ctx);
 				assert.equal(unruled.details.outcome, "applied");
-				assert.deepEqual(otherOptions, ["Allow once", "Allow for this session", "Deny (steer)"]);
+				assert.deepEqual(otherOptions, ["Allow once", "Deny (steer)"]);
 
 				let askOptions: string[] = [];
 				ctx.ui.select = async (_title: string, options: string[]) => {

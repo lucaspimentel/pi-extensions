@@ -3,8 +3,7 @@
  * (design contract: docs/guard-design.md "Save, deny, and compound prompts").
  *
  * Everything here is UI only: stage sequencing, editor/validation loops,
- * previews, and steering collection over INJECTED stage functions and
- * validators. Prompt flows never write configuration, change policy, send
+ * and steering collection over INJECTED stage functions and validators. Prompt flows never write configuration, change policy, send
  * steering, execute tools, create approval epochs, or touch the runtime.
  * Callers (index.ts) own persistence, transitions, and the steering handoff,
  * and revalidate the returned outcomes at the final commit barrier.
@@ -21,7 +20,6 @@ import type { ConfigScope } from "./policy/config.ts";
 import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult, type SuggestedPatch } from "./policy/save.ts";
 import type { ToolRule } from "./policy/rules.ts";
 import type { Decision, HostShellExplanation } from "./policy/bash-eval.ts";
-import type { GuardCall } from "./policy/state.ts";
 import type { Profile } from "./policy/profiles.ts";
 import type { StructuredCall } from "./policy/structured.ts";
 import { displayPath } from "../shared/display-path.ts";
@@ -49,10 +47,10 @@ export type ExecutionFlowOutcome =
 	| { kind: "allow-once" }
 	| { kind: "allow-burst" }
 	| { kind: "deny-once"; explicit: boolean; steering: SteeringText }
-	| { kind: "save-allow"; scope: ConfigScope; planKind: "whole-call" | "per-step"; rules: string[]; selectedOccurrenceIds: readonly number[]; patch: SuggestedPatch; previewText: string }
-	| { kind: "session-allow"; planKind: "whole-call" | "per-step"; rules: string[]; selectedOccurrenceIds: readonly number[]; previewText: string }
+	| { kind: "save-allow"; scope: ConfigScope; planKind: "whole-call" | "per-step"; rules: string[]; selectedOccurrenceIds: readonly number[]; patch: SuggestedPatch }
+	| { kind: "session-allow"; planKind: "whole-call" | "per-step"; rules: string[]; selectedOccurrenceIds: readonly number[] }
 	| { kind: "session-allow-exact" }
-	| { kind: "save-deny"; scope: ConfigScope; rules: string[]; patch: SuggestedPatch; steering: SteeringText; previewText: string }
+	| { kind: "save-deny"; scope: ConfigScope; rules: string[]; patch: SuggestedPatch; steering: SteeringText }
 	| { kind: "switch-profile"; profile: Profile };
 
 /** The approval-dialog label for coalescing queued identical prompts. */
@@ -69,7 +67,7 @@ export type ReadFlowOutcome =
 	| { kind: "allow-once" }
 	| { kind: "allow-burst" }
 	| { kind: "grant-session" }
-	| { kind: "save-root"; scope: ConfigScope; root: string; previewText: string }
+	| { kind: "save-root"; scope: ConfigScope; root: string }
 	| { kind: "deny"; steering: SteeringText }
 	| { kind: "no-grant" };
 
@@ -79,10 +77,10 @@ export type DestinationFor = (scope: ConfigScope) => string;
 /** Editor/validation loop result: either validated rules or an ordinary cancellation. */
 type EditorLoopResult<T = undefined> = { kind: "ok"; rules: string[]; text: string; parsed: T } | { kind: "cancelled" };
 
-const ALLOW_EDITOR_CONSEQUENCE = "cancelling or empty submission approves the current call once without saving";
-const SESSION_EDITOR_CONSEQUENCE = "cancelling or empty submission approves the current call once without granting";
-const DENY_EDITOR_CONSEQUENCE = "cancelling or empty submission denies the current call once without saving";
-const ROOT_EDITOR_CONSEQUENCE = "cancelling or empty submission grants nothing";
+const ALLOW_EDITOR_CONSEQUENCE = "Submitting saves and applies immediately; esc or empty returns to the menu.";
+const SESSION_EDITOR_CONSEQUENCE = "Submitting grants for this session and applies immediately; esc or empty returns to the menu.";
+const DENY_EDITOR_CONSEQUENCE = "Submitting saves the deny rule and denies this call; esc or empty returns to the menu.";
+const ROOT_EDITOR_CONSEQUENCE = "Submitting saves the read root immediately; esc or empty returns to the menu.";
 
 /**
  * The non-blocking advisory line for a rule set, or undefined when every rule
@@ -369,20 +367,6 @@ export function structuredPromptDisplay(input: StructuredTitleInput): string {
 	return structuredTitleLines(input).map((line) => truncateCommand(line)).join("\n");
 }
 
-/**
- * The save confirmation for a structured call: the rule strings an answer would
- * persist, one per line, capped like the effect rows so the dialog stays
- * inside its row budget. The hidden rules are still saved and recorded.
- */
-export function structuredSavePreview(heading: string, rules: readonly string[], note?: string): string {
-	const lines = [heading, "These rules match each effect independently, including in future calls with other effects."];
-	for (const rule of rules.slice(0, STRUCTURED_ROW_CAP)) lines.push(`  ${rule}`);
-	const hidden = rules.length - STRUCTURED_ROW_CAP;
-	if (hidden > 0) lines.push(`  ... ${hidden} more rules`);
-	if (note) lines.push(note);
-	return lines.map(displayLine).join("\n");
-}
-
 /** Step action icon: allow ✓, deny ✗, ask/classify ? (matches the old breakdown icons). */
 function actionIcon(action: string): string {
 	if (action === "allow") return "✓";
@@ -520,38 +504,6 @@ async function editorSaveLoop<T = undefined>(
 	}
 }
 
-/**
- * One preview round-trip: Confirm, Edit (re-run the editor loop), or the
- * third action, which cancels. That action is labelled "Cancel save" by
- * default; a caller whose destination is not a config write (the session
- * grant path) passes its own label through `cancelActionLabel`.
- */
-async function previewLoop<T = undefined>(
-	io: PromptFlowIO,
-	signal: AbortSignal,
-	options: {
-		runEditor: () => Promise<EditorLoopResult<T>>;
-		buildPreview: (rules: string[]) => string;
-		/** Display label for the cancelling action; defaults to "Cancel save". */
-		cancelActionLabel?: string;
-	},
-): Promise<{ kind: "confirm"; rules: string[]; parsed: T; previewText: string } | { kind: "cancelled" }> {
-	const cancelLabel = options.cancelActionLabel ?? "Cancel save";
-	let loop = await options.runEditor();
-	while (loop.kind === "ok") {
-		const previewText = options.buildPreview(loop.rules);
-		const answer = await io.select(previewText, ["Confirm", "Edit", cancelLabel], signal);
-		if (answer === "Confirm") return { kind: "confirm", rules: loop.rules, parsed: loop.parsed, previewText };
-		if (answer === "Edit") {
-			loop = await options.runEditor();
-			continue;
-		}
-		// The cancelling action or a cancelled preview dialog: an ordinary cancellation.
-		return { kind: "cancelled" };
-	}
-	return { kind: "cancelled" };
-}
-
 /** Dependencies of runExecutionPrompt beyond the IO surface. */
 export interface ExecutionPromptDeps {
 	io: PromptFlowIO;
@@ -605,30 +557,17 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 	const sessionLabel = deps.sessionScopeLabel ?? "this workspace";
 	const switchRungs = deps.switchProfileRungs ?? [];
 	const queuedCount = deps.queuedCount ?? 0;
-	const canEdit = editorAvailable && (Boolean(deps.allowPlan) || deps.denySaveSupported);
-
-	const defaultAllowSelection = (): { rules: string[]; selectedOccurrenceIds: readonly number[] } => {
-		const plan = deps.allowPlan!;
-		if (plan.kind === "whole-call") {
-			return { rules: [...plan.rules], selectedOccurrenceIds: [] };
-		}
-		const prompting = (deps.explanation?.steps ?? []).filter((step) => step.decision.action !== "allow");
-		const selected = prompting.length > 0
-			? prompting.map((step) => step.occurrenceId)
-			: plan.perStep.map((entry) => entry.occurrenceId);
-		const rules = plan.perStep
-			.filter((entry) => selected.includes(entry.occurrenceId))
-			.map((entry) => entry.rule);
-		return { rules, selectedOccurrenceIds: selected };
-	};
+	const canSessionAllow = Boolean(deps.sessionAllowSupported) && (!deps.allowPlan || editorAvailable);
+	const canSaveAllow = Boolean(deps.allowPlan) && editorAvailable;
+	const canSaveDeny = deps.denySaveSupported && editorAvailable;
 
 	for (;;) {
 		const options = [
 			"Allow once",
 			...(queuedCount > 0 ? [allowAllQueuedLabel(queuedCount)] : []),
-			...(deps.sessionAllowSupported ? ["Allow for this session"] : []),
-			...(deps.allowPlan ? deps.scopes.map((scope) => `Save allow (${scope})`) : []),
-			...(canEdit ? ["Edit rule..."] : []),
+			...(canSessionAllow ? ["Allow for this session"] : []),
+			...(canSaveAllow ? deps.scopes.map((scope) => `Save allow (${scope})`) : []),
+			...(canSaveDeny ? deps.scopes.map((scope) => `Save deny (${scope})`) : []),
 			"Deny (steer)",
 			...switchRungs.map(switchProfileLabel),
 		];
@@ -646,207 +585,125 @@ export async function runExecutionPrompt(deps: ExecutionPromptDeps): Promise<Exe
 		const rung = switchRungs.find((candidate) => answer === switchProfileLabel(candidate));
 		if (rung !== undefined) return { kind: "switch-profile", profile: rung };
 
-		if (answer === "Allow for this session") {
-			if (!deps.sessionAllowSupported) throw new Error("guard: session allow was not offered");
-			if (!deps.allowPlan) return { kind: "session-allow-exact" };
-			const { rules, selectedOccurrenceIds } = defaultAllowSelection();
-			return {
-				kind: "session-allow",
-				planKind: deps.allowPlan.kind,
-				rules,
-				selectedOccurrenceIds,
-				previewText: "",
-			};
+		if (answer === "Allow for this session" && !deps.allowPlan) {
+			if (!canSessionAllow) throw new Error("guard: session allow was not offered");
+			return { kind: "session-allow-exact" };
 		}
 
-		if (answer.startsWith("Save allow (") && answer.endsWith(")")) {
-			const scope = answer.slice("Save allow (".length, -1) as ConfigScope;
-			if (!deps.allowPlan || !deps.scopes.includes(scope)) {
-				throw new Error(`guard: unexpected approval answer: ${answer}`);
-			}
-			const { rules, selectedOccurrenceIds } = defaultAllowSelection();
-			return {
-				kind: "save-allow",
-				scope,
-				planKind: deps.allowPlan.kind,
-				rules,
-				selectedOccurrenceIds,
-				patch: { allow: rules },
-				previewText: "",
-			};
-		}
-
-		if (answer === "Edit rule...") {
-			if (!canEdit) throw new Error("guard: the editor stage is unavailable; rule editing must not be offered");
-			const editOptions = [
-				...(deps.allowPlan && deps.sessionAllowSupported ? ["Allow for this session"] : []),
-				...(deps.allowPlan ? deps.scopes.map((scope) => `Save allow (${scope})`) : []),
-				...(deps.denySaveSupported ? deps.scopes.map((scope) => `Save deny (${scope})`) : []),
-				"Back",
-			];
-			const editAnswer = await io.select(title, editOptions, signal);
-			if (editAnswer === undefined || editAnswer === "Back") continue;
-
-			if (editAnswer === "Allow for this session" || (editAnswer.startsWith("Save allow (") && editAnswer.endsWith(")"))) {
-				const session = editAnswer === "Allow for this session";
-				if (!deps.allowPlan) throw new Error("guard: no validated allow plan; allow saving must not be offered");
-				if (session && !deps.sessionAllowSupported) throw new Error("guard: session allow was not offered");
-				const scope = session ? undefined : editAnswer.slice("Save allow (".length, -1) as ConfigScope;
-				if (!session && !deps.scopes.includes(scope!)) throw new Error(`guard: unexpected approval answer: ${editAnswer}`);
-				const target = session ? "this session" : scope!;
-				const plan = deps.allowPlan;
-				const prompting = (deps.explanation?.steps ?? []).filter((step) => step.decision.action !== "allow");
-				let selected: readonly number[] = [];
-				if (plan.kind === "per-step") {
-					if (io.picker && prompting.length > 1) {
-						const pickerSteps: GuardPickerStep[] = (deps.explanation?.steps ?? []).map((step) => ({
-							occurrenceId: step.occurrenceId,
-							label: step.display,
-							detail: `${step.decision.action} (${step.decision.reason})`,
-							selectable: step.decision.action !== "allow",
-						}));
-						const picked = await io.picker(
-							`Select the steps to allow (${target})\n${commandBlock.label}\n  ${commandBlock.text}\nEach selected step gets an allow rule that also authorizes matching commands outside this sequence; deselect steps to narrow the ${session ? "grant" : "save"}`,
-							pickerSteps,
-							signal,
-							{ preselectedOccurrenceIds: prompting.map((step) => step.occurrenceId), requireSelection: false },
-						);
-						if (picked === undefined) continue;
-						const selectable = new Set(prompting.map((step) => step.occurrenceId));
-						const filtered = [...new Set(picked)].filter((id) => selectable.has(id));
-						if (filtered.length === 0) continue;
-						selected = filtered;
-					} else {
-						selected = prompting.map((step) => step.occurrenceId);
-					}
-				}
-				const prefill = plan.kind === "per-step"
-					? plan.perStep.filter((entry) => selected.includes(entry.occurrenceId)).map((entry) => entry.rule).join("\n")
-					: plan.rules.join("\n");
-				const stepById = new Map((deps.explanation?.steps ?? []).map((step) => [step.occurrenceId, step]));
-				const allowReferences: string[] = plan.kind === "per-step"
-					? selected.map((id) => stepById.get(id)?.allowSubject).filter((value): value is string => value !== undefined)
-					: [deps.command];
-				const noteFor = (text: string): string | undefined => notExactNoteFor(text, allowReferences);
-				const baseTitle = `Edit the allow rules to ${session ? "grant" : "save"} (${target})\n${commandBlock.label}\n  ${commandBlock.text}\nWhy: ${deps.decision.reason}`;
-				const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
-					title: baseTitle,
-					consequence: session ? SESSION_EDITOR_CONSEQUENCE : ALLOW_EDITOR_CONSEQUENCE,
-					prefill,
-					noteFor,
-					parse: deps.parseRules,
-					validate: plan.kind === "per-step"
-						? (rules) => deps.validateAllowSave(rules, selected)
-						: (rules) => deps.validateRules("allow", rules),
-				});
-				const coversPrompting = plan.kind === "per-step" && prompting.length > 0
-					&& prompting.every((step) => selected.includes(step.occurrenceId));
-				const buildPreview = (rules: string[]): string => {
-					const note = notExactNoteFor(rules.join("\n"), allowReferences);
-					const lines = [
-						session ? "Confirm allow for this session?" : `Confirm allow save (${scope})?`,
-						session ? "Rules to grant:" : "Rules to save:",
-						...rules,
-						...(note ? [note] : []),
-						session ? "Destination: this session only (memory; nothing is written to the config)" : `Destination: ${deps.destination(scope!)}`,
-					];
-					if (session) lines.push(`Lifetime: this session only; the rules apply in ${sessionLabel} and its subdirectories, and are discarded when the session ends`);
-					if (plan.kind === "per-step") {
-						lines.push("Effect: each rule permits its matching step independently, including outside this sequence; together they allow the selected steps");
-						if (coversPrompting) lines.push(session ? "The call executes without a further prompt after this grant" : "The call executes without a further prompt after this save");
-						else lines.push(session ? "The call still prompts for the unselected steps; a fresh approval dialog follows the grant" : "The call still prompts for the unselected steps; a fresh approval dialog follows the commit");
-					} else {
-						lines.push("Effect: the rule permits the exact current command");
-					}
-					lines.push(session ? "Cancelling here approves the current call once without granting" : "Cancelling here approves the current call once without saving");
-					return lines.join("\n");
-				};
-				const preview = await previewLoop(io, signal, {
-					runEditor,
-					buildPreview,
-					cancelActionLabel: session ? "Cancel grant" : undefined,
-				});
-				if (preview.kind === "cancelled") return { kind: "allow-once" };
-				if (session) return {
-					kind: "session-allow",
-					planKind: plan.kind,
-					rules: preview.rules,
-					selectedOccurrenceIds: plan.kind === "per-step" ? selected : [],
-					previewText: preview.previewText,
-				};
-				return {
-					kind: "save-allow",
-					scope: scope!,
-					planKind: plan.kind,
-					rules: preview.rules,
-					selectedOccurrenceIds: plan.kind === "per-step" ? selected : [],
-					patch: { allow: preview.rules },
-					previewText: preview.previewText,
-				};
-			}
-
-			if (editAnswer.startsWith("Save deny (") && editAnswer.endsWith(")")) {
-				const scope = editAnswer.slice("Save deny (".length, -1) as ConfigScope;
-				if (!deps.denySaveSupported || !deps.scopes.includes(scope)) {
-					throw new Error(`guard: unexpected approval answer: ${editAnswer}`);
-				}
-				let prefill = "";
-				let denyReferences: string[] = [deps.command];
-				if (deps.explanation?.breakdown.available && deps.explanation.steps.length > 0 && io.picker) {
-					const pickerSteps: GuardPickerStep[] = deps.explanation.steps.map((step) => ({
+		if (answer === "Allow for this session" || (answer.startsWith("Save allow (") && answer.endsWith(")"))) {
+			const session = answer === "Allow for this session";
+			if (!deps.allowPlan || !editorAvailable) throw new Error("guard: allow saving is unavailable");
+			if (session && !deps.sessionAllowSupported) throw new Error("guard: session allow was not offered");
+			const scope = session ? undefined : answer.slice("Save allow (".length, -1) as ConfigScope;
+			if (!session && !deps.scopes.includes(scope!)) throw new Error(`guard: unexpected approval answer: ${answer}`);
+			const target = session ? "this session" : scope!;
+			const plan = deps.allowPlan;
+			const prompting = (deps.explanation?.steps ?? []).filter((step) => step.decision.action !== "allow");
+			let selected: readonly number[] = [];
+			if (plan.kind === "per-step") {
+				if (io.picker && prompting.length > 1) {
+					const pickerSteps: GuardPickerStep[] = (deps.explanation?.steps ?? []).map((step) => ({
 						occurrenceId: step.occurrenceId,
 						label: step.display,
 						detail: `${step.decision.action} (${step.decision.reason})`,
+						selectable: step.decision.action !== "allow",
 					}));
-					const selected = await io.picker(
-						`Select the steps to deny (${scope})\n${commandBlock.label}\n  ${commandBlock.text}\nMatching a selected step denies the whole call; the rules also deny matching commands outside this sequence`,
+					const picked = await io.picker(
+						`Select the steps to allow (${target})\n${commandBlock.label}\n  ${commandBlock.text}\nEach selected step gets an allow rule that also authorizes matching commands outside this sequence; deselect steps to narrow the ${session ? "grant" : "save"}`,
 						pickerSteps,
 						signal,
+						{ preselectedOccurrenceIds: prompting.map((step) => step.occurrenceId), requireSelection: false },
 					);
-					if (selected === undefined) {
-						return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`) };
-					}
-					prefill = deps.denyRulesFor(selected).join("\n");
-					denyReferences = deps.explanation.steps
-						.filter((step) => selected.includes(step.occurrenceId))
-						.map((step) => step.subject ?? step.rawSubject);
+					if (picked === undefined) continue;
+					const selectable = new Set(prompting.map((step) => step.occurrenceId));
+					const filtered = [...new Set(picked)].filter((id) => selectable.has(id));
+					if (filtered.length === 0) continue;
+					selected = filtered;
+				} else {
+					selected = prompting.map((step) => step.occurrenceId);
 				}
-				const noteFor = (text: string): string | undefined => notExactNoteFor(text, denyReferences);
-				const baseTitle = `Edit the deny rules to save (${scope})\n${commandBlock.label}\n  ${commandBlock.text}\nWhy: ${deps.decision.reason}`;
-				const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
-					title: baseTitle,
-					consequence: DENY_EDITOR_CONSEQUENCE,
-					prefill,
-					noteFor,
-					parse: deps.parseRules,
-					validate: (rules) => deps.validateRules("deny", rules),
-				});
-				const buildPreview = (rules: string[]): string => {
-					const note = notExactNoteFor(rules.join("\n"), denyReferences);
-					return [
-						`Confirm deny save (${scope})?`,
-						"Rules to save:",
-						...rules,
-						...(note ? [note] : []),
-						`Destination: ${deps.destination(scope)}`,
-						"Effect: each rule denies matching commands independently, including outside this sequence; the current call is denied",
-						"Cancelling here denies the current call once without saving",
-					].join("\n");
-				};
-				const preview = await previewLoop(io, signal, { runEditor, buildPreview });
-				if (preview.kind === "cancelled") {
-					return { kind: "deny-once", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`) };
-				}
-				return {
-					kind: "save-deny",
-					scope,
-					rules: preview.rules,
-					patch: { deny: preview.rules },
-					steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`),
-					previewText: preview.previewText,
-				};
 			}
-			throw new Error(`guard: unexpected approval answer: ${editAnswer}`);
+			const prefill = plan.kind === "per-step"
+				? plan.perStep.filter((entry) => selected.includes(entry.occurrenceId)).map((entry) => entry.rule).join("\n")
+				: plan.rules.join("\n");
+			const stepById = new Map((deps.explanation?.steps ?? []).map((step) => [step.occurrenceId, step]));
+			const allowReferences: string[] = plan.kind === "per-step"
+				? selected.map((id) => stepById.get(id)?.allowSubject).filter((value): value is string => value !== undefined)
+				: [deps.command];
+			const noteFor = (text: string): string | undefined => notExactNoteFor(text, allowReferences);
+			const destLine = session
+				? `Destination: this session only (memory; ${displayLine(sessionLabel)})`
+				: `Destination: ${displayLine(deps.destination(scope!))}`;
+			const baseTitle = `Edit the allow rules to ${session ? "grant" : "save"} (${target})\n${destLine}\n${commandBlock.label}\n  ${commandBlock.text}`;
+			const result = await editorSaveLoop(io, signal, {
+				title: baseTitle,
+				consequence: session ? SESSION_EDITOR_CONSEQUENCE : ALLOW_EDITOR_CONSEQUENCE,
+				prefill,
+				noteFor,
+				parse: deps.parseRules,
+				validate: plan.kind === "per-step"
+					? (rules) => deps.validateAllowSave(rules, selected)
+					: (rules) => deps.validateRules("allow", rules),
+			});
+			if (result.kind === "cancelled") continue;
+			if (session) return {
+				kind: "session-allow",
+				planKind: plan.kind,
+				rules: result.rules,
+				selectedOccurrenceIds: plan.kind === "per-step" ? selected : [],
+			};
+			return {
+				kind: "save-allow",
+				scope: scope!,
+				planKind: plan.kind,
+				rules: result.rules,
+				selectedOccurrenceIds: plan.kind === "per-step" ? selected : [],
+				patch: { allow: result.rules },
+			};
+		}
+
+		if (answer.startsWith("Save deny (") && answer.endsWith(")")) {
+			const scope = answer.slice("Save deny (".length, -1) as ConfigScope;
+			if (!canSaveDeny || !deps.scopes.includes(scope)) {
+				throw new Error(`guard: unexpected approval answer: ${answer}`);
+			}
+			let prefill = "";
+			let denyReferences: string[] = [deps.command];
+			if (deps.explanation?.breakdown.available && deps.explanation.steps.length > 0 && io.picker) {
+				const pickerSteps: GuardPickerStep[] = deps.explanation.steps.map((step) => ({
+					occurrenceId: step.occurrenceId,
+					label: step.display,
+					detail: `${step.decision.action} (${step.decision.reason})`,
+				}));
+				const selected = await io.picker(
+					`Select the steps to deny (${scope})\n${commandBlock.label}\n  ${commandBlock.text}\nMatching a selected step denies the whole call; the rules also deny matching commands outside this sequence`,
+					pickerSteps,
+					signal,
+				);
+				if (selected === undefined || selected.length === 0) continue;
+				prefill = deps.denyRulesFor(selected).join("\n");
+				denyReferences = deps.explanation.steps
+					.filter((step) => selected.includes(step.occurrenceId))
+					.map((step) => step.subject ?? step.rawSubject);
+			}
+			const noteFor = (text: string): string | undefined => notExactNoteFor(text, denyReferences);
+			const baseTitle = `Edit the deny rules to save (${scope})\nDestination: ${displayLine(deps.destination(scope))}\n${commandBlock.label}\n  ${commandBlock.text}`;
+			const result = await editorSaveLoop(io, signal, {
+				title: baseTitle,
+				consequence: DENY_EDITOR_CONSEQUENCE,
+				prefill,
+				noteFor,
+				parse: deps.parseRules,
+				validate: (rules) => deps.validateRules("deny", rules),
+			});
+			if (result.kind === "cancelled") continue;
+			return {
+				kind: "save-deny",
+				scope,
+				rules: result.rules,
+				patch: { deny: result.rules },
+				steering: await collectSteering(io, signal, `denied: ${deps.command || deps.toolName}`),
+			};
 		}
 		throw new Error(`guard: unexpected approval answer: ${answer}`);
 	}
@@ -903,50 +760,45 @@ export async function runReadGrantPrompt(deps: ReadGrantPromptDeps): Promise<Rea
 		...(suggestedRoot && editorAvailable ? deps.scopes.map((scope) => `Save for ${scope}`) : []),
 		"Deny",
 	];
-	const answer = await io.select(title, options, signal);
-	// Initial selector cancellation grants nothing (and skips steering).
-	if (answer === undefined) return { kind: "no-grant" };
-	if (deps.allowOnce && answer === "Allow once") return { kind: "allow-once" };
-	if (showBurst && answer === allowAllQueuedLabel(queuedCount)) return { kind: "allow-burst" };
-	if (suggestedRoot && answer === "Grant for session") return { kind: "grant-session" };
-	if (answer === "Deny") {
-		return { kind: "deny", steering: await collectSteering(io, signal, `read request denied: ${deps.requestPath}`) };
-	}
-	if (suggestedRoot && answer.startsWith("Save for ")) {
-		const scope = answer.slice("Save for ".length) as ConfigScope;
-		const baseTitle = `Edit the read root to save (${scope})\nRequest path: ${deps.requestPath}\nOne plain directory path`;
-		if (!io.editor) throw new Error("guard: the editor stage is unavailable; root saves must not be offered");
-		let current = suggestedRoot;
-		for (;;) {
-			const submitted = await io.editor(`${baseTitle}\n${ROOT_EDITOR_CONSEQUENCE}`, current, signal);
-			// Cancellation or an empty root submission grants nothing.
-			if (submitted === undefined || submitted.trim() === "") return { kind: "no-grant" };
-			const parsed = deps.parseReadRoot(submitted);
-			if (!parsed.ok) {
-				io.notify(`guard: ${parsed.error}`, "warning");
-				current = submitted;
-				continue;
-			}
-			const validation = deps.validateRoot(parsed.root);
-			if (!validation.ok) {
-				io.notify(`guard: ${validation.error}`, "warning");
-				current = submitted;
-				continue;
-			}
-			const previewText = [
-				`Confirm read-root save (${scope})?`,
-				`Root: ${parsed.root}`,
-				`Destination: ${deps.destination(scope)}`,
-				"Effect: read-only access to everything under this root; nothing is re-run after the save",
-				"Cancelling here grants nothing",
-			].join("\n");
-			const answer2 = await io.select(previewText, ["Confirm", "Edit", "Cancel save"], signal);
-			if (answer2 === "Confirm") return { kind: "save-root", scope, root: parsed.root, previewText };
-			if (answer2 === "Edit") continue;
-			return { kind: "no-grant" };
+	for (;;) {
+		const answer = await io.select(title, options, signal);
+		// Initial selector cancellation grants nothing (and skips steering).
+		if (answer === undefined) return { kind: "no-grant" };
+		if (deps.allowOnce && answer === "Allow once") return { kind: "allow-once" };
+		if (showBurst && answer === allowAllQueuedLabel(queuedCount)) return { kind: "allow-burst" };
+		if (suggestedRoot && answer === "Grant for session") return { kind: "grant-session" };
+		if (answer === "Deny") {
+			return { kind: "deny", steering: await collectSteering(io, signal, `read request denied: ${deps.requestPath}`) };
 		}
+		if (suggestedRoot && answer.startsWith("Save for ")) {
+			const scope = answer.slice("Save for ".length) as ConfigScope;
+			if (!editorAvailable || !deps.scopes.includes(scope)) {
+				throw new Error(`guard: unexpected read-grant answer: ${answer}`);
+			}
+			const baseTitle = `Edit the read root to save (${scope})\nDestination: ${displayLine(deps.destination(scope))}\nRequest path: ${displayLine(deps.requestPath)}\nOne plain directory path`;
+			let current = suggestedRoot;
+			for (;;) {
+				const submitted = await io.editor!(`${baseTitle}\n${ROOT_EDITOR_CONSEQUENCE}`, current, signal);
+				// Cancellation or an empty root submission returns to the top-level menu.
+				if (submitted === undefined || submitted.trim() === "") break;
+				const parsed = deps.parseReadRoot(submitted);
+				if (!parsed.ok) {
+					io.notify(`guard: ${parsed.error}`, "warning");
+					current = submitted;
+					continue;
+				}
+				const validation = deps.validateRoot(parsed.root);
+				if (!validation.ok) {
+					io.notify(`guard: ${validation.error}`, "warning");
+					current = submitted;
+					continue;
+				}
+				return { kind: "save-root", scope, root: parsed.root };
+			}
+			continue;
+		}
+		throw new Error(`guard: unexpected read-grant answer: ${answer}`);
 	}
-	throw new Error(`guard: unexpected read-grant answer: ${answer}`);
 }
 
 /** Outcome of the write/edit approval flow. The caller performs the steering handoff and optional session grant. */
@@ -1031,7 +883,6 @@ export interface StructuredPromptDeps {
 	canSaveAllow: boolean;
 	canSaveDeny: boolean;
 	defaultRules: readonly string[];
-	defaultParsed: readonly ToolRule[];
 	references: readonly string[];
 	destination: DestinationFor;
 	parseRules(text: string): StructuredParseResult;
@@ -1053,70 +904,58 @@ function notExactStructuredNoteFor(text: string, references: readonly string[]):
 export async function runStructuredPrompt(deps: StructuredPromptDeps): Promise<StructuredFlowOutcome> {
 	const { io, signal } = deps;
 	const queuedCount = deps.queuedCount ?? 0;
+	const editorAvailable = typeof io.editor === "function";
 	const canPersist = !deps.isRemoteWrite;
-	const canSaveAllow = canPersist && deps.canSaveAllow;
-	const canSaveDeny = canPersist && deps.canSaveDeny;
-	const canEdit = typeof io.editor === "function" && (canSaveAllow || canSaveDeny);
+	const canSessionAllow = Boolean(deps.canSessionAllow) && editorAvailable;
+	const canSaveAllow = canPersist && deps.canSaveAllow && editorAvailable;
+	const canSaveDeny = canPersist && deps.canSaveDeny && editorAvailable;
 	for (;;) {
 		const options = [
 			"Allow once",
 			...(queuedCount > 0 ? [allowAllQueuedLabel(queuedCount)] : []),
-			...(deps.canSessionAllow ? ["Allow for this session"] : []),
+			...(canSessionAllow ? ["Allow for this session"] : []),
 			...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []),
-			...(canEdit ? ["Edit rule..."] : []),
+			...(canSaveDeny ? ["Save deny (project)", "Save deny (user)"] : []),
 			"Deny (steer)",
 		];
 		const choice = await io.select(deps.title, options, signal);
 		if (choice === undefined) return { kind: "deny", explicit: false };
 		if (choice === "Allow once") return { kind: "allow-once" };
 		if (queuedCount > 0 && choice === allowAllQueuedLabel(queuedCount)) return { kind: "allow-burst" };
-		if (choice === "Allow for this session") {
-			if (!deps.canSessionAllow) throw new Error(`guard: unexpected structured approval answer: ${choice}`);
-			return { kind: "session-allow", rules: [...deps.defaultRules], parsed: [...deps.defaultParsed] };
-		}
 		if (choice === "Deny (steer)") {
 			return { kind: "deny", explicit: true, steering: await collectSteering(io, signal, `denied: ${deps.tool} ${deps.summary}`) };
 		}
-		if (choice === "Save allow (project)" || choice === "Save allow (user)") {
-			if (!canSaveAllow) throw new Error(`guard: unexpected structured approval answer: ${choice}`);
-			const scope: ConfigScope = choice.endsWith("(project)") ? "project" : "user";
-			return { kind: "save", intent: "allow", scope, rules: [...deps.defaultRules], parsed: [...deps.defaultParsed] };
-		}
-		if (choice === "Edit rule...") {
-			if (!canEdit) throw new Error("guard: rule editing is unavailable");
-			const editOptions = [
-				...(canSaveAllow ? ["Save allow (project)", "Save allow (user)"] : []),
-				...(canSaveDeny ? ["Save deny (project)", "Save deny (user)"] : []),
-				"Back",
-			];
-			const editChoice = await io.select(deps.title, editOptions, signal);
-			if (editChoice === undefined || editChoice === "Back") continue;
-			if (!editChoice.startsWith("Save ")) throw new Error(`guard: unexpected structured approval answer: ${editChoice}`);
-			const intent = editChoice.startsWith("Save allow") ? "allow" : "deny";
-			const scope: ConfigScope = editChoice.endsWith("(project)") ? "project" : "user";
-			const heading = `${editChoice} to ${deps.destination(scope)}`;
+		const isSession = choice === "Allow for this session";
+		const isSaveAllow = choice === "Save allow (project)" || choice === "Save allow (user)";
+		const isSaveDeny = choice === "Save deny (project)" || choice === "Save deny (user)";
+		if (isSession || isSaveAllow || isSaveDeny) {
+			if (isSession && !canSessionAllow) throw new Error(`guard: unexpected structured approval answer: ${choice}`);
+			if (isSaveAllow && !canSaveAllow) throw new Error(`guard: unexpected structured approval answer: ${choice}`);
+			if (isSaveDeny && !canSaveDeny) throw new Error(`guard: unexpected structured approval answer: ${choice}`);
+			const intent: "allow" | "deny" = isSaveDeny ? "deny" : "allow";
+			const scope: ConfigScope | undefined = isSession ? undefined : choice.endsWith("(project)") ? "project" : "user";
+			const destLine = isSession
+				? "Destination: this session only (memory; not written to config)"
+				: `Destination: ${displayLine(deps.destination(scope!))}`;
+			const editorHeading = isSession
+				? "Edit the allow rules to grant (this session)"
+				: `Edit the ${intent} rules to save (${scope})`;
+			const editorTitle = `${editorHeading}\n${destLine}\n${displayLine(deps.summary)}\nOne rule per line for ${deps.tool} (exact unless * or ? is used, e.g. ${deps.tool}(action:*))`;
+			const consequence = isSession
+				? SESSION_EDITOR_CONSEQUENCE
+				: intent === "allow" ? ALLOW_EDITOR_CONSEQUENCE : DENY_EDITOR_CONSEQUENCE;
 			const noteFor = (text: string): string | undefined => notExactStructuredNoteFor(text, deps.references);
-			let currentText = deps.defaultRules.join("\n");
-			const editorTitle = `Edit the ${intent} rules to save (${scope})\n${displayLine(deps.summary)}\nOne rule per line for ${deps.tool} (exact unless * or ? is used, e.g. ${deps.tool}(action:*))`;
-			const runEditor = async (): Promise<EditorLoopResult<ToolRule[]>> => {
-				const result = await editorSaveLoop(io, signal, {
-					title: editorTitle,
-					consequence: "cancelling or empty submission denies the current call without saving",
-					prefill: currentText,
-					noteFor,
-					parse: deps.parseRules,
-					validate: (_rules, parsed) => deps.validateRules(intent, parsed),
-				});
-				if (result.kind === "ok") currentText = result.text;
-				return result;
-			};
-			const preview = await previewLoop(io, signal, {
-				runEditor,
-				buildPreview: (rules) => structuredSavePreview(heading, rules, noteFor(rules.join("\n"))),
-				cancelActionLabel: "Cancel",
+			const result = await editorSaveLoop(io, signal, {
+				title: editorTitle,
+				consequence,
+				prefill: deps.defaultRules.join("\n"),
+				noteFor,
+				parse: deps.parseRules,
+				validate: (_rules, parsed) => deps.validateRules(intent, parsed),
 			});
-			if (preview.kind === "cancelled") return { kind: "deny", explicit: false };
-			return { kind: "save", intent, scope, rules: preview.rules, parsed: preview.parsed };
+			if (result.kind === "cancelled") continue;
+			if (isSession) return { kind: "session-allow", rules: result.rules, parsed: result.parsed };
+			return { kind: "save", intent, scope: scope!, rules: result.rules, parsed: result.parsed };
 		}
 		throw new Error(`guard: unexpected structured approval answer: ${choice}`);
 	}
@@ -1127,7 +966,7 @@ export type RemoteRuleFlowOutcome =
 	| { kind: "allow-burst" }
 	| { kind: "session-allow"; rules: string[] }
 	| { kind: "deny-once"; explicit: boolean; steering: SteeringText }
-	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[]; steering: SteeringText; previewText: string };
+	| { kind: "save"; intent: "allow" | "deny"; scope: ConfigScope; rules: string[]; steering: SteeringText };
 
 export interface RemoteRulePromptDeps {
 	io: PromptFlowIO;
@@ -1176,95 +1015,66 @@ export async function runRemoteRulePrompt(deps: RemoteRulePromptDeps): Promise<R
 	const title = remoteRulePromptTitle(deps);
 	const queuedCount = deps.queuedCount ?? 0;
 	const canPersist = !deps.isRemoteWrite;
-	const canSaveAllow = canPersist && deps.canSaveAllow && Boolean(deps.allowPrefill);
-	const canSaveDeny = canPersist && deps.canSaveDeny;
-	const canEdit = editorAvailable && (canSaveAllow || canSaveDeny);
-	const denyOnce = async (): Promise<RemoteRuleFlowOutcome> => ({
-		kind: "deny-once",
-		explicit: true,
-		steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`),
-	});
-	const buildPreview = (intent: "allow" | "deny", scope: ConfigScope, rules: string[]): string => [
-		`Confirm ${intent} save (${scope})?`,
-		"Rules to save:",
-		...rules.map((rule) => displayLine(rule)),
-		`Destination: ${deps.destination(scope)}`,
-		intent === "allow"
-			? "Effect: matching calls run without prompting in work"
-			: "Effect: matching calls are denied in every profile",
-		intent === "allow"
-			? "Cancelling here approves the current call once without saving"
-			: "Cancelling here denies the current call once without saving",
-	].join("\n");
+	const canSessionAllow = Boolean(deps.canSessionAllow && deps.allowPrefill) && editorAvailable;
+	const canSaveAllow = canPersist && deps.canSaveAllow && Boolean(deps.allowPrefill) && editorAvailable;
+	const canSaveDeny = canPersist && deps.canSaveDeny && editorAvailable;
 
 	for (;;) {
 		const options = [
 			"Allow once",
 			...(queuedCount > 0 ? [allowAllQueuedLabel(queuedCount)] : []),
-			...(deps.canSessionAllow && deps.allowPrefill ? ["Allow for this session"] : []),
+			...(canSessionAllow ? ["Allow for this session"] : []),
 			...(canSaveAllow ? deps.scopes.map((scope) => `Save allow (${scope})`) : []),
-			...(canEdit ? ["Edit rule..."] : []),
+			...(canSaveDeny ? deps.scopes.map((scope) => `Save deny (${scope})`) : []),
 			"Deny (steer)",
 		];
 		const answer = await io.select(title, options, signal);
 		if (answer === undefined) return { kind: "deny-once", explicit: false, steering: undefined };
 		if (answer === "Allow once") return { kind: "allow-once" };
 		if (queuedCount > 0 && answer === allowAllQueuedLabel(queuedCount)) return { kind: "allow-burst" };
-		if (answer === "Allow for this session") {
-			if (!deps.canSessionAllow || !deps.allowPrefill) throw new Error(`guard: unexpected approval answer: ${answer}`);
-			return { kind: "session-allow", rules: [deps.allowPrefill] };
+		if (answer === "Deny (steer)") {
+			return {
+				kind: "deny-once",
+				explicit: true,
+				steering: await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`),
+			};
 		}
-		if (answer === "Deny (steer)") return denyOnce();
-		if (answer.startsWith("Save allow (") && answer.endsWith(")")) {
-			const scope = answer.slice("Save allow (".length, -1) as ConfigScope;
-			if (!canSaveAllow || !deps.scopes.includes(scope)) throw new Error(`guard: unexpected approval answer: ${answer}`);
-			const prefill = deps.allowPrefill!;
-			const validation = deps.validateRules("allow", [prefill]);
-			if (!validation.ok) {
-				io.notify(`guard: ${validation.error}`, "warning");
-				return { kind: "allow-once" };
-			}
-			return { kind: "save", intent: "allow", scope, rules: [prefill], steering: undefined, previewText: buildPreview("allow", scope, [prefill]) };
-		}
-		if (answer === "Edit rule...") {
-			if (!canEdit) throw new Error("guard: rule editing is unavailable");
-			const editOptions = [
-				...(canSaveAllow ? deps.scopes.map((scope) => `Save allow (${scope})`) : []),
-				...(canSaveDeny ? deps.scopes.map((scope) => `Save deny (${scope})`) : []),
-				"Back",
-			];
-			const editAnswer = await io.select(title, editOptions, signal);
-			if (editAnswer === undefined || editAnswer === "Back") continue;
-			if (!(editAnswer.startsWith("Save allow (") || editAnswer.startsWith("Save deny (")) || !editAnswer.endsWith(")")) {
-				throw new Error(`guard: unexpected approval answer: ${editAnswer}`);
-			}
-			const intent: "allow" | "deny" = editAnswer.startsWith("Save allow") ? "allow" : "deny";
-			const scope = (intent === "allow" ? editAnswer.slice("Save allow (".length, -1) : editAnswer.slice("Save deny (".length, -1)) as ConfigScope;
-			if (!deps.scopes.includes(scope) || (intent === "allow" ? !canSaveAllow : !canSaveDeny)) {
-				throw new Error(`guard: unexpected approval answer: ${editAnswer}`);
+		const isSession = answer === "Allow for this session";
+		const isSaveAllow = answer.startsWith("Save allow (") && answer.endsWith(")");
+		const isSaveDeny = answer.startsWith("Save deny (") && answer.endsWith(")");
+		if (isSession || isSaveAllow || isSaveDeny) {
+			if (isSession && !canSessionAllow) throw new Error(`guard: unexpected approval answer: ${answer}`);
+			const intent: "allow" | "deny" = isSaveDeny ? "deny" : "allow";
+			const scope = isSession
+				? undefined
+				: (intent === "allow" ? answer.slice("Save allow (".length, -1) : answer.slice("Save deny (".length, -1)) as ConfigScope;
+			if (!isSession && (!deps.scopes.includes(scope!) || (intent === "allow" ? !canSaveAllow : !canSaveDeny))) {
+				throw new Error(`guard: unexpected approval answer: ${answer}`);
 			}
 			const prefill = intent === "allow" ? deps.allowPrefill! : deps.denyPrefill;
-			const fallbackOutcome = (): Promise<RemoteRuleFlowOutcome> =>
-				intent === "allow" ? Promise.resolve({ kind: "allow-once" }) : denyOnce();
-			const baseTitle = displayLine(`Edit the ${intent} rules to save (${scope})`)
-				+ `\n${displayLine(deps.targetLabel)}: ${displayLine(deps.targetValue)}\n`
-				+ displayLine(`Why: ${deps.decision.reason}`);
-			const runEditor = (): Promise<EditorLoopResult> => editorSaveLoop(io, signal, {
+			const destLine = isSession
+				? "Destination: this session only (memory; not written to config)"
+				: `Destination: ${displayLine(deps.destination(scope!))}`;
+			const editorHeading = isSession
+				? "Edit the allow rules to grant (this session)"
+				: `Edit the ${intent} rules to save (${scope})`;
+			const baseTitle = `${displayLine(editorHeading)}\n${destLine}\n${displayLine(deps.targetLabel)}: ${displayLine(deps.targetValue)}`;
+			const consequence = isSession
+				? SESSION_EDITOR_CONSEQUENCE
+				: intent === "allow" ? ALLOW_EDITOR_CONSEQUENCE : DENY_EDITOR_CONSEQUENCE;
+			const result = await editorSaveLoop(io, signal, {
 				title: baseTitle,
-				consequence: intent === "allow" ? ALLOW_EDITOR_CONSEQUENCE : DENY_EDITOR_CONSEQUENCE,
+				consequence,
 				prefill,
 				parse: deps.parseRules,
 				validate: (rules) => deps.validateRules(intent, rules),
 			});
-			const preview = await previewLoop(io, signal, {
-				runEditor,
-				buildPreview: (rules) => buildPreview(intent, scope, rules),
-			});
-			if (preview.kind === "cancelled") return fallbackOutcome();
+			if (result.kind === "cancelled") continue;
+			if (isSession) return { kind: "session-allow", rules: result.rules };
 			const steering = intent === "deny"
 				? await collectSteering(io, signal, `denied: ${deps.toolLabel} ${deps.targetValue}`)
 				: undefined;
-			return { kind: "save", intent, scope, rules: preview.rules, steering, previewText: preview.previewText };
+			return { kind: "save", intent, scope: scope!, rules: result.rules, steering };
 		}
 		throw new Error(`guard: unexpected approval answer: ${answer}`);
 	}

@@ -988,23 +988,17 @@ test("a successful save completes and the queued matching call re-evaluates unde
 		const other = execBash(h, "touch guard-dialogs-probe", ctx);
 		void other.catch(() => {});
 		await tick();
-		owned.pressDown(); owned.pressDown(); owned.pressDown(); owned.pressDown(); // highlight "Edit rule..."
+		owned.pressDown(); owned.pressDown(); // highlight "Save allow (project)" (after "Allow once", "Allow for this session")
 		owned.pressEnter();
 		await owned.waitForOverlays(2);
-		owned.pressDown(); // "Save allow (project)" (after "Allow for this session")
-		owned.pressEnter();
-		await owned.waitForOverlays(3);
-		owned.pressEnter(); // submit the prefilled exact-rule bundle unchanged
-		await owned.waitForOverlays(4);
-		const preview = owned.overlays[3].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
-		assert.match(preview, /Confirm allow save \(project\)/, "the separate preview opened");
-		assert.match(preview, /Destination: .*guard\.local\.json/, "the preview names the exact destination");
-		owned.pressEnter(); // Confirm is the first preview action
+		const editor = owned.overlays[1].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
+		assert.match(editor, /Destination: .*guard\.local\.json/, "the editor names the exact destination");
+		owned.pressEnter(); // submit the prefilled exact-rule bundle unchanged -> applies immediately
 		const result = await saving;
 		assert.equal(result.structuredContent.exit_code, 0, "the saving call executes; its own transition did not cancel it");
 		const otherResult = await other;
 		assert.equal(otherResult.structuredContent.exit_code, 0, "the queued matching call re-evaluates and executes under the saved rule");
-		assert.equal(owned.overlays.length, 4, "no second prompt mounted for the queued call");
+		assert.equal(owned.overlays.length, 2, "no second prompt mounted for the queued call");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
 		assert.equal(saved.allow?.length, 1, "the exact rule was saved once");
 	});
@@ -1593,18 +1587,11 @@ test("an explicit ask rule offers deny saves but never allow saves", async () =>
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
 		const menu = owned.renderLast();
-		assert.match(menu, /Edit rule\.\.\./, "explicit ask permits rule editing for deny saves");
+		assert.match(menu, /Save deny \(project\)/, "explicit ask permits deny saves at top level");
+		assert.match(menu, /Save deny \(user\)/);
+		assert.doesNotMatch(menu, /Edit rule\.\.\./, "Edit rule... submenu is removed");
 		assert.doesNotMatch(menu, /Save allow/, "explicit ask never offers allow saves");
 		assert.doesNotMatch(menu, /Allow for this session/, "explicit ask never offers a session grant either");
-		owned.pressDown(); // "Edit rule..."
-		owned.pressEnter();
-		await owned.waitForOverlays(2);
-		const editMenu = owned.renderLast();
-		assert.match(editMenu, /Save deny \(project\)/, "explicit ask permits deny saves");
-		assert.match(editMenu, /Save deny \(user\)/);
-		assert.doesNotMatch(editMenu, /Save allow/, "explicit ask never offers allow saves in edit menu");
-		owned.pressEsc();
-		await owned.waitForOverlays(3);
 		owned.pressEsc();
 		await assert.rejects(pending, /denied/, "selector cancellation denies");
 		assert.equal(h.steering.length, 0, "selector cancellation skips steering");
@@ -1626,17 +1613,10 @@ test("a compound allow bundle saves per-step rules and runs the original command
 		assert.match(menu, /Breakdown:/, "the reliable breakdown is rendered");
 		assert.match(menu, /\[✓\] echo one/, "the tier-allowed step is shown");
 		assert.match(menu, / » \[\?\] touch compound-marker/, "the prompting step is shown");
-		for (let i = 0; i < 4; i++) owned.pressDown(); // "Edit rule..."
+		owned.pressDown(); owned.pressDown(); // "Save allow (project)" (after "Allow once", "Allow for this session")
 		owned.pressEnter();
 		await owned.waitForOverlays(2);
-		owned.pressDown(); // "Save allow (project)" (after "Allow for this session")
-		owned.pressEnter();
-		await owned.waitForOverlays(3);
-		owned.pressEnter(); // submit the prefilled bundle unchanged
-		await owned.waitForOverlays(4);
-		const preview = owned.renderLast();
-		assert.match(preview, /each rule permits its matching step independently/, "the independent-grant effect is explicit");
-		owned.pressEnter(); // Confirm
+		owned.pressEnter(); // submit the prefilled bundle unchanged -> applies immediately
 		const result = await pending;
 		assert.equal(result.structuredContent.exit_code, 0, "the original compound command ran unchanged");
 		const saved = JSON.parse(fs.readFileSync(projectConfigPath(cwd), "utf8")) as { allow?: string[] };
@@ -1662,25 +1642,19 @@ test("a saved deny commits the rule, then delivers steering once", async () => {
 		const pending = execBash(h, "curl https://guard-deny.example", ctx);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
-		for (let i = 0; i < 4; i++) owned.pressDown(); // "Edit rule..."
-		owned.pressEnter();
-		await owned.waitForOverlays(2);
-		for (let i = 0; i < 4; i++) owned.pressDown(); // "Save deny (user)"
+		for (let i = 0; i < 5; i++) owned.pressDown(); // "Save deny (user)" (Allow once, Allow for this session, Save allow project/user, Save deny project, Save deny user)
 		owned.pressEnter();
 		// The step picker opens with nothing preselected, even for one step.
-		await owned.waitForOverlays(3);
+		await owned.waitForOverlays(2);
 		const picker = owned.renderLast();
 		assert.match(picker, /Select the steps to deny/, "the picker opened");
 		assert.match(picker, /\u25cb curl https/, "nothing is preselected");
 		owned.pressSpace(); // select the step
 		owned.pressEnter(); // continue
-		await owned.waitForOverlays(4);
+		await owned.waitForOverlays(3);
 		const editor = owned.renderLast();
 		assert.match(editor, /bash\(\/\^curl https/, "the exact deny rule is prefilled");
-		owned.pressEnter(); // submit unchanged
-		await owned.waitForOverlays(5);
-		assert.match(owned.renderLast(), /Confirm deny save \(user\)/, "the separate preview opened");
-		owned.pressEnter(); // Confirm
+		owned.pressEnter(); // submit unchanged -> applies immediately + steering
 		await assert.rejects(pending, /denied/, "the call is denied after the committed save");
 		assert.equal(h.steering.length, 1, "the steering instruction was delivered after the commit");
 		assert.equal(h.steering[0].deliverAs, "steer");
@@ -1707,7 +1681,8 @@ test("aborting the owner while steering is open cancels the denial interaction a
 		const pending = execBash(h, "echo asked", ctx, controller.signal);
 		void pending.catch(() => {});
 		await owned.waitForOverlays(1);
-		owned.pressDown(); // "Edit rule..."
+		owned.pressDown(); // "Save deny (project)"
+		owned.pressDown(); // "Save deny (user)"
 		owned.pressDown(); // "Deny (steer)"
 		owned.pressEnter();
 		await assert.rejects(pending, /abort|cancel/, "the aborted owner never falls back to a denial token");

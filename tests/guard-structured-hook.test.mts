@@ -14,6 +14,8 @@ import { ALL_PROFILES } from "../extensions/guard/policy/profiles.ts";
 
 initTheme("dark", false);
 
+const fakeTui = { terminal: { columns: 120, rows: 40 }, requestRender() {}, hasOverlay: () => false };
+
 const configModule = new URL("../extensions/guard/policy/config.ts", import.meta.url).href;
 
 function lockHolder(home: string, cwd: string) {
@@ -158,12 +160,23 @@ test("config changes during approval refuse the call", async () => {
 
 test("concurrent configuration edit cancels a reviewed save", async () => {
 	await harness(async ({ call, ctx, cwd }) => {
-		ctx.ui.select = async () => {
-			mkdirSync(join(cwd, ".pi"), { recursive: true });
-			writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ marker: "concurrent" }));
-			return "Save allow (project)";
-		};
-		assert.equal((await call({ source: join(cwd, "a"), destination: join(cwd, "b") })).block, true);
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		const stages: any[] = [];
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push(component);
+		});
+		const blockedPromise = call({ source: join(cwd, "a"), destination: join(cwd, "b") });
+		for (let i = 0; i < 200 && stages.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 2; i++) stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\r");
+		for (let i = 0; i < 200 && stages.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "guard.local.json"), JSON.stringify({ marker: "concurrent" }));
+		stages[1].handleInput("\r");
+		assert.equal((await blockedPromise).block, true);
 		assert.deepEqual(JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8")), { marker: "concurrent" });
 	});
 });
@@ -172,15 +185,26 @@ test("an interprocess revocation after the final comparison refuses a structured
 	await harness(async ({ call, ctx, cwd, home, executed, commands }) => {
 		await commands.get("guard")("profile allow-edits", ctx);
 		let holder: ReturnType<typeof lockHolder> | undefined;
-		ctx.ui.select = async () => {
-			holder = lockHolder(home, cwd);
-			await Promise.race([
-				once(holder.child.stdout, "data"),
-				holder.done.then(() => { throw new Error("holder exited before locking"); }),
-			]);
-			return "Save allow (project)";
-		};
-		const blocked = await call({ path: join(cwd, "file") });
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		const stages: any[] = [];
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push(component);
+		});
+		const blockedPromise = call({ path: join(cwd, "file") });
+		for (let i = 0; i < 200 && stages.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 2; i++) stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\r");
+		for (let i = 0; i < 200 && stages.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		holder = lockHolder(home, cwd);
+		await Promise.race([
+			once(holder.child.stdout, "data"),
+			holder.done.then(() => { throw new Error("holder exited before locking"); }),
+		]);
+		stages[1].handleInput("\r");
+		const blocked = await blockedPromise;
 		await holder!.done;
 		assert.equal(blocked.block, true);
 		assert.match(blocked.reason, /guard config changed before save/);
@@ -194,12 +218,26 @@ test("an interprocess revocation after the final comparison refuses a structured
 
 test("exact allow save survives reload and does not cover a different subject", async () => {
 	await harness(async ({ call, answers, cwd, handlers, ctx }) => {
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		const stages: any[] = [];
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push(component);
+		});
 		const path = join(cwd, "literal*?");
-		answers.push("Save allow (project)");
-		assert.equal(await call({ path }), undefined);
+		const pending = call({ path });
+		for (let i = 0; i < 200 && stages.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		for (let i = 0; i < 2; i++) stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\r");
+		for (let i = 0; i < 200 && stages.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		stages[1].handleInput("\r");
+		assert.equal(await pending, undefined);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
 		assert.equal(stored.allow.length, 1);
 		assert.match(stored.allow[0], /^test_copy\(\/\^.*\$\/\)$/);
+		ctx.ui.custom = undefined;
 		await handlers.session_start[0]({}, ctx);
 		answers.push("Deny (steer)");
 		assert.equal(await call({ path }), undefined);
@@ -255,13 +293,7 @@ test("deny persistence writes exact rules and blocks subsequent call", async () 
 		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
 		stages[0].component.handleInput("\r");
 		await waitForStages(2);
-		stages[1].component.handleInput("\u001b[B");
-		stages[1].component.handleInput("\u001b[B");
 		stages[1].component.handleInput("\r");
-		await waitForStages(3);
-		stages[2].component.handleInput("\r");
-		await waitForStages(4);
-		stages[3].component.handleInput("\r");
 		assert.equal((await pending).block, true);
 		const stored = JSON.parse(readFileSync(join(cwd, ".pi", "guard.local.json"), "utf8"));
 		assert.equal(stored.deny.length, 2);
@@ -444,7 +476,7 @@ test("remote configured allows authorize across non-research profiles and remote
 			if (profile === "work") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
-				assert.deepEqual(options, ["Allow once", "Allow for this session", "Deny (steer)"], `unruled remote dialog must never offer saves in ${profile}`);
+				assert.deepEqual(options, ["Allow once", "Deny (steer)"], `unruled remote dialog must never offer saves in ${profile}`);
 			} else if (profile === "yolo") {
 				const unruled = await call({ target: "other" });
 				assert.equal(unruled, undefined, profile);
@@ -506,21 +538,16 @@ test("the save preview lists rule strings instead of JSON", async () => {
 		const renderStage = (idx: number) => stages[idx].component.render(120).map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n");
 		const pending = call({ source: join(cwd, "a"), destination: join(cwd, "b") });
 		await waitForStages(1);
-		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
+		for (let i = 0; i < 2; i++) stages[0].component.handleInput("\u001b[B");
 		stages[0].component.handleInput("\r");
 		await waitForStages(2);
-		stages[1].component.handleInput("\r");
+		const editor = renderStage(1);
+		assert.match(editor, /Destination: /);
+		assert.ok(editor.split("\n").some((line: string) => line.includes(`test_copy(read:${join(cwd, "a")})`)), editor);
+		assert.ok(editor.split("\n").some((line: string) => line.includes(`test_copy(write:${join(cwd, "b")})`)), editor);
+		stages[1].component.handleInput("\u001b");
 		await waitForStages(3);
-		stages[2].component.handleInput("\r");
-		await waitForStages(4);
-		const preview = renderStage(3);
-		assert.match(preview, /Save allow \(project\) to /);
-		assert.match(preview, /These rules match each effect independently/);
-		assert.ok(preview.split("\n").some((line: string) => line.trim() === `test_copy(read:${join(cwd, "a")})`), preview);
-		assert.ok(preview.split("\n").some((line: string) => line.trim() === `test_copy(write:${join(cwd, "b")})`), preview);
-		assert.doesNotMatch(preview, /Effects:/);
-		assert.doesNotMatch(preview, /Exact rules:/);
-		stages[3].component.handleInput("\u001b");
+		stages[2].component.handleInput("\u001b");
 		await pending;
 		assert.equal(entries.at(-1).outcome, "deny-once");
 	});
@@ -663,40 +690,32 @@ test("TUI editor save flow validates edits, saves a glob to top-level allow, and
 
 		const pending = call({ path: join(cwd, "sub", "one") });
 		await waitForStages(1);
-		for (let i = 0; i < 4; i++) stages[0].component.handleInput("\u001b[B");
+		for (let i = 0; i < 2; i++) stages[0].component.handleInput("\u001b[B");
 		stages[0].component.handleInput("\r");
-		await waitForStages(2);
-		stages[1].component.handleInput("\r");
 
 		// Editor stage 1: submit wrong tool "bash(*)", expect warning + preserved text.
+		await waitForStages(2);
+		stages[1].component.handleInput("\x15"); // Ctrl+U clears prefilled line
+		sendText(stages[1].component, "bash(*)");
+		stages[1].component.handleInput("\r");
+
 		await waitForStages(3);
-		stages[2].component.handleInput("\x15"); // Ctrl+U clears prefilled line
-		sendText(stages[2].component, "bash(*)");
+		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
+		assert.match(renderStage(2), /bash\(\*\)/, "invalid edit preserved text in reopened editor");
+
+		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
+		stages[2].component.handleInput("\x15");
+		sendText(stages[2].component, `test_copy(${join(cwd, "other/*")})`);
 		stages[2].component.handleInput("\r");
 
 		await waitForStages(4);
-		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("rule tool must be test_copy")));
-		assert.match(renderStage(3), /bash\(\*\)/, "invalid edit preserved text in reopened editor");
-
-		// Editor stage 2: submit rule that doesn't cover the call, expect validation error.
-		stages[3].component.handleInput("\x15");
-		sendText(stages[3].component, `test_copy(${join(cwd, "other/*")})`);
-		stages[3].component.handleInput("\r");
-
-		await waitForStages(5);
 		assert.ok(notifications.some((n: any) => n.level === "warning" && n.message.includes("would not allow the complete call")));
 
-		// Editor stage 3: submit valid glob covering sub/* -> preview -> Confirm.
+		// Editor stage 3: submit valid glob covering sub/* -> commits immediately.
 		const globRule = `test_copy(${join(cwd, "sub/*")})`;
-		stages[4].component.handleInput("\x15");
-		sendText(stages[4].component, globRule);
-		stages[4].component.handleInput("\r");
-
-		await waitForStages(6);
-		assert.match(renderStage(5), /Save allow \(project\) to/);
-		assert.ok(renderStage(5).includes(globRule));
-		assert.match(renderStage(5), /not limited to the exact effect shown/);
-		stages[5].component.handleInput("\r"); // Confirm
+		stages[3].component.handleInput("\x15");
+		sendText(stages[3].component, globRule);
+		stages[3].component.handleInput("\r");
 
 		assert.equal(await pending, undefined);
 		assert.equal(executed.length, 1);
@@ -720,25 +739,29 @@ test("TUI editor save flow validates edits, saves a glob to top-level allow, and
 
 test("queued structured call re-evaluates and auto-allows under session grant without prompting", async () => {
 	await harness(async ({ call, ctx, cwd, entries, executed }) => {
-		let releaseA!: (choice: string | undefined) => void;
-		let selectCalls = 0;
-		ctx.ui.select = async (_title: string, options: string[]) => {
-			selectCalls++;
-			assert.ok(options.includes("Allow for this session"), `expected Allow for this session in ${options.join(", ")}`);
-			return await new Promise<string | undefined>((resolve) => { releaseA = resolve; });
-		};
+		ctx.mode = "tui";
+		ctx.ui.setWorkingVisible = () => {};
+		ctx.ui.onTerminalInput = () => () => {};
+		const stages: any[] = [];
+		ctx.ui.custom = (factory: any) => new Promise((resolve) => {
+			const component = factory(fakeTui, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, {}, resolve);
+			stages.push(component);
+		});
 		const input = { source: join(cwd, "a"), destination: join(cwd, "b") };
 		const first = call(input, "structured-reeval-a");
 		const second = call(input, "structured-reeval-b");
-		const deadline = Date.now() + 2_000;
-		while (selectCalls < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
-		assert.equal(selectCalls, 1);
-		releaseA("Allow for this session");
+		for (let i = 0; i < 200 && stages.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		assert.equal(stages.length, 1);
+		stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\u001b[B");
+		stages[0].handleInput("\r");
+		for (let i = 0; i < 200 && stages.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		stages[1].handleInput("\r");
 		const [res1, res2] = await Promise.all([first, second]);
 		assert.equal(res1, undefined);
 		assert.equal(res2, undefined);
 		assert.equal(executed.length, 2);
-		assert.equal(selectCalls, 1);
+		assert.equal(stages.length, 2);
 		assert.ok(!entries.some((r: any) => r.outcome === "expired"), "no expired record written");
 		assert.ok(!entries.some((r: any) => r.toolCallId === "structured-reeval-b"), "queued auto-allow wrote no record");
 	});

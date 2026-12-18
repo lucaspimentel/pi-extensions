@@ -240,7 +240,7 @@ function buildPickerStage(
 	const selectableIds = behavior.selectableIds;
 	const hint = options.hint
 		?? (requireSelection
-			? "space toggle \u00b7 enter continue (select at least one) \u00b7 esc cancel save"
+			? "space toggle \u00b7 enter continue (select at least one) \u00b7 esc back to menu"
 			: "space toggle \u00b7 enter continue \u00b7 esc back to the action menu");
 	const checked = new Set<number>([...(options.preselectedOccurrenceIds ?? [])].filter((id) => selectableIds.has(id)));
 	let highlightIndex = 0;

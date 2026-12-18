@@ -865,7 +865,6 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 					canSaveAllow,
 					canSaveDeny: canSave,
 					defaultRules: defaultRuleStrings ?? [],
-					defaultParsed: defaultParsed ?? [],
 					references: subjects,
 					destination: (scope) => configDestination(ctx, scope),
 					parseRules: (text) => parseStructuredRuleLines(text, tool),

@@ -27,7 +27,6 @@ import {
 	sanitizeDisplayText,
 	structuredPromptDisplay,
 	structuredPromptTitle,
-	structuredSavePreview,
 	switchProfileLabel,
 	truncateCommand,
 	truncateWindow,
@@ -161,22 +160,24 @@ function baseExecutionDeps(overrides: Partial<Parameters<typeof runExecutionProm
 
 // ── Action menu and initial cancellation ────────────────────────────────────
 
-test("a capable TUI offers the flat action menu with eligible saves", async () => {
+test("a capable TUI offers the flat action menu with eligible saves and no Edit rule...", async () => {
 	const { io, calls } = makeIO({ select: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: { kind: "per-step", perStep: [{ occurrenceId: 1, rule: "bash(/^curl https:\\/\\/example\\.com$/)" }] } }));
 	const [_title, options] = calls.select[0].split("\n@@");
 	assert.ok(options.includes("Allow once"));
 	assert.ok(options.includes("Save allow (project)"));
 	assert.ok(options.includes("Save allow (user)"));
-	assert.ok(options.includes("Edit rule..."));
+	assert.ok(options.includes("Save deny (project)"));
+	assert.ok(options.includes("Save deny (user)"));
+	assert.ok(!options.includes("Edit rule..."));
 	assert.ok(options.includes("Deny (steer)"));
 });
 
-test("a host without owned stages offers 1-keypress actions without Edit rule...", async () => {
+test("a host without owned stages omits rule-based saves and keeps Allow once and Deny (steer)", async () => {
 	const { io, calls } = ioWithoutStages({ select: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: { kind: "whole-call", rules: ["bash(x)"], patch: { allow: ["bash(x)"] } } }));
 	const options = calls.select[0].split("\n@@")[1];
-	assert.deepEqual(options.split("|"), ["Allow once", "Save allow (project)", "Save allow (user)", "Deny (steer)"]);
+	assert.deepEqual(options.split("|"), ["Allow once", "Deny (steer)"]);
 });
 
 test("initial selector cancellation denies without saving or steering", async () => {
@@ -436,7 +437,7 @@ test("a failing step over the budget shows both notes on one line", () => {
 });
 
 test("the picker and editor stages name the command with the same window and label", async () => {
-	const allow = makeIO({ select: ["Edit rule...", "Save allow (project)", "Deny (steer)"], picker: [undefined] });
+	const allow = makeIO({ select: ["Save allow (project)", "Deny (steer)"], picker: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: allow.io, command: longCompound }));
 	const allowPicker = stageTitle(allow.calls.picker[0]);
 	assert.ok(windowParts(allowPicker).tail.includes("example.org"), allowPicker);
@@ -445,7 +446,7 @@ test("the picker and editor stages name the command with the same window and lab
 	// opens the rule editor instead of the picker. A grouping construct yields
 	// no allow plan of its own, so this case supplies the plan the menu offers
 	// (the editor is cancelled, so nothing validates it).
-	const allowEditor = makeIO({ select: ["Edit rule...", "Save allow (project)"], editor: [undefined] });
+	const allowEditor = makeIO({ select: ["Save allow (project)"], editor: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({
 		io: allowEditor.io,
 		command: longLoop,
@@ -454,11 +455,11 @@ test("the picker and editor stages name the command with the same window and lab
 	const allowTitle = stageTitle(allowEditor.calls.editor[0]);
 	assert.ok(allowTitle.includes("done"), allowTitle);
 
-	const deny = makeIO({ select: ["Edit rule...", "Save deny (project)"], picker: [undefined] });
+	const deny = makeIO({ select: ["Save deny (project)"], picker: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: deny.io, command: longCompound }));
 	const denyPicker = stageTitle(deny.calls.picker[0]);
 
-	const denyEditor = makeIO({ select: ["Edit rule...", "Save deny (project)"], editor: [undefined] });
+	const denyEditor = makeIO({ select: ["Save deny (project)"], editor: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({ io: denyEditor.io, command: longLoop, allowPlan: null }));
 	const denyTitle = stageTitle(denyEditor.calls.editor[0]);
 
@@ -498,7 +499,7 @@ test("the computed profile switch is the last action and returns the chosen rung
 	assert.deepEqual(outcome, { kind: "switch-profile", profile: "work" });
 	const options = calls.select[0].split("\n@@")[1].split("|");
 	assert.equal(options.at(-1), "Switch to work (this session only)", "the switch is appended last");
-	for (const label of ["Allow once", "Save allow (project)", "Save allow (user)", "Edit rule...", "Deny (steer)"]) {
+	for (const label of ["Allow once", "Save allow (project)", "Save allow (user)", "Save deny (project)", "Save deny (user)", "Deny (steer)"]) {
 		assert.ok(options.includes(label), `${label} is still offered`);
 	}
 	assert.equal(switchProfileLabel("work"), "Switch to work (this session only)");
@@ -525,83 +526,59 @@ test("an unoffered switch label is rejected", async () => {
 
 // ── Allow save flow ─────────────────────────────────────────────────────────
 
-test("save allow: editor with the bundle prefill, preview, confirm", async () => {
+test("save allow: editor with the bundle prefill, esc returns to menu", async () => {
 	const real = realDeps();
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: [undefined] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], editor: [undefined] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
-	assert.equal(outcome.kind, "allow-once", "ordinary editor cancellation approves once without saving");
-	// The editor opened with the glob bundle prefill and the cancellation consequence.
+	assert.equal(outcome.kind, "allow-once", "returning to the menu lets the user choose Allow once");
+	assert.equal(calls.select.length, 2, "the top-level menu reopened after editor esc");
+	// The editor opened with the glob bundle prefill and the Destination line.
 	assert.match(calls.editor[0], /@@prefill:bash\(curl https/);
-	assert.match(calls.editor[0], /approves the current call once without saving/);
+	assert.match(calls.editor[0], /Destination: \/home\/user\/proj\/\.pi\/guard\.local\.json/);
+	assert.match(calls.editor[0], /Submitting saves and applies immediately; esc or empty returns to the menu\./);
 	// A faithful exact glob shows no advisory, and the callback is wired through.
 	assert.match(calls.editor[0], /@@noteFor:present/);
 	assert.match(calls.editor[0], /@@note:none/);
 });
 
-test("save allow: confirm returns the reviewed patch for the chosen scope", async () => {
+test("save allow: valid submit returns the reviewed patch for the chosen scope immediately", async () => {
 	const real = realDeps();
 	const rules = planRules(real.allowPlan!);
-	const { io } = makeIO({ select: ["Edit rule...", "Save allow (user)", "Confirm"], editor: [rules.join("\n")] });
+	const { io, calls } = makeIO({ select: ["Save allow (user)"], editor: [rules.join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.equal(outcome.scope, "user");
 	assert.deepEqual(outcome.rules, rules);
 	assert.deepEqual(outcome.patch, { allow: rules });
+	assert.equal(calls.select.length, 1, "no post-editor Confirm prompt");
 });
 
-test("save allow: an empty editor submission approves once without saving", async () => {
+test("save allow: an empty editor submission returns to the top-level menu", async () => {
 	const real = realDeps();
-	const { io } = makeIO({ select: ["Edit rule...", "Save allow (project)"], editor: ["  "] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)", undefined], editor: ["  "] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
-	assert.deepEqual(outcome, { kind: "allow-once" });
+	assert.deepEqual(outcome, { kind: "deny-once", explicit: false, steering: undefined });
+	assert.equal(calls.select.length, 2);
 });
 
 test("save allow: invalid edits preserve text and loop without saving", async () => {
 	const real = realDeps();
 	const good = planRules(real.allowPlan!).join("\n");
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: ["bash(broken", good] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: ["bash(broken", good] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.equal(calls.notify.length, 1, "the parse error was surfaced");
 	assert.ok(calls.editor[1].includes("@@prefill:bash(broken"), calls.editor[1]);
-	assert.equal(calls.editor[2], undefined, "the valid edit went straight to preview");
+	assert.equal(calls.editor[2], undefined, "the valid edit applied immediately");
 });
 
 test("save allow: an ineffective edit (partial bundle) loops with the validation error", async () => {
 	const real = realDeps();
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: ["bash(/^echo a$/)", planRules(real.allowPlan!).join("\n")] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: ["bash(/^echo a$/)", planRules(real.allowPlan!).join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.equal(calls.notify.length, 1);
 	assert.match(calls.notify[0], /is not allowed by the edited rules/);
-});
-
-test("save allow: preview cancel saves nothing and approves once; Edit returns to the editor", async () => {
-	const real = realDeps();
-	const rules = planRules(real.allowPlan!);
-	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Cancel save"], editor: [rules.join("\n")] });
-		assert.deepEqual(await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan })), { kind: "allow-once" });
-		assert.equal(calls.select[2].split("\n@@")[1], "Confirm|Edit|Cancel save", "a persistent allow save keeps the default cancelling label");
-	}
-	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Edit", "Confirm"], editor: [rules.join("\n"), rules.join("\n")] });
-		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
-		assert.equal(outcome.kind, "save-allow");
-		assert.equal(calls.editor.length, 2, "Edit re-opened the editor without mutating anything");
-	}
-});
-
-test("the preview always renders the final entries, destination, and effect", async () => {
-	const real = realDeps();
-	const rules = planRules(real.allowPlan!);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: [rules.join("\n")] });
-	await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
-	const preview = stageTitle(calls.select[2]);
-	assert.ok(preview.includes("Rules to save:"), preview);
-	assert.ok(preview.includes(rules[0]));
-	assert.ok(preview.includes("Destination: /home/user/proj/.pi/guard.local.json"));
-	assert.ok(preview.includes("each rule permits its matching step independently, including outside this sequence"));
 });
 
 // ── Per-step allow picker flow ───────────────────────────────────────────────
@@ -612,7 +589,7 @@ test("per-step plan with multiple prompting steps opens the picker with promptin
 	const real = realDeps(compoundCommand);
 	assert.ok(real.allowPlan && real.allowPlan.kind === "per-step");
 	const rules = planRules(real.allowPlan);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], picker: [[0, 1, 2]], editor: [rules.join("\n")] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], picker: [[0, 1, 2]], editor: [rules.join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.ok(outcome.kind === "save-allow");
@@ -633,35 +610,35 @@ test("per-step plan with multiple prompting steps opens the picker with promptin
 
 test("picker esc returns to the action menu with nothing granted or edited", async () => {
 	const real = realDeps(compoundCommand);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Allow once"], picker: [undefined] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], picker: [undefined] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
 	assert.deepEqual(outcome, { kind: "allow-once" });
-	assert.equal(calls.select.length, 3, "the action menu was reopened after picker esc");
+	assert.equal(calls.select.length, 2, "the action menu was reopened after picker esc");
 	assert.equal(calls.editor.length, 0, "no editor was opened");
 	assert.equal(calls.input.length, 0, "no steering was collected");
 });
 
 test("picker confirmed with zero selections returns to the action menu", async () => {
 	const real = realDeps(compoundCommand);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Deny (steer)"], picker: [[]], input: [undefined] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)", "Deny (steer)"], picker: [[]], input: [undefined] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
 	assert.deepEqual(outcome, { kind: "deny-once", explicit: true, steering: undefined });
-	assert.equal(calls.select.length, 3, "the action menu was reopened");
+	assert.equal(calls.select.length, 2, "the action menu was reopened");
 	assert.equal(calls.editor.length, 0, "no editor was opened");
 });
 
 test("a picker result containing only unselectable rows is narrowed to nothing and returns to the menu", async () => {
 	const real = realDeps(compoundCommand);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Allow once"], picker: [[1]] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], picker: [[1]] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
 	assert.deepEqual(outcome, { kind: "allow-once" }, "selection hygiene drops unselectable rows; empty falls through to the menu");
-	assert.equal(calls.select.length, 3, "the action menu was reopened");
+	assert.equal(calls.select.length, 2, "the action menu was reopened");
 	assert.equal(calls.editor.length, 0, "no editor was opened");
 });
 
 test("a single prompting step skips the picker and validates the single selection", async () => {
 	const real = realDeps();
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: [planRules(real.allowPlan!).join("\n")] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: [planRules(real.allowPlan!).join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
 	assert.ok(outcome.kind === "save-allow");
 	assert.equal(calls.picker.length, 0, "no picker for a single prompting step");
@@ -669,24 +646,22 @@ test("a single prompting step skips the picker and validates the single selectio
 	assert.equal(outcome.planKind, "per-step");
 });
 
-test("the per-step preview discloses partial saves and full coverage distinctly", async () => {
+test("the per-step allow save supports partial and full selections", async () => {
 	const real = realDeps(compoundCommand);
 	const rules = planRules(real.allowPlan!);
 	// Partial selection: only the first prompting step.
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], picker: [[0]], editor: [rules[0]] });
-		await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
-		const preview = stageTitle(calls.select[2]);
-		assert.match(preview, /still prompts for the unselected steps/);
-		assert.match(preview, /fresh approval dialog follows the commit/);
+		const { io } = makeIO({ select: ["Save allow (project)"], picker: [[0]], editor: [rules[0]] });
+		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
+		assert.equal(outcome.kind, "save-allow");
+		if (outcome.kind === "save-allow") assert.deepEqual(outcome.selectedOccurrenceIds, [0]);
 	}
 	// Full selection: every prompting step.
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], picker: [[0, 2]], editor: [rules.join("\n")] });
-		await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
-		const preview = stageTitle(calls.select[2]);
-		assert.match(preview, /executes without a further prompt/);
-		assert.doesNotMatch(preview, /still prompts/);
+		const { io } = makeIO({ select: ["Save allow (project)"], picker: [[0, 2]], editor: [rules.join("\n")] });
+		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan }));
+		assert.equal(outcome.kind, "save-allow");
+		if (outcome.kind === "save-allow") assert.deepEqual(outcome.selectedOccurrenceIds, [0, 2]);
 	}
 });
 
@@ -711,7 +686,7 @@ test("save allow: a whole-call pwsh suggestion keeps the powershell namespace", 
 	assert.equal(allowPlan.kind, "whole-call", "pwsh breakdowns are unavailable, so the whole-call path is used");
 	assert.deepEqual(planRules(allowPlan), ["powershell(Get-Thing *.txt)"]);
 	const rules = planRules(allowPlan);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: [rules.join("\n")] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: [rules.join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({
 		io,
 		command,
@@ -732,37 +707,31 @@ test("save allow: a whole-call pwsh suggestion keeps the powershell namespace", 
 	assert.match(calls.editor[0], /@@note:Note: this rule is not limited to the exact command shown/);
 });
 
-test("save allow: a deliberately broadened glob shows the advisory in the preview", async () => {
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: ["bash(curl *)"] });
+test("save allow: a deliberately broadened glob is accepted without blocking", async () => {
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: ["bash(curl *)"] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: "curl 'https://example.com/*'" }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.match(calls.editor[0], /@@noteFor:present/);
 	assert.match(calls.editor[0], /@@note:none/, "the prefill is exact");
-	const preview = stageTitle(calls.select[2]);
-	assert.match(preview, /Note: this rule is not limited to the exact command shown/);
-	assert.ok(preview.includes("Rules to save:"), preview);
 	assert.equal(calls.notify.length, 0, "the advisory never notifies and never blocks");
 });
 
-test("save allow: the preview advisory follows the final edited rules, not the prefill", async () => {
+test("save allow: edited rules are returned directly without preview", async () => {
 	const real = realDeps();
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], editor: ["bash(curl *)"] });
+	const { io, calls } = makeIO({ select: ["Save allow (project)"], editor: ["bash(curl *)"] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan }));
 	assert.equal(outcome.kind, "save-allow");
 	assert.deepEqual(outcome.rules, ["bash(curl *)"]);
 	assert.match(calls.editor[0], /@@note:none/, "the exact prefill itself is not flagged");
-	const preview = stageTitle(calls.select[2]);
-	assert.match(preview, /Note: this rule is not limited to the exact command shown/);
-	assert.ok(!preview.includes("bash(curl https"), "the preview shows the edited rule, not the prefill");
+	assert.equal(calls.select.length, 1);
 });
 
-test("the preview advisory is order-independent and counts every non-exact rule", async () => {
+test("per-step allow save accepts edited rules in any order", async () => {
 	for (const order of [["bash(curl *)", "bash(echo *)"], ["bash(echo *)", "bash(curl *)"]]) {
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save allow (project)", "Confirm"], picker: [[0, 1, 2]], editor: [order.join("\n")] });
+		const { io } = makeIO({ select: ["Save allow (project)"], picker: [[0, 1, 2]], editor: [order.join("\n")] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand }));
 		assert.equal(outcome.kind, "save-allow");
-		const preview = stageTitle(calls.select[2]);
-		assert.match(preview, /Note: 2 of these rules are not limited to the exact command shown/);
+		if (outcome.kind === "save-allow") assert.deepEqual(outcome.rules, order);
 	}
 });
 
@@ -776,12 +745,11 @@ test("quoted wildcard commands keep exact prefills; expansion-bearing ones offer
 		const [rule] = planRules(real.allowPlan);
 		assert.match(rule, /^bash\(\/\^/);
 		for (const [action, kind] of [["Save allow (project)", "save-allow"], ["Allow for this session", "session-allow"]] as const) {
-			const { io, calls } = makeIO({ select: ["Edit rule...", action, "Confirm"], editor: [rule] });
+			const { io, calls } = makeIO({ select: [action], editor: [rule] });
 			const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command, sessionAllowSupported: true }));
 			assert.equal(outcome.kind, kind);
 			assert.match(calls.editor[0], /@@note:none/);
 			assert.ok(calls.editor[0].includes(`@@prefill:${rule}`));
-			assert.doesNotMatch(calls.select[2], /Note: this rule is not limited/);
 		}
 	}
 	{
@@ -813,7 +781,7 @@ test("the session allow action follows Allow once when supported and is hidden o
 		const { io, calls } = makeIO({ select: [undefined] });
 		await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan, sessionAllowSupported: true, sessionScopeLabel: "/home/user/proj" }));
 		const options = calls.select[0].split("\n@@")[1].split("|");
-		assert.deepEqual(options, ["Allow once", "Allow for this session", "Save allow (project)", "Save allow (user)", "Edit rule...", "Deny (steer)"]);
+		assert.deepEqual(options, ["Allow once", "Allow for this session", "Save allow (project)", "Save allow (user)", "Save deny (project)", "Save deny (user)", "Deny (steer)"]);
 	}
 	{
 		// Unsupported (no resolvable workspace scope): hidden.
@@ -822,17 +790,24 @@ test("the session allow action follows Allow once when supported and is hidden o
 		assert.doesNotMatch(calls.select[0], /Allow for this session/);
 	}
 	{
-		// Capability-limited host without editor still offers 1-keypress options without Edit rule...
+		// Capability-limited host without editor omits rule-based session allow and persistent saves.
 		const { io, calls } = ioWithoutStages({ select: [undefined] });
 		await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan, sessionAllowSupported: true }));
-		assert.deepEqual(calls.select[0].split("\n@@")[1].split("|"), ["Allow once", "Allow for this session", "Save allow (project)", "Save allow (user)", "Deny (steer)"]);
+		assert.deepEqual(calls.select[0].split("\n@@")[1].split("|"), ["Allow once", "Deny (steer)"]);
+	}
+	{
+		// Exact-command session allow (!allowPlan) stays offered even without editor.
+		const { io, calls } = ioWithoutStages({ select: ["Allow for this session"] });
+		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: null, sessionAllowSupported: true }));
+		assert.deepEqual(outcome, { kind: "session-allow-exact" });
+		assert.deepEqual(calls.select[0].split("\n@@")[1].split("|"), ["Allow once", "Allow for this session", "Deny (steer)"]);
 	}
 });
 
-test("session allow reuses the per-step picker/editor/preview via Edit rule... and returns reviewed rules without a scope", async () => {
+test("session allow opens the per-step picker/editor directly and returns reviewed rules without a scope", async () => {
 	const real = realDeps(compoundCommand);
 	const rules = planRules(real.allowPlan!);
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Allow for this session", "Confirm"], picker: [[0, 2]], editor: [rules.join("\n")] });
+	const { io, calls } = makeIO({ select: ["Allow for this session"], picker: [[0, 2]], editor: [rules.join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({
 		io,
 		command: compoundCommand,
@@ -851,45 +826,39 @@ test("session allow reuses the per-step picker/editor/preview via Edit rule... a
 	assert.ok(!("patch" in outcome), "a session outcome never carries a config patch");
 	assert.match(calls.picker[0], /Select the steps to allow \(this session\)/);
 	assert.match(calls.editor[0], /Edit the allow rules to grant \(this session\)/);
-	assert.match(calls.editor[0], /approves the current call once without granting/);
-	const preview = stageTitle(calls.select[2]);
-	assert.match(preview, /Confirm allow for this session\?/);
-	assert.match(preview, /Destination: this session only/);
-	assert.match(preview, /Lifetime: this session only/);
-	assert.match(preview, /\/home\/user\/proj and its subdirectories/);
-	assert.match(preview, /each rule permits its matching step independently/);
-	assert.match(preview, /Cancelling here approves the current call once without granting/);
-	assert.doesNotMatch(preview, /guard\.local\.json/, "no config destination is ever named");
-	assert.equal(calls.select[2].split("\n@@")[1], "Confirm|Edit|Cancel grant", "the session preview never offers Cancel save");
+	assert.match(calls.editor[0], /Destination: this session only \(memory; \/home\/user\/proj\)/);
+	assert.match(calls.editor[0], /Submitting grants for this session and applies immediately; esc or empty returns to the menu\./);
+	assert.equal(calls.select.length, 1, "no post-editor Confirm prompt");
 });
 
-test("session allow cancels like a persistent save: picker esc returns to the menu, editor/preview cancellation approves once", async () => {
+test("session allow cancels like a persistent save: picker esc or editor esc returns to the menu", async () => {
 	const real = realDeps(compoundCommand);
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Allow for this session", "Allow once"], picker: [undefined] });
+		const { io, calls } = makeIO({ select: ["Allow for this session", "Allow once"], picker: [undefined] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan, sessionAllowSupported: true }));
 		assert.deepEqual(outcome, { kind: "allow-once" });
-		assert.equal(calls.select.length, 3, "the menu was reopened after the picker esc");
+		assert.equal(calls.select.length, 2, "the menu was reopened after the picker esc");
 	}
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Allow for this session", "Allow once"], picker: [[]] });
+		const { io, calls } = makeIO({ select: ["Allow for this session", "Allow once"], picker: [[]] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io, command: compoundCommand, decision: real.explanation.decision, explanation: real.explanation, allowPlan: real.allowPlan, sessionAllowSupported: true }));
 		assert.deepEqual(outcome, { kind: "allow-once" });
-		assert.equal(calls.select.length, 3, "an empty selection returns to the menu");
+		assert.equal(calls.select.length, 2, "an empty selection returns to the menu");
 		assert.equal(calls.editor.length, 0, "an empty selection opens no editor");
 	}
 	{
-		const { io } = makeIO({ select: ["Edit rule...", "Allow for this session"], editor: [undefined] });
+		const { io, calls } = makeIO({ select: ["Allow for this session", "Allow once"], editor: [undefined] });
 		assert.deepEqual(await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan, sessionAllowSupported: true })), { kind: "allow-once" });
+		assert.equal(calls.select.length, 2, "editor esc returns to the top-level menu");
 	}
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Allow for this session", "Cancel grant"], editor: [planRules(real.allowPlan!).join("\n")] });
-		assert.deepEqual(await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan, sessionAllowSupported: true })), { kind: "allow-once" });
-		assert.equal(calls.select[2].split("\n@@")[1], "Confirm|Edit|Cancel grant", "the session preview's cancelling action is named for what it does");
+		const { io, calls } = makeIO({ select: ["Allow for this session", undefined], editor: ["  "] });
+		assert.deepEqual(await runExecutionPrompt(baseExecutionDeps({ io, allowPlan: real.allowPlan, sessionAllowSupported: true })), { kind: "deny-once", explicit: false, steering: undefined });
+		assert.equal(calls.select.length, 2, "empty editor submit returns to the top-level menu");
 	}
 });
 
-test("a whole-call session allow keeps the whole-call rule and preview", async () => {
+test("a whole-call session allow keeps the whole-call rule", async () => {
 	const policy = makePolicy();
 	const command = "Get-Thing *.txt";
 	const call = shellCall(command, "pwsh");
@@ -897,7 +866,7 @@ test("a whole-call session allow keeps the whole-call rule and preview", async (
 	const allowPlan = planAllowSave(call, policy, explanation);
 	assert.ok(allowPlan && allowPlan.kind === "whole-call");
 	const rules = allowPlan.rules;
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Allow for this session", "Confirm"], editor: [rules.join("\n")] });
+	const { io, calls } = makeIO({ select: ["Allow for this session"], editor: [rules.join("\n")] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({
 		io, command, shell: "pwsh", decision: explanation.decision, explanation, allowPlan, sessionAllowSupported: true,
 		parseRules: (text) => parseShellRuleLines(text, "pwsh"),
@@ -909,9 +878,8 @@ test("a whole-call session allow keeps the whole-call rule and preview", async (
 	assert.equal(outcome.planKind, "whole-call");
 	assert.deepEqual(outcome.selectedOccurrenceIds, []);
 	assert.equal(calls.picker.length, 0);
-	const preview = stageTitle(calls.select[2]);
-	assert.match(preview, /Effect: the rule permits the exact current command/);
-	assert.match(preview, /Destination: this session only/);
+	assert.match(calls.editor[0], /Destination: this session only \(memory; this workspace\)/);
+	assert.equal(calls.select.length, 1);
 });
 
 test("a forged session allow answer without support is rejected, never approved", async () => {
@@ -925,42 +893,43 @@ test("a forged session allow answer without support is rejected, never approved"
 
 // ── Deny save flow ──────────────────────────────────────────────────────────
 
-test("save deny: the reliable breakdown opens a picker with nothing preselected", async () => {
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)"], picker: [undefined] });
+test("save deny: the reliable breakdown opens a picker with nothing preselected, esc returns to menu", async () => {
+	const { io, calls } = makeIO({ select: ["Save deny (project)", "Allow once"], picker: [undefined] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
-	assert.deepEqual(outcome, { kind: "deny-once", explicit: true, steering: undefined }, "picker cancellation denies once and still offers steering");
-	assert.equal(calls.input.length, 1, "steering input was offered after the save cancellation");
+	assert.deepEqual(outcome, { kind: "allow-once" }, "picker cancellation returns to the menu");
+	assert.equal(calls.input.length, 0, "no steering input was offered");
 	assert.ok(calls.picker[0].includes("curl https://example.com"));
 });
 
-test("save deny: a faithful deny prefill is silent; a hand-edited broad deny gets the advisory", async () => {
+test("save deny: a faithful deny prefill is silent; a hand-edited broad deny applies directly", async () => {
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)", "Confirm"], picker: [[1]], editor: [undefined] });
+		const { io, calls } = makeIO({ select: ["Save deny (project)", undefined], picker: [[1]], editor: [undefined] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
-		assert.deepEqual(outcome, { kind: "deny-once", explicit: true, steering: undefined });
+		assert.deepEqual(outcome, { kind: "deny-once", explicit: false, steering: undefined });
 		assert.match(calls.editor[0], /@@note:none/, "the anchored exact deny prefill is never flagged");
 	}
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)", "Confirm"], picker: [[1]], editor: ["bash(curl*)"] });
+		const { io, calls } = makeIO({ select: ["Save deny (project)"], picker: [[1]], editor: ["bash(curl*)"] });
 		const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
 		assert.equal(outcome.kind, "save-deny");
-		const preview = stageTitle(calls.select[2]);
-		assert.match(preview, /Note: this rule is not limited to the exact command shown/);
+		assert.equal(calls.select.length, 1, "no post-editor Confirm prompt");
 	}
 });
 
-test("save deny: picker selection prefills exact deny rules for the selected steps", async () => {
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)", "Confirm"], picker: [[1]], editor: [undefined] });
+test("save deny: picker selection prefills exact deny rules for the selected steps, esc returns to menu", async () => {
+	const { io, calls } = makeIO({ select: ["Save deny (project)", "Allow once"], picker: [[1]], editor: [undefined] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
-	// The editor opened with the exact rule for step 1, then was cancelled.
+	// The editor opened with the exact rule for step 1, then was cancelled back to the menu.
 	assert.match(calls.editor[0], /@@prefill:bash\(\/\^curl https/);
 	assert.ok(calls.editor[0].includes("example"), calls.editor[0]);
-	assert.match(calls.editor[0], /denies the current call once without saving/);
-	assert.deepEqual(outcome, { kind: "deny-once", explicit: true, steering: undefined });
+	assert.match(calls.editor[0], /Destination: \/home\/user\/proj\/\.pi\/guard\.local\.json/);
+	assert.match(calls.editor[0], /Submitting saves the deny rule and denies this call; esc or empty returns to the menu\./);
+	assert.deepEqual(outcome, { kind: "allow-once" });
+	assert.equal(calls.select.length, 2);
 });
 
-test("save deny: confirm returns the reviewed patch with steering collected before it", async () => {
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (user)", "Confirm"], picker: [[0, 1]], editor: ["bash(/^echo a$/)\nbash(/^curl https:\\/\\/example\\.com$/)"], input: ["stop using curl"] });
+test("save deny: valid submit returns the reviewed patch with steering collected before it", async () => {
+	const { io, calls } = makeIO({ select: ["Save deny (user)"], picker: [[0, 1]], editor: ["bash(/^echo a$/)\nbash(/^curl https:\\/\\/example\\.com$/)"], input: ["stop using curl"] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
 	assert.equal(outcome.kind, "save-deny");
 	assert.equal(outcome.scope, "user");
@@ -972,7 +941,7 @@ test("save deny: confirm returns the reviewed patch with steering collected befo
 
 test("save deny: an unreliable breakdown opens a blank manual editor", async () => {
 	const real = realDeps("for x in a b; do curl https://example.com; done");
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)"], editor: [undefined] });
+	const { io, calls } = makeIO({ select: ["Save deny (project)", undefined], editor: [undefined] });
 	await runExecutionPrompt(baseExecutionDeps({
 		io,
 		command: real.call.command,
@@ -987,7 +956,7 @@ test("save deny: an unreliable breakdown opens a blank manual editor", async () 
 test("save deny: manually entered whole-call rules must deny the complete call", async () => {
 	const real = realDeps("echo a && curl https://example.com");
 	const both = "bash(/^echo a$/)\nbash(/^curl https:\\/\\/example\\.com$/)";
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)", "Confirm"], picker: [[1]], editor: ["bash(/^does-not-match$/)", both] });
+	const { io, calls } = makeIO({ select: ["Save deny (project)"], picker: [[1]], editor: ["bash(/^does-not-match$/)", both] });
 	const outcome = await runExecutionPrompt(baseExecutionDeps({
 		io,
 		command: real.call.command,
@@ -997,13 +966,6 @@ test("save deny: manually entered whole-call rules must deny the complete call",
 	}));
 	assert.equal(outcome.kind, "save-deny");
 	assert.equal(calls.notify.length, 1, "the ineffective first edit was rejected with an error");
-});
-
-test("save deny: preview cancel denies once with steering offered", async () => {
-	const { io, calls } = makeIO({ select: ["Edit rule...", "Save deny (project)", "Cancel save"], picker: [[0]], editor: ["bash(/^echo a$/)"], input: [undefined] });
-	const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
-	assert.deepEqual(outcome, { kind: "deny-once", explicit: true, steering: undefined });
-	assert.equal(calls.select[2].split("\n@@")[1], "Confirm|Edit|Cancel save", "a deny save keeps the default cancelling label");
 });
 
 // ── Read grant flow ─────────────────────────────────────────────────────────
@@ -1046,20 +1008,19 @@ test("read grant: a host without owned stages offers session grant and deny only
 	assert.deepEqual(options.split("|"), ["Grant for session", "Deny"]);
 });
 
-test("read grant: root save confirm, unrelated-root loop, empty submission, and cancel", async () => {
+test("read grant: root save direct apply, unrelated-root loop, empty submission, and esc returns to menu", async () => {
 	{
-		const { io, calls } = makeIO({ select: ["Save for project", "Confirm"], editor: ["/home/user/shared"] });
+		const { io, calls } = makeIO({ select: ["Save for project"], editor: ["/home/user/shared"] });
 		const outcome: ReadFlowOutcome = await runReadGrantPrompt(readDeps({ io }));
 		assert.equal(outcome.kind, "save-root");
 		assert.equal(outcome.root, "/home/user/shared");
-		const preview = stageTitle(calls.select[1]);
-		assert.ok(preview.includes("Root: /home/user/shared"));
-		assert.ok(preview.includes("Destination: /home/user/proj/.pi/guard.local.json"));
-		assert.ok(preview.includes("nothing is re-run after the save"));
+		assert.equal(calls.select.length, 1, "no post-editor Confirm prompt");
+		assert.match(calls.editor[0], /Destination: \/home\/user\/proj\/\.pi\/guard\.local\.json/);
+		assert.match(calls.editor[0], /Submitting saves the read root immediately; esc or empty returns to the menu\./);
 		assert.match(calls.editor[0], /@@noteFor:absent/, "read-root saves never carry the shell advisory");
 	}
 	{
-		const { io, calls } = makeIO({ select: ["Save for user", "Confirm"], editor: ["/somewhere/else", "/home/user/shared/sub"] });
+		const { io, calls } = makeIO({ select: ["Save for user"], editor: ["/somewhere/else", "/home/user/shared/sub"] });
 		const outcome = await runReadGrantPrompt(readDeps({ io }));
 		assert.equal(outcome.kind, "save-root");
 		assert.equal(calls.notify.length, 1, "the unrelated root was rejected with an error");
@@ -1067,13 +1028,14 @@ test("read grant: root save confirm, unrelated-root loop, empty submission, and 
 		assert.equal(outcome.root, "/home/user/shared/sub");
 	}
 	{
-		const { io } = makeIO({ select: ["Save for project"], editor: [""] });
-		assert.deepEqual(await runReadGrantPrompt(readDeps({ io })), { kind: "no-grant" }, "an empty root submission grants nothing");
+		const { io, calls } = makeIO({ select: ["Save for project", "Grant for session"], editor: [""] });
+		assert.deepEqual(await runReadGrantPrompt(readDeps({ io })), { kind: "grant-session" }, "an empty root submission returns to the top-level menu");
+		assert.equal(calls.select.length, 2);
 	}
 	{
-		const { io, calls } = makeIO({ select: ["Save for project", "Cancel save"], editor: ["/home/user/shared"] });
-		assert.deepEqual(await runReadGrantPrompt(readDeps({ io })), { kind: "no-grant" }, "cancelling the root save grants nothing and is not an explicit denial");
-		assert.equal(calls.select[1].split("\n@@")[1], "Confirm|Edit|Cancel save", "the read-root preview is untouched by the session label");
+		const { io, calls } = makeIO({ select: ["Save for project", undefined], editor: [undefined] });
+		assert.deepEqual(await runReadGrantPrompt(readDeps({ io })), { kind: "no-grant" }, "esc from the root editor returns to the top-level menu");
+		assert.equal(calls.select.length, 2);
 	}
 });
 
@@ -1527,42 +1489,16 @@ test("the prompt record keeps the structured title unescaped but shortened", () 
 	assert.equal(structuredPromptDisplay(input).split("\n").length, 5);
 });
 
-test("the save preview lists the rule strings and keeps the independence sentence", () => {
-	const preview = structuredSavePreview("Save allow (project) to /home/user/proj/.pi/guard.local.json", [
-		`fs_manage(mkdir:${STRUCTURED_CWD}/x)`,
-		`fs_manage(remove:${STRUCTURED_CWD}/y)`,
-	]);
-	assert.equal(
-		preview,
-		[
-			"Save allow (project) to /home/user/proj/.pi/guard.local.json",
-			"These rules match each effect independently, including in future calls with other effects.",
-			`  fs_manage(mkdir:${STRUCTURED_CWD}/x)`,
-			`  fs_manage(remove:${STRUCTURED_CWD}/y)`,
-		].join("\n"),
-	);
-	const many = structuredSavePreview("Save allow (user) to /home/user/.pi/guard.json", Array.from({ length: 7 }, (_, i) => `t(s:${i})`));
-	assert.equal(many.split("\n").length, 2 + STRUCTURED_ROW_CAP + 1);
-	assert.equal(many.split("\n").at(-1), "  ... 2 more rules");
-	assert.equal(structuredSavePreview("h", Array.from({ length: 6 }, (_, i) => `t(s:${i})`)).split("\n").at(-1), "  ... 1 more rules");
-	for (const text of [preview, many]) {
-		assert.doesNotMatch(text, /Effects:/);
-		assert.doesNotMatch(text, /Exact rules:/);
-	}
-});
-
-test("runStructuredPrompt opens the editor via Edit rule... so users can save glob shorthand", async () => {
+test("runStructuredPrompt opens the editor directly so users can save glob shorthand", async () => {
 	const notices: string[] = [];
-	const previews: string[] = [];
+	const editorTitles: string[] = [];
 	const prefills: string[] = [];
-	const selects = ["Edit rule...", "Save allow (user)", "Edit", "Confirm"];
-	const edits = ["bash(*)", "git_write(stage:*)", "git_write(commit:*)", "git_write(commit:*)"];
+	const selects = ["Save allow (user)"];
+	const edits = ["bash(*)", "git_write(stage:*)", "git_write(commit:*)"];
 	const io = {
-		select: async (title: string) => {
-			previews.push(title);
-			return selects.shift();
-		},
-		editor: async (_title: string, prefill: string, _signal: AbortSignal, noteFor?: (text: string) => string | undefined) => {
+		select: async () => selects.shift(),
+		editor: async (title: string, prefill: string, _signal: AbortSignal, noteFor?: (text: string) => string | undefined) => {
+			editorTitles.push(title);
 			prefills.push(prefill);
 			const next = edits.shift();
 			if (next !== undefined && noteFor) noteFor(next);
@@ -1580,7 +1516,6 @@ test("runStructuredPrompt opens the editor via Edit rule... so users can save gl
 		canSaveAllow: true,
 		canSaveDeny: true,
 		defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
-		defaultParsed: [{ tool: "git_write", subject: `commit:${STRUCTURED_CWD}`, match: "exact" }],
 		references: [`commit:${STRUCTURED_CWD}`],
 		destination: (scope) => scope === "user" ? "/home/user/.pi/agent/guard.json" : `${STRUCTURED_CWD}/.pi/guard.local.json`,
 		parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
@@ -1598,16 +1533,14 @@ test("runStructuredPrompt opens the editor via Edit rule... so users can save gl
 	assert.equal(prefills[0], `git_write(commit:${STRUCTURED_CWD})`);
 	assert.equal(prefills[1], "bash(*)");
 	assert.equal(prefills[2], "git_write(stage:*)");
-	assert.equal(prefills[3], "git_write(commit:*)");
 	assert.ok(notices.some((n) => n.includes("rule tool must be git_write")));
 	assert.ok(notices.some((n) => n.includes("does not match commit")));
-	assert.match(previews[2], /git_write\(commit:\*\)/);
-	assert.match(previews[2], /not limited to the exact effect shown/);
+	assert.match(editorTitles[0], /Destination: \/home\/user\/\.pi\/agent\/guard\.json/);
 });
 
-test("runStructuredPrompt denies without saving when the editor is cancelled or submitted empty", async () => {
+test("runStructuredPrompt returns to the menu when the editor is cancelled or submitted empty", async () => {
 	for (const submitted of [undefined, "   \n  "]) {
-		const selects = ["Edit rule...", "Save allow (project)"];
+		const selects = ["Save allow (project)", undefined];
 		const outcome = await runStructuredPrompt({
 			io: {
 				select: async () => selects.shift(),
@@ -1622,22 +1555,22 @@ test("runStructuredPrompt denies without saving when the editor is cancelled or 
 			canSaveAllow: true,
 			canSaveDeny: true,
 			defaultRules: [`git_write(commit:${STRUCTURED_CWD})`],
-			defaultParsed: [{ tool: "git_write", subject: `commit:${STRUCTURED_CWD}`, match: "exact" }],
 			references: [`commit:${STRUCTURED_CWD}`],
 			destination: () => `${STRUCTURED_CWD}/.pi/guard.local.json`,
 			parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
 			validateRules: () => ({ ok: true }),
 		});
 		assert.deepEqual(outcome, { kind: "deny", explicit: false });
+		assert.equal(selects.length, 0, "top-level menu reopened after editor cancellation");
 	}
 });
 
-test("runStructuredPrompt omits persistent saves and Edit rule... when isRemoteWrite is true", async () => {
+test("runStructuredPrompt omits persistent saves when isRemoteWrite is true and keeps Allow for this session with editor", async () => {
 	const seenOptions: string[][] = [];
 	const outcome = await runStructuredPrompt({
 		io: {
 			select: async (_title, options) => { seenOptions.push(options); return "Allow for this session"; },
-			editor: async () => undefined,
+			editor: async (_title, prefill) => prefill,
 			inputText: async () => undefined,
 			notify: () => {},
 		},
@@ -1651,7 +1584,6 @@ test("runStructuredPrompt omits persistent saves and Edit rule... when isRemoteW
 		canSaveAllow: true,
 		canSaveDeny: true,
 		defaultRules: ["gh_write(pr_comment:1)"],
-		defaultParsed: [{ tool: "gh_write", subject: "pr_comment:1", match: "exact" }],
 		references: ["pr_comment:1"],
 		destination: () => `${STRUCTURED_CWD}/.pi/guard.local.json`,
 		parseRules: (text) => parseStructuredRuleLines(text, "gh_write"),
@@ -1695,22 +1627,10 @@ test("runRemoteRulePrompt supports editor-backed allow/deny saves and direct-con
 		destination: (scope) => scope === "project" ? "/home/user/proj/.pi/guard.local.json" : "~/.pi/agent/guard.json",
 	});
 
-	// 1-keypress allow save.
-	{
-		const { io } = makeIO({ select: ["Save allow (project)"] });
-		const outcome = await runRemoteRulePrompt(wfDeps(io));
-		assert.equal(outcome.kind, "save");
-		if (outcome.kind === "save") {
-			assert.equal(outcome.intent, "allow");
-			assert.equal(outcome.scope, "project");
-			assert.deepEqual(outcome.rules, ["web_fetch(https://docs.example.com/*)"]);
-		}
-	}
-
-	// Editor-backed allow save with edit loop via Edit rule...
+	// Editor-backed allow save with edit loop directly from top-level menu
 	{
 		const { io, calls } = makeIO({
-			select: ["Edit rule...", "Save allow (project)", "Confirm"],
+			select: ["Save allow (project)"],
 			editor: ["WebFetch(https://docs.example.com/*)", "web_fetch(https://docs.example.com/*)"],
 		});
 		const outcome = await runRemoteRulePrompt(wfDeps(io));
@@ -1721,11 +1641,16 @@ test("runRemoteRulePrompt supports editor-backed allow/deny saves and direct-con
 			assert.deepEqual(outcome.rules, ["web_fetch(https://docs.example.com/*)"]);
 		}
 		assert.equal(calls.notify.length, 1);
+		assert.match(calls.editor[0], /Destination: \/home\/user\/proj\/\.pi\/guard\.local\.json/);
+		assert.equal(calls.select.length, 1);
 	}
 
-	// isRemoteWrite omits persistent saves and Edit rule..., keeps burst and session allow.
+	// isRemoteWrite omits persistent saves, keeps burst and session allow (via editor).
 	{
-		const { io, calls } = makeIO({ select: ["Allow for this session"] });
+		const { io, calls } = makeIO({
+			select: ["Allow for this session"],
+			editor: ["web_fetch(https://docs.example.com/*)"],
+		});
 		const outcome = await runRemoteRulePrompt({
 			...wfDeps(io),
 			queuedCount: 2,
@@ -1736,10 +1661,11 @@ test("runRemoteRulePrompt supports editor-backed allow/deny saves and direct-con
 		assert.deepEqual(calls.select[0].split("\n@@")[1].split("|"), ["Allow once", "Allow all 2 queued", "Allow for this session", "Deny (steer)"]);
 	}
 
-	// Editor cancellation on allow save approves once without saving.
+	// Editor cancellation on allow save returns to the top-level menu.
 	{
-		const { io } = makeIO({ select: ["Edit rule...", "Save allow (user)"], editor: [undefined] });
+		const { io, calls } = makeIO({ select: ["Save allow (user)", "Allow once"], editor: [undefined] });
 		assert.deepEqual(await runRemoteRulePrompt(wfDeps(io)), { kind: "allow-once" });
+		assert.equal(calls.select.length, 2);
 	}
 });
 
@@ -1762,39 +1688,18 @@ test("runReadGrantPrompt offers Allow all N queued only when allowOnce && queued
 	}
 });
 
-test("Back navigation out of Edit rule... returns to the top menu", async () => {
+test("Esc from rule editor returns to the top menu", async () => {
 	// runExecutionPrompt
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Back", "Allow once"] });
-		const command = "npm test";
-		const policy = makePolicy();
-		const call = shellCall(command);
-		const analysis = analysisForSync(command);
-		const explanation = explainHostShellCommandPolicy(call, policy, analysis);
-		const outcome = await runExecutionPrompt({
-			io,
-			signal: signal(),
-			toolName: "bash",
-			command,
-			decision: { action: "prompt", reason: "prompts" },
-			explanation,
-			allowPlan: planAllowSavePolicy(call, policy, explanation, analysis),
-			denySaveSupported: true,
-			shell: "host-bash",
-			scopes: ["project", "user"],
-			parseRules: (text) => parseShellRuleLines(text, "host-bash"),
-			validateRules: (intent, rules) => validateShellSavePolicy(call, policy, intent, rules, analysis),
-			validateAllowSave: (rules, ids) => validateShellAllowSavePolicy(call, policy, rules, ids, analysis),
-			denyRulesFor: (ids) => planDenyRulesPolicy(call, explanation, ids),
-			destination: (scope) => scope === "project" ? "/home/user/proj/.pi/guard.local.json" : "~/.pi/agent/guard.json",
-		});
+		const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], editor: [undefined] });
+		const outcome = await runExecutionPrompt(baseExecutionDeps({ io }));
 		assert.deepEqual(outcome, { kind: "allow-once" });
-		assert.equal(calls.select.length, 3);
+		assert.equal(calls.select.length, 2);
 	}
 
 	// runStructuredPrompt
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Back", "Allow once"] });
+		const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], editor: [undefined] });
 		const outcome = await runStructuredPrompt({
 			io,
 			signal: signal(),
@@ -1804,19 +1709,18 @@ test("Back navigation out of Edit rule... returns to the top menu", async () => 
 			canSaveAllow: true,
 			canSaveDeny: true,
 			defaultRules: ["git_write(stage:a.ts)"],
-			defaultParsed: [{ tool: "git_write", subject: "stage:a.ts" }],
 			references: ["stage:a.ts"],
 			destination: (scope) => scope === "project" ? "/home/user/proj/.pi/guard.local.json" : "~/.pi/agent/guard.json",
 			parseRules: (text) => parseStructuredRuleLines(text, "git_write"),
 			validateRules: () => ({ ok: true }),
 		});
 		assert.deepEqual(outcome, { kind: "allow-once" });
-		assert.equal(calls.select.length, 3);
+		assert.equal(calls.select.length, 2);
 	}
 
 	// runRemoteRulePrompt
 	{
-		const { io, calls } = makeIO({ select: ["Edit rule...", "Back", "Allow once"] });
+		const { io, calls } = makeIO({ select: ["Save allow (project)", "Allow once"], editor: [undefined] });
 		const outcome = await runRemoteRulePrompt({
 			io,
 			signal: signal(),
@@ -1834,6 +1738,6 @@ test("Back navigation out of Edit rule... returns to the top menu", async () => 
 			destination: (scope) => scope === "project" ? "/home/user/proj/.pi/guard.local.json" : "~/.pi/agent/guard.json",
 		});
 		assert.deepEqual(outcome, { kind: "allow-once" });
-		assert.equal(calls.select.length, 3);
+		assert.equal(calls.select.length, 2);
 	}
 });
