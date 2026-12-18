@@ -26,7 +26,7 @@ import { parseMcpRuleLines, parseReadRootInput, parseShellRuleLines, parseStruct
 import { analyzeHostCommand, preloadShellAst, shellAstStatus, type ShellCommandAnalysis } from "./policy/shellast.ts";
 import { createSessionState, footerLabel, mapToolCallToGuardCall, profileChangeAllowed, profileEventPayload, setProfile, toPolicyState, type GuardCall, type GuardSessionState } from "./policy/state.ts";
 import { adaptStructuredCall, decideStructuredCall, executionEffects, executionIdentity, STRUCTURED_ADAPTERS, STRUCTURED_AUTHORIZATION, structuredAuthorizationHandler, structuredEffectSafety, type StructuredAdapter, type StructuredRegistry } from "./policy/structured.ts";
-import { runExecutionPrompt, runReadGrantPrompt, runRemoteRulePrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptDisplay, structuredPromptTitle, type PromptFlowIO } from "./prompt-flow.ts";
+import { runExecutionPrompt, runReadGrantPrompt, runRemoteRulePrompt, runStructuredPrompt, runWriteEditPrompt, structuredPromptTexts, type PromptFlowIO } from "./prompt-flow.ts";
 import { buildPromptRecord, extractPromptRecords, formatPromptSummary, hostShellSubjects, promptActionFor, promptCallSubjects, promptCallText, promptRefusal, PromptRefusalError, recordedRefusal, refusalOutcomeFor, refusalReason, RuntimeNotReadyError, summarizePromptRecords, writePromptRecord, type PromptAction, type PromptOutcome, type PromptRecord, type PromptRecordBase } from "./prompt-record.ts";
 import { pathWithinScope, resolveWorkspaceScope, scopeContains, SessionGrantStore, type SessionGrantScope } from "./session-grants.ts";
 
@@ -813,13 +813,15 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				call: original,
 				cwd,
 			};
+			let texts: { title: string; display: string } | undefined;
+			const promptTexts = () => (texts ??= structuredPromptTexts(titleInput));
 			const base = (): PromptRecordBase => ({
 				tool,
 				class: "structured",
 				kind: "structured",
 				action: decision.action,
 				subjects,
-				display: structuredPromptDisplay(titleInput),
+				display: promptTexts().display,
 				effects: executionEffects(original),
 				reason: decision.reason,
 				profile: sessionProfile(),
@@ -837,7 +839,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				recordPrompt(ctx, () => buildPromptRecord(base(), "headless-deny"));
 				throw recordedRefusal("guard: headless structured prompts deny");
 			}
-			const title = structuredPromptTitle(titleInput);
+			const { title } = promptTexts();
 			if (validRuleTool) {
 				if (!defaultRuleStrings) {
 					const uniqueSubjects = dedupe(subjects);

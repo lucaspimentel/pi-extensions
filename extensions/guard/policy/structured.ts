@@ -119,7 +119,7 @@ export async function executeStructured<TInput, TResult>(
 export type StructuredEffect =
 	| { kind: "local-read" | "local-write-reversible" | "local-write-destructive"; path: string; subject: string; label: string }
 	| { kind: "local-exec"; path: string; subject: string; label: string; args?: readonly string[] }
-	| { kind: "remote-write"; subject: string; label: string };
+	| { kind: "remote-write"; subject: string; label: string; targets?: readonly string[] };
 
 export interface StructuredCall {
 	/** Stable, adapter-defined encoding of every execution-relevant argument. */
@@ -128,8 +128,8 @@ export interface StructuredCall {
 	summary: string;
 	/** Display-only working directory for the call. Never authorizes. */
 	directory?: string;
-	/** Display-only hint: the summary names the effect targets. */
-	summaryCoversEffects?: boolean;
+	/** Display-only opt-out: always show effect rows instead of collapsing covered effects. */
+	showEffectRows?: boolean;
 	effects: readonly StructuredEffect[];
 }
 
@@ -151,8 +151,8 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 		throw new Error("invalid structured call");
 	}
 	if (typeof call.summary !== "string" || !call.summary.trim()) throw new Error("invalid structured call summary");
-	if (call.summaryCoversEffects !== undefined && typeof call.summaryCoversEffects !== "boolean") {
-		throw new Error("invalid structured call summaryCoversEffects");
+	if (call.showEffectRows !== undefined && typeof call.showEffectRows !== "boolean") {
+		throw new Error("invalid structured call showEffectRows");
 	}
 	if (call.directory !== undefined && (typeof call.directory !== "string" || !call.directory.trim())) {
 		throw new Error("invalid structured call directory");
@@ -160,7 +160,17 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 	const effects: StructuredEffect[] = call.effects.map((effect) => {
 		if (!effect || typeof effect !== "object" || typeof effect.subject !== "string" || !effect.subject) throw new Error("invalid structured effect");
 		if (typeof effect.label !== "string" || !effect.label.trim()) throw new Error("invalid structured effect label");
-		if (effect.kind === "remote-write") return { kind: effect.kind, subject: effect.subject, label: effect.label };
+		if (effect.kind === "remote-write") {
+			if (effect.targets !== undefined && (!Array.isArray(effect.targets) || effect.targets.length === 0 || effect.targets.some((t: unknown) => typeof t !== "string" || !t))) {
+				throw new Error("invalid structured remote-write targets");
+			}
+			return {
+				kind: effect.kind,
+				subject: effect.subject,
+				label: effect.label,
+				...(effect.targets !== undefined ? { targets: [...effect.targets] } : {}),
+			};
+		}
 		if (effect.kind === "local-exec" && typeof effect.path === "string" && effect.path.trim()) {
 			if (effect.args !== undefined && (!Array.isArray(effect.args) || effect.args.some((a: unknown) => typeof a !== "string"))) {
 				throw new Error("invalid structured local-exec args");
@@ -185,7 +195,7 @@ export function adaptStructuredCall(adapter: StructuredAdapter, input: unknown, 
 		identity: call.identity,
 		summary: call.summary,
 		...(call.directory !== undefined ? { directory: call.directory } : {}),
-		...(call.summaryCoversEffects !== undefined ? { summaryCoversEffects: call.summaryCoversEffects } : {}),
+		...(call.showEffectRows !== undefined ? { showEffectRows: call.showEffectRows } : {}),
 		effects,
 	};
 }

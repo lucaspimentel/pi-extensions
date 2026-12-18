@@ -40,7 +40,7 @@ function lockHolder(home: string, cwd: string) {
 
 const adapter = (input: any) => {
 	if (!input || typeof input.source !== "string" || typeof input.destination !== "string") throw new Error("bad input");
-	return { identity: JSON.stringify(input), summary: `copy ${input.source} to ${input.destination}`, effects: [
+	return { identity: JSON.stringify(input), summary: `copy ${input.source} to ${input.destination}`, showEffectRows: true, effects: [
 		{ kind: "local-read" as const, path: input.source, subject: `read:${input.source}`, label: "read" },
 		{ kind: "local-write-destructive" as const, path: input.destination, subject: `write:${input.destination}`, label: "write" },
 	] };
@@ -48,12 +48,12 @@ const adapter = (input: any) => {
 
 const readAdapter = (input: any) => {
 	if (!input || typeof input.path !== "string") throw new Error("bad input");
-	return { identity: JSON.stringify(input), summary: `read ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-read" as const, path: input.path, subject: input.path, label: "read" }] };
+	return { identity: JSON.stringify(input), summary: `read ${input.path}`, effects: [{ kind: "local-read" as const, path: input.path, subject: input.path, label: "read" }] };
 };
 
 const writeAdapter = (input: any) => {
 	if (!input || typeof input.path !== "string") throw new Error("bad input");
-	return { identity: JSON.stringify(input), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] };
+	return { identity: JSON.stringify(input), summary: `write ${input.path}`, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] };
 };
 
 async function harness(fn: (h: any) => Promise<void>, selectedAdapter: any = adapter, beforeGuard?: (token: any) => void, toolName = "test_copy") {
@@ -573,7 +573,6 @@ test("nested codemode structured prompts show (from codemode script) in Why: eve
 		identity: JSON.stringify(input),
 		directory: cwd,
 		summary: input.command,
-		summaryCoversEffects: true,
 		effects: [{ kind: "local-exec" as const, path: cwd, subject: input.command, label: "run" }],
 	});
 	await harness(async ({ api, ctx, entries, executed }) => {
@@ -614,13 +613,13 @@ test("a structured call with no summary fails closed before any dialog", async (
 
 test("display-only changes never block the call, execution changes never pass", async () => {
 	let counter = 0;
-	const driftingSummary = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path} (${++counter})`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] });
+	const driftingSummary = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path} (${++counter})`, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: input.path, label: "write" }] });
 	await harness(async ({ call, answers, ctx }) => {
 		answers.push("Allow once");
 		assert.equal(await call({ path: join(ctx.cwd, "a") }), undefined, "a changing summary is display only");
 	}, driftingSummary);
 	let subjectCounter = 0;
-	const driftingSubject = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path}`, summaryCoversEffects: true, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: `${input.path}:${++subjectCounter}`, label: "write" }] });
+	const driftingSubject = (input: any) => ({ identity: JSON.stringify({ path: input.path }), summary: `write ${input.path}`, effects: [{ kind: "local-write-destructive" as const, path: input.path, subject: `${input.path}:${++subjectCounter}`, label: "write" }] });
 	await harness(async ({ call, answers, ctx }) => {
 		answers.push("Allow once");
 		const result = await call({ path: join(ctx.cwd, "a") });

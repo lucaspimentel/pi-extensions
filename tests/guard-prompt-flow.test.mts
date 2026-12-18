@@ -1239,6 +1239,7 @@ function structuredCall(call: Partial<StructuredCall> & Pick<StructuredCall, "ef
 test("a structured title renders Allow <tool>?, summary, effect rows, and conditional Why:", () => {
 	const call = structuredCall({
 		summary: "copy ./a.txt to ./b.txt and push main to origin",
+		showEffectRows: true,
 		effects: [
 			{ kind: "local-read", path: `${STRUCTURED_CWD}/a.txt`, subject: `copy:read:${STRUCTURED_CWD}/a.txt`, label: "read" },
 			{ kind: "local-write-reversible", path: `${STRUCTURED_CWD}/b.txt`, subject: `copy:write:${STRUCTURED_CWD}/b.txt`, label: "write" },
@@ -1273,7 +1274,6 @@ test("single local-exec renders unified layout, grouped Directory:/Why:, and unc
 	const execCall = (path: string, subject = "node --test") => structuredCall({
 		directory: path,
 		summary: subject,
-		summaryCoversEffects: true,
 		effects: [{ kind: "local-exec", path, subject, label: "exec" }],
 	});
 	assert.equal(
@@ -1330,25 +1330,24 @@ test("single local-exec renders unified layout, grouped Directory:/Why:, and unc
 
 test("effects collapse into the summary only when verified per effect", () => {
 	const title = (call: StructuredCall) => structuredPromptTitle({ tool: "test_tool", headline: "requires approval", call, cwd: STRUCTURED_CWD });
-	const local = (path: string, summary: string, covers?: boolean) => structuredCall({
+	const local = (path: string, summary: string, showEffectRows?: boolean) => structuredCall({
 		summary,
-		...(covers !== undefined ? { summaryCoversEffects: covers } : {}),
+		...(showEffectRows !== undefined ? { showEffectRows } : {}),
 		effects: [{ kind: "local-write-destructive", path, subject: `remove:${path}`, label: "remove" }],
 	});
-	// Flag set and the shortened target is a whole token of the summary.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x", true)).split("\n").length, 2);
-	// No flag: the row is shown with (destructive).
-	const uncollapsed = title(local(`${STRUCTURED_CWD}/x`, "remove ./x")).split("\n");
+	// Verified shortened target collapses by default.
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove ./x")).split("\n").length, 2);
+	// showEffectRows opts out of collapsing and renders the row with (destructive).
+	const uncollapsed = title(local(`${STRUCTURED_CWD}/x`, "remove ./x", true)).split("\n");
 	assert.equal(uncollapsed.length, 3);
 	assert.equal(uncollapsed[2], "  remove ./x (destructive)");
-	// Flag set but the summary names something else.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove a file", true)).split("\n").length, 3);
-	// Flag set but the summary only mentions a longer path ending in the same text.
-	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove /elsewhere/x", true)).split("\n").length, 3);
+	// Summary names something else -> row stays visible.
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove a file")).split("\n").length, 3);
+	// Summary only mentions a longer path ending in the same text -> row stays visible.
+	assert.equal(title(local(`${STRUCTURED_CWD}/x`, "remove /elsewhere/x")).split("\n").length, 3);
 	// Two effects collapse when the summary names both targets.
 	const twoEffects = structuredCall({
 		summary: "move ./a to ./b",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/a`, subject: "move:source:a", label: "move from" },
 			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/b`, subject: "move:destination:b", label: "move to" },
@@ -1358,7 +1357,6 @@ test("effects collapse into the summary only when verified per effect", () => {
 	// Partial coverage collapses only covered effects and shows uncovered ones.
 	const partial = structuredCall({
 		summary: "move ./a to ./other",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/a`, subject: "move:source:a", label: "move from" },
 			{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/b`, subject: "move:destination:b", label: "move to" },
@@ -1369,14 +1367,12 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const forgedDir = structuredCall({
 		directory: "/tmp/forged",
 		summary: "remove ./x",
-		summaryCoversEffects: true,
 		effects: [{ kind: "local-write-destructive", path: `${STRUCTURED_CWD}/x`, subject: "remove:x", label: "remove" }],
 	});
 	assert.equal(title(forgedDir), "Allow test_tool?\n  remove ./x");
 	const dirtyDir = structuredCall({
 		directory: `${STRUCTURED_CWD}\nfake`,
 		summary: "stage a.ts",
-		summaryCoversEffects: true,
 		effects: [{ kind: "local-write-reversible", path: `${STRUCTURED_CWD}\nfake`, subject: "stage", label: "stage" }],
 	});
 	assert.doesNotMatch(title(dirtyDir), /Directory:/);
@@ -1385,7 +1381,6 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const inSubRepo = structuredCall({
 		directory: subRepo,
 		summary: "stage a.ts",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: subRepo, subject: `stage:${subRepo}`, label: "stage" },
 			{ kind: "local-write-reversible", path: `${subRepo}/a.ts`, subject: `stage:${subRepo}/a.ts`, label: "stage" },
@@ -1395,7 +1390,6 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const multiInSubRepo = structuredCall({
 		directory: subRepo,
 		summary: "stage 2 paths",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: subRepo, subject: `stage:${subRepo}`, label: "stage" },
 			{ kind: "local-write-reversible", path: `${subRepo}/a.ts`, subject: `stage:${subRepo}/a.ts`, label: "stage" },
@@ -1407,48 +1401,49 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const escaping = structuredCall({
 		directory: subRepo,
 		summary: "stage ../outside.ts",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: subRepo, subject: `stage:${subRepo}`, label: "stage" },
 			{ kind: "local-write-reversible", path: `${STRUCTURED_CWD}/outside.ts`, subject: `stage:${STRUCTURED_CWD}/outside.ts`, label: "stage" },
 		],
 	});
 	assert.match(title(escaping), /stage \.\/outside\.ts/);
-	// Remote-write segment matching.
-	const remote = (summary: string, subject = "comment:datadog/x#1") => structuredCall({
+	// Remote-write declared target matching.
+	const remote = (summary: string, subject = "comment:datadog/x#1", targets: readonly string[] = ["datadog/x#1"]) => structuredCall({
 		summary,
-		summaryCoversEffects: true,
-		effects: [{ kind: "remote-write", subject, label: "comment" }],
+		effects: [{ kind: "remote-write", subject, label: "comment", targets }],
 	});
 	assert.equal(title(remote("comment on DataDog/x#1")).split("\n").length, 2);
 	assert.equal(title(remote("comment on datadog/x#10")).split("\n").length, 3);
-	assert.equal(title(remote("comment on datadog/x#1", "comment:datadog/x#1:work_emu")).split("\n").length, 3);
-	assert.equal(title(remote("edit o/r#7: title", "pr-edit:o/r#7")).split("\n").length, 2);
-	assert.equal(title(remote("create PR feat -> main on o/r", "pr-create:o/r:feat->main")).split("\n").length, 2);
-	assert.equal(title(remote("rerun run 42 on o/r", "run-rerun:o/r#run-42")).split("\n").length, 2);
-	// git_write push with activeDirectory stripped, including refspec and Windows-style drive-letter path.
+	assert.equal(title(remote("comment on datadog/x#1", "comment:datadog/x#1:work_emu", ["datadog/x#1", "work_emu"])).split("\n").length, 3);
+	assert.equal(title(remote("edit o/r#7: title", "pr-edit:o/r#7", ["o/r#7"])).split("\n").length, 2);
+	assert.equal(title(remote("create PR feat -> main on o/r", "pr-create:o/r:feat->main", ["o/r", "feat", "main"])).split("\n").length, 2);
+	assert.equal(title(remote("rerun run 42 on o/r", "run-rerun:o/r#run-42", ["o/r", "run 42"])).split("\n").length, 2);
+	// Remote-write without targets only collapses on exact subject match.
+	assert.equal(title(structuredCall({
+		summary: "comment on DataDog/x#1",
+		effects: [{ kind: "remote-write", subject: "comment:datadog/x#1", label: "comment" }],
+	})).split("\n").length, 3);
+	// git_write push with activeDirectory and declared remote targets, including refspec and Windows-style drive-letter path.
 	const winDir = "C:\\work\\repo";
 	const winPush = structuredCall({
 		directory: winDir,
 		summary: "push HEAD:refs/heads/main to origin",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: winDir, subject: `push:${winDir}`, label: "update refs" },
-			{ kind: "remote-write", subject: `push:${winDir}:origin:HEAD:refs/heads/main`, label: "push HEAD:refs/heads/main to origin" },
+			{ kind: "remote-write", subject: `push:${winDir}:origin:HEAD:refs/heads/main`, label: "push HEAD:refs/heads/main to origin", targets: ["origin", "HEAD:refs/heads/main"] },
 		],
 	});
 	assert.equal(title(winPush), "Allow test_tool?\n  push HEAD:refs/heads/main to origin\n\nDirectory: C:\\work\\repo");
 	// A raw target never matches inside a longer path.
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a.bak", true)).split("\n").length, 3);
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/ab", true)).split("\n").length, 3);
-	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a", true)).split("\n").length, 2);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a.bak")).split("\n").length, 3);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/ab")).split("\n").length, 3);
+	assert.equal(title(local("/elsewhere/a", "remove /elsewhere/a")).split("\n").length, 2);
 	// A path with spaces still collapses, raw or shortened.
-	assert.equal(title(local("/elsewhere/my dir", "remove /elsewhere/my dir", true)).split("\n").length, 2);
-	assert.equal(title(local(`${STRUCTURED_CWD}/my dir`, "remove ./my dir", true)).split("\n").length, 2);
+	assert.equal(title(local("/elsewhere/my dir", "remove /elsewhere/my dir")).split("\n").length, 2);
+	assert.equal(title(local(`${STRUCTURED_CWD}/my dir`, "remove ./my dir")).split("\n").length, 2);
 	// Single-anchor relative collapse when call.directory is omitted.
 	const singleAnchor = structuredCall({
 		summary: `stage ${subRepo} a.ts`,
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: subRepo, subject: `stage:${subRepo}`, label: "stage" },
 			{ kind: "local-write-reversible", path: `${subRepo}/a.ts`, subject: `stage:${subRepo}/a.ts`, label: "stage" },
@@ -1459,7 +1454,6 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const otherSub = `${STRUCTURED_CWD}/other`;
 	const multiAnchor = structuredCall({
 		summary: "move ./sub to ./other",
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-reversible", path: subRepo, subject: `move:${subRepo}`, label: "move from" },
 			{ kind: "local-write-reversible", path: otherSub, subject: `move:${otherSub}`, label: "move to" },
@@ -1472,7 +1466,6 @@ test("effects collapse into the summary only when verified per effect", () => {
 	const longB = `${STRUCTURED_CWD}/${"b".repeat(160)}`;
 	const overBudget = structuredCall({
 		summary: `move ${longA} to ${longB}`,
-		summaryCoversEffects: true,
 		effects: [
 			{ kind: "local-write-destructive", path: longA, subject: `move:source:${longA}`, label: "move from" },
 			{ kind: "local-write-destructive", path: longB, subject: `move:destination:${longB}`, label: "move to" },
@@ -1483,9 +1476,9 @@ test("effects collapse into the summary only when verified per effect", () => {
 	assert.match(overBudgetLines[2], /^  move from /);
 	assert.match(overBudgetLines[3], /^  move to /);
 	// A target or summary holding a control character never collapses.
-	const escaped = local(`${STRUCTURED_CWD}/a\u001bb`, `remove ./a\u001bb`, true);
+	const escaped = local(`${STRUCTURED_CWD}/a\u001bb`, `remove ./a\u001bb`);
 	assert.equal(title(escaped).split("\n").length, 3);
-	const dirtySummary = local(`${STRUCTURED_CWD}/x`, "remove ./x\nspoof", true);
+	const dirtySummary = local(`${STRUCTURED_CWD}/x`, "remove ./x\nspoof");
 	assert.equal(title(dirtySummary).split("\n").length, 3);
 });
 

@@ -232,7 +232,9 @@ test("structured adapters reject malformed output and production enrolls exec, f
 		[{ identity: "x", effects: [] }, /invalid structured call$/],
 		[{ identity: "x", effects: [effect] }, /summary/],
 		[{ identity: "x", summary: "   ", effects: [effect] }, /summary/],
-		[{ identity: "x", summary: "write a", summaryCoversEffects: "yes", effects: [effect] }, /summaryCoversEffects/],
+		[{ identity: "x", summary: "write a", showEffectRows: "yes", effects: [effect] }, /showEffectRows/],
+		[{ identity: "x", summary: "write a", effects: [{ kind: "remote-write", subject: "s", label: "l", targets: [] as any }] }, /targets/],
+		[{ identity: "x", summary: "write a", effects: [{ kind: "remote-write", subject: "s", label: "l", targets: [""] }] }, /targets/],
 		[{ identity: "x", summary: "write a", directory: "", effects: [effect] }, /directory/],
 		[{ identity: "x", summary: "write a", directory: "   ", effects: [effect] }, /directory/],
 		[{ identity: "x", summary: "write a", directory: 123, effects: [effect] }, /directory/],
@@ -254,7 +256,7 @@ test("execution identity ignores display text and follows the execution argument
 			{ kind: "local-write", path: "/work/b", subject: "move:destination:/work/b", label: "move to" },
 		],
 	};
-	const cosmetic: StructuredCall = { ...base, directory: "/work/other", summary: "move things around", summaryCoversEffects: true, effects: base.effects.map((effect) => ({ ...effect, label: "renamed label" })) as any };
+	const cosmetic: StructuredCall = { ...base, directory: "/work/other", summary: "move things around", showEffectRows: true, effects: base.effects.map((effect) => ({ ...effect, label: "renamed label" })) as any };
 	assert.equal(executionIdentity(base), executionIdentity(cosmetic));
 	const changedSubject: StructuredCall = { ...base, effects: [base.effects[0], { ...base.effects[1], subject: "move:destination:/work/c" }] as any };
 	const changedPath: StructuredCall = { ...base, effects: [base.effects[0], { ...base.effects[1], path: "/work/c" }] as any };
@@ -321,7 +323,7 @@ test("structured decisions aggregate safety and rule effects without bypassing g
 });
 
 test("cross-scope precedence: deny > ask > allow across user and project scopes", () => {
-	const call = adaptStructuredCall(() => ({ identity: "c", summary: "commit", summaryCoversEffects: true, effects: [
+	const call = adaptStructuredCall(() => ({ identity: "c", summary: "commit", effects: [
 		{ kind: "local-write-destructive", path: "/work", subject: "commit:/work", label: "commit" },
 	] }), {}, "/work");
 	const safe = () => ({ action: "allow" as const, reason: "safe" });
@@ -336,8 +338,8 @@ test("cross-scope precedence: deny > ask > allow across user and project scopes"
 });
 
 test("decideStructuredCall auto-allows safe local-read effects without an allow rule", () => {
-	const readCall = adaptStructuredCall(() => ({ identity: "read", summary: "list /work/a", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/work/a", subject: "ls:/work/a", label: "list" }] }), {}, "/work");
-	const writeCall = adaptStructuredCall(() => ({ identity: "write", summary: "remove /work/b", summaryCoversEffects: true, effects: [{ kind: "local-write-destructive", path: "/work/b", subject: "remove:/work/b", label: "remove" }] }), {}, "/work");
+	const readCall = adaptStructuredCall(() => ({ identity: "read", summary: "list /work/a", effects: [{ kind: "local-read", path: "/work/a", subject: "ls:/work/a", label: "list" }] }), {}, "/work");
+	const writeCall = adaptStructuredCall(() => ({ identity: "write", summary: "remove /work/b", effects: [{ kind: "local-write-destructive", path: "/work/b", subject: "remove:/work/b", label: "remove" }] }), {}, "/work");
 	const empty = mergeConfig({}, {}, "/work");
 	assert.equal(decideStructuredCall("fs_list", readCall, empty, () => ({ action: "allow", reason: "safe" })).action, "allow");
 	assert.equal(decideStructuredCall("fs_manage", writeCall, empty, () => ({ action: "allow", reason: "safe" })).action, "prompt");
@@ -365,7 +367,7 @@ test("structuredEffectSafety lets allow rules work in default/auto while keeping
 	const evalCall = (tool: string, call: StructuredCall, policy: PolicyState) =>
 		decideStructuredCall(tool, call, policy.config, (effect, ruleOverride) => structuredEffectSafety(tool, effect, policy, ruleOverride));
 
-	const inRootWrite = adaptStructuredCall(() => ({ identity: "w", summary: "mkdir", summaryCoversEffects: true, effects: [{ kind: "local-write-reversible", path: "/work/dir", subject: "mkdir:/work/dir", label: "mkdir" }] }), {}, "/work");
+	const inRootWrite = adaptStructuredCall(() => ({ identity: "w", summary: "mkdir", effects: [{ kind: "local-write-reversible", path: "/work/dir", subject: "mkdir:/work/dir", label: "mkdir" }] }), {}, "/work");
 	const remoteWrite = adaptStructuredCall(() => ({ identity: "r", summary: "comment", effects: [{ kind: "remote-write", subject: "pr_comment:o/r#1", label: "comment" }] }), {}, "/work");
 
 	// With allow rule: work/yolo allow in-root writes and remote writes; readonly still denies.
@@ -382,16 +384,16 @@ test("structuredEffectSafety lets allow rules work in default/auto while keeping
 	assert.equal(evalCall("gh_write", remoteWrite, policyFor("work", empty)).action, "prompt", "unruled remote in work");
 
 	// Hard gates still hold even with tool-wide allow rules:
-	const protectedWrite = adaptStructuredCall(() => ({ identity: "p", summary: "edit .git", summaryCoversEffects: true, effects: [{ kind: "local-write-destructive", path: "/work/.git/config", subject: "remove:/work/.git/config", label: "remove" }] }), {}, "/work");
+	const protectedWrite = adaptStructuredCall(() => ({ identity: "p", summary: "edit .git", effects: [{ kind: "local-write-destructive", path: "/work/.git/config", subject: "remove:/work/.git/config", label: "remove" }] }), {}, "/work");
 	assert.equal(evalCall("fs_manage", protectedWrite, policyFor("work")).action, "prompt");
 
-	const outOfRootWrite = adaptStructuredCall(() => ({ identity: "o", summary: "mkdir outside", summaryCoversEffects: true, effects: [{ kind: "local-write-reversible", path: "/outside/dir", subject: "mkdir:/outside/dir", label: "mkdir" }] }), {}, "/work");
+	const outOfRootWrite = adaptStructuredCall(() => ({ identity: "o", summary: "mkdir outside", effects: [{ kind: "local-write-reversible", path: "/outside/dir", subject: "mkdir:/outside/dir", label: "mkdir" }] }), {}, "/work");
 	assert.equal(evalCall("fs_manage", outOfRootWrite, policyFor("work")).action, "prompt");
 
-	const maskedRead = adaptStructuredCall(() => ({ identity: "m", summary: "stat .env", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/work/.env", subject: "stat:/work/.env", label: "stat" }] }), {}, "/work");
+	const maskedRead = adaptStructuredCall(() => ({ identity: "m", summary: "stat .env", effects: [{ kind: "local-read", path: "/work/.env", subject: "stat:/work/.env", label: "stat" }] }), {}, "/work");
 	assert.equal(evalCall("fs_list", maskedRead, policyFor("work")).action, "deny");
 
-	const outOfRootRead = adaptStructuredCall(() => ({ identity: "or", summary: "ls outside", summaryCoversEffects: true, effects: [{ kind: "local-read", path: "/outside", subject: "ls:/outside", label: "list" }] }), {}, "/work");
+	const outOfRootRead = adaptStructuredCall(() => ({ identity: "or", summary: "ls outside", effects: [{ kind: "local-read", path: "/outside", subject: "ls:/outside", label: "list" }] }), {}, "/work");
 	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work", empty)).action, "prompt");
 	assert.equal(evalCall("fs_list", outOfRootRead, policyFor("work")).action, "allow");
 });

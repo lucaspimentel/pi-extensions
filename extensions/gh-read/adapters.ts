@@ -347,12 +347,23 @@ function ghWriteSummary(n: NormalizedGhWrite): string {
 	return n.account !== undefined ? `${base} as ${n.account}` : base;
 }
 
+function ghWriteRemoteTargets(n: NormalizedGhWrite): string[] {
+	const account = n.account !== undefined ? [n.account] : [];
+	if (n.action === "pr_create") return [n.repo, n.head!, n.base!, ...account];
+	if (n.action === "run_rerun") return [n.repo, `run ${n.runId}`, ...account];
+	return [`${n.repo}#${n.pr}`, ...account];
+}
+
 export function ghWriteAdapter(input: unknown, _cwd: string): StructuredCall {
 	const n = normalizeGhWrite(input);
 	return {
 		identity: JSON.stringify(n),
 		summary: ghWriteSummary(n),
-		summaryCoversEffects: true,
-		effects: [{ kind: "remote-write", subject: ghWriteSubject(n), label: GH_WRITE_LABELS[n.action] }],
+		effects: [{
+			kind: "remote-write",
+			subject: ghWriteSubject(n),
+			label: GH_WRITE_LABELS[n.action],
+			targets: ghWriteRemoteTargets(n),
+		}],
 	};
 }

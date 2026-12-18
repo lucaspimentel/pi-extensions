@@ -133,13 +133,13 @@ test("gitWriteAdapter and gitReadAdapter compute deterministic subjects and reso
 	]);
 	assert.deepEqual(gitWriteAdapter({ action: "push", remote: "origin", ref: "main" }, cwd).effects, [
 		{ kind: "local-write-reversible", path: cwd, subject: `push:${cwd}`, label: "update refs" },
-		{ kind: "remote-write", subject: `push:${cwd}:origin:main`, label: "push main to origin" },
+		{ kind: "remote-write", subject: `push:${cwd}:origin:main`, label: "push main to origin", targets: ["origin", "main"] },
 	]);
 	assert.deepEqual(
 		gitWriteAdapter({ action: "push", remote: "origin", ref: "main", forceWithLease: true }, cwd).effects,
 		[
 			{ kind: "local-write-reversible", path: cwd, subject: `push:${cwd}`, label: "update refs" },
-			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main`, label: "force-push main to origin (with lease)" },
+			{ kind: "remote-write", subject: `push-force-with-lease:${cwd}:origin:main`, label: "force-push main to origin (with lease)", targets: ["origin", "main"] },
 		],
 	);
 	const wt = resolve("/work/wt");
@@ -363,7 +363,7 @@ test("git adapters name each action for the approval dialog without leaking mess
 	const wt = resolve("/work/wt");
 	const dialog = (input: Record<string, unknown>) => {
 		const call = gitWriteAdapter(input, cwd);
-		return [call.summary, call.summaryCoversEffects === true, call.directory];
+		return [call.summary, call.showEffectRows !== true, call.directory];
 	};
 	assert.deepEqual(dialog({ action: "stage", all: true }), ["stage all changes", true, cwd]);
 	assert.deepEqual(dialog({ action: "stage", paths: ["a.ts", "b.ts"] }), ["stage 2 paths", true, cwd]);
@@ -405,9 +405,9 @@ test("git adapters name each action for the approval dialog without leaking mess
 	const read = gitReadAdapter({ subcommand: "log", cwd: "sub" }, cwd);
 	assert.equal(read.summary, "git log");
 	assert.equal(read.directory, join(cwd, "sub"));
-	assert.equal(read.summaryCoversEffects, true);
+	assert.equal(read.showEffectRows, undefined);
 	const global = gitReadAdapter({ subcommand: "config", args: ["--global", "--list"] }, cwd);
-	assert.equal(global.summaryCoversEffects, true);
+	assert.equal(global.showEffectRows, undefined);
 	assert.equal(global.directory, cwd);
 	assert.deepEqual(global.effects.map((effect) => effect.label), ["git config", "read global config"]);
 

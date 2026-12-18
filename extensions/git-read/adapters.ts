@@ -1,8 +1,8 @@
 /** Pure input normalization, argv construction, and Guard adapters for git_read and git_write. */
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { asPlainObject, optionalBool, rejectUnknownKeys, resolveInputPath } from "../shared/input.ts";
-import { displayPath } from "../shared/display-path.ts";
+import { displayPath, relativeInside } from "../shared/display-path.ts";
 import type { StructuredCall, StructuredEffect } from "../guard/policy/structured.ts";
 import { CONTROL_CHARS_RE, isValidRev, normalizeInvocation, REMOTE_NAME_RE, type RawInvocation } from "./validate.ts";
 
@@ -33,7 +33,6 @@ export function gitReadAdapter(input: unknown, cwd: string): StructuredCall {
 		identity: JSON.stringify({ subcommand, args, cwd: repoCwd }),
 		directory: repoCwd,
 		summary: `git ${subcommand}`,
-		summaryCoversEffects: true,
 		effects,
 	};
 }
@@ -546,7 +545,12 @@ export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 		const label = n.forceWithLease
 			? `force-push ${n.ref} to ${n.remote} (with lease)`
 			: `push ${n.ref} to ${n.remote}`;
-		effects.push({ kind: "remote-write", subject: `${kind}:${c}:${n.remote}:${n.ref}`, label });
+		effects.push({
+			kind: "remote-write",
+			subject: `${kind}:${c}:${n.remote}:${n.ref}`,
+			label,
+			targets: [n.remote, n.ref],
+		});
 	} else if (n.action === "worktree_add" || n.action === "worktree_remove") {
 		const label = n.action === "worktree_add" ? "create worktree" : "remove worktree";
 		effects.push({ kind: localKind, path: n.path, subject: `${subjectTag}:target:${n.path}`, label });
@@ -560,7 +564,8 @@ export function gitWriteAdapter(input: unknown, cwd: string): StructuredCall {
 		identity: JSON.stringify(n),
 		directory: c,
 		summary: gitWriteSummary(n, cwd),
-		...(n.action !== "worktree_add" ? { summaryCoversEffects: true } : {}),
+		// Keep the destructive row visible because "add worktree" does not sound destructive.
+		...(n.action === "worktree_add" ? { showEffectRows: true } : {}),
 		effects,
 	};
 }
@@ -595,13 +600,10 @@ function gitWritePathLabel(n: NormalizedGitWrite): string {
 	return "stage";
 }
 
-/** Counted noun for a path list: `1 path`, `3 paths`. */
-function countPaths(count: number): string {
-	return count === 1 ? "1 path" : `${count} paths`;
-}
-
-function singleWritePath(n: { cwd: string; paths: string[] }): string {
-	return relative(n.cwd, resolve(n.cwd, n.paths[0])) || ".";
+/** Format path target(s): relative path for one target, counted noun for several. */
+function writePathsSummary(n: { cwd: string; paths: string[] }): string {
+	if (n.paths.length === 1) return relativeInside(n.cwd, resolve(n.cwd, n.paths[0])) ?? ".";
+	return `${n.paths.length} paths`;
 }
 
 /**
@@ -611,7 +613,7 @@ function singleWritePath(n: { cwd: string; paths: string[] }): string {
 function gitWriteSummary(n: NormalizedGitWrite, cwd: string): string {
 	switch (n.action) {
 		case "stage":
-			return n.all ? "stage all changes" : `stage ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}`;
+			return n.all ? "stage all changes" : `stage ${writePathsSummary(n)}`;
 		case "commit":
 			return n.amend ? "amend the last commit" : "commit staged changes";
 		case "push":
@@ -634,9 +636,9 @@ function gitWriteSummary(n: NormalizedGitWrite, cwd: string): string {
 			if (n.operation !== "push") return `${n.operation} ${n.stashRef ?? "the latest stash"}`;
 			return `stash changes${n.includeUntracked ? " including untracked files" : ""}`;
 		case "restore":
-			return `restore ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}${n.staged ? " (staged)" : ""}${n.source !== undefined ? ` from ${n.source}` : ""}`;
+			return `restore ${writePathsSummary(n)}${n.staged ? " (staged)" : ""}${n.source !== undefined ? ` from ${n.source}` : ""}`;
 		case "rm":
-			return `remove ${n.paths.length === 1 ? singleWritePath(n) : countPaths(n.paths.length)}${n.cached ? " (index only)" : ""}${n.recursive ? " recursively" : ""}`;
+			return `remove ${writePathsSummary(n)}${n.cached ? " (index only)" : ""}${n.recursive ? " recursively" : ""}`;
 		case "switch":
 			return n.create
 				? `create and switch to ${n.branch}${n.startPoint !== undefined ? ` from ${n.startPoint}` : ""}`

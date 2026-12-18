@@ -425,7 +425,7 @@ test("execAdapter produces local-exec effect with normalized subject and cwd", (
 	const call = execAdapter({ command: "cargo", args: ["test", "--workspace"] }, repoCwd);
 	assert.equal(call.summary, "cargo test --workspace");
 	assert.equal(call.directory, repoCwd);
-	assert.equal(call.summaryCoversEffects, true);
+	assert.equal(call.showEffectRows, undefined);
 	assert.deepEqual(call.effects, [
 		{
 			kind: "local-exec",

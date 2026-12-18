@@ -376,7 +376,7 @@ test("fs_manage enforces prompts, allow rules, and filesystem safeguards", async
 
 test("fs adapters name each action for the approval dialog", () => {
 	const cwd = resolve("/work/repo");
-	const dialog = (call: { summary: string; summaryCoversEffects?: boolean }) => [call.summary, call.summaryCoversEffects === true];
+	const dialog = (call: { summary: string; showEffectRows?: boolean }) => [call.summary, call.showEffectRows !== true];
 	assert.deepEqual(dialog(fsListAdapter({ action: "ls" }, cwd)), ["list .", true]);
 	assert.deepEqual(dialog(fsListAdapter({ action: "ls", path: "src" }, cwd)), [`list .${sep}src`, true]);
 	assert.deepEqual(dialog(fsListAdapter({ action: "stat", path: "a" }, cwd)), [`stat .${sep}a`, true]);

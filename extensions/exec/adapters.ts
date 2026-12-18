@@ -9,7 +9,6 @@ export function execAdapter(input: unknown, cwd: string): StructuredCall {
 		identity: JSON.stringify(normalized),
 		directory: normalized.cwd,
 		summary: subject,
-		summaryCoversEffects: true,
 		effects: [
 			{
 				kind: "local-exec",

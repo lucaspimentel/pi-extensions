@@ -61,7 +61,6 @@ export function fsListAdapter(input: unknown, cwd: string): StructuredCall {
 	return {
 		identity: JSON.stringify(normalized),
 		summary: normalized.action === "wc" ? `count lines, words, and bytes in ${target}` : `${label} ${target}`,
-		summaryCoversEffects: true,
 		effects: [{ kind: "local-read", path: normalized.path, subject: `${normalized.action}:${normalized.path}`, label }],
 	};
 }
@@ -171,7 +170,6 @@ export function fsManageAdapter(input: unknown, cwd: string): StructuredCall {
 	return {
 		identity: JSON.stringify(normalized),
 		summary,
-		summaryCoversEffects: true,
 		effects,
 	};
 }

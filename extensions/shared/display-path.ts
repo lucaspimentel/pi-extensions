@@ -4,6 +4,7 @@
  * Only one base ever applies, so a line never mixes forms.
  */
 import { homedir } from "node:os";
+import { isAbsolute, relative, sep } from "node:path";
 
 const WINDOWS = process.platform === "win32";
 const TRAILING_SEPARATORS = WINDOWS ? /[\\/]+$/ : /\/+$/;
@@ -32,4 +33,16 @@ function shorten(path: string, base: string, prefix: "." | "~"): string | undefi
  */
 export function displayPath(path: string, cwd: string): string {
 	return shorten(path, cwd, ".") ?? shorten(path, homedir(), "~") ?? path;
+}
+
+/**
+ * Relative path from `base` to `target` when `target` is strictly inside
+ * `base` (non-empty, non-escaping, non-absolute), or `undefined` otherwise.
+ */
+export function relativeInside(base: string, target: string): string | undefined {
+	const rel = relative(base, target);
+	if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || (sep !== "/" && rel.startsWith("../")) || isAbsolute(rel)) {
+		return undefined;
+	}
+	return rel;
 }

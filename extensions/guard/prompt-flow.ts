@@ -16,14 +16,13 @@
  * result.
  */
 
-import { isAbsolute, relative, sep } from "node:path";
 import type { ConfigScope } from "./policy/config.ts";
 import { notExactShellRules, notExactStructuredRules, type AllowSavePlan, type StructuredParseResult, type SuggestedPatch } from "./policy/save.ts";
 import type { ToolRule } from "./policy/rules.ts";
 import type { Decision, HostShellExplanation } from "./policy/bash-eval.ts";
 import type { Profile } from "./policy/profiles.ts";
 import type { StructuredCall, StructuredEffect } from "./policy/structured.ts";
-import { displayPath } from "../shared/display-path.ts";
+import { displayPath, relativeInside } from "../shared/display-path.ts";
 import type { GuardPickerStep } from "./ask-components.ts";
 
 /** Injected UI surface. Every method takes the stage's dialog signal. */
@@ -270,8 +269,11 @@ export interface StructuredTitleInput {
 	cwd: string;
 }
 
+const UNCLEAN_DISPLAY_RE = /\\u\{|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uD800-\uDFFF]/u;
+const REMOTE_BOUNDARY_CHAR = /[A-Za-z0-9_./#-]/;
+
 function isCleanDisplayText(text: string): boolean {
-	return sanitizeDisplayText(text) === text;
+	return !UNCLEAN_DISPLAY_RE.test(text);
 }
 
 /**
@@ -286,14 +288,6 @@ function namesPath(summary: string, path: string, cwd: string): boolean {
 	return namesWhole(summary, path) || namesWhole(summary, displayPath(path, cwd));
 }
 
-function relativeInside(base: string, target: string): string | undefined {
-	const rel = relative(base, target);
-	if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel)) {
-		return undefined;
-	}
-	return rel;
-}
-
 function verifiedDirectory(call: StructuredCall): string | undefined {
 	if (call.directory === undefined || !isCleanDisplayText(call.directory)) return undefined;
 	return call.effects.some((effect) => effect.kind !== "remote-write" && effect.path === call.directory)
@@ -303,51 +297,31 @@ function verifiedDirectory(call: StructuredCall): string | undefined {
 
 function localAnchor(call: StructuredCall, cwd: string, activeDirectory: string | undefined): string | undefined {
 	if (activeDirectory !== undefined) return activeDirectory;
-	const covered = new Set<string>();
+	if (call.effects.length <= 1) return undefined;
+	let found: string | undefined;
 	for (const effect of call.effects) {
-		if (effect.kind === "remote-write") continue;
+		if (effect.kind === "remote-write" || effect.path === found) continue;
 		if (isCleanDisplayText(effect.path) && namesPath(call.summary, effect.path, cwd)) {
-			covered.add(effect.path);
+			if (found !== undefined) return undefined;
+			found = effect.path;
 		}
 	}
-	return covered.size === 1 ? [...covered][0] : undefined;
-}
-
-function escapeRegExp(text: string): string {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return found;
 }
 
 function matchesRemoteToken(summary: string, token: string): boolean {
 	if (!token) return false;
-	const re = new RegExp(`(?<![A-Za-z0-9_./#-])` + escapeRegExp(token) + `(?![A-Za-z0-9_./#-])`, "i");
-	return re.test(summary);
-}
-
-function remoteSubjectTokens(subject: string, activeDirectory: string | undefined): string[] | null {
-	const firstColon = subject.indexOf(":");
-	if (firstColon === -1) return null;
-	let rest = subject.slice(firstColon + 1);
-	if (activeDirectory !== undefined && rest.startsWith(`${activeDirectory}:`)) {
-		rest = rest.slice(activeDirectory.length + 1);
+	const haystack = summary.toLowerCase();
+	const needle = token.toLowerCase();
+	let pos = 0;
+	while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+		const beforeOk = pos === 0 || !REMOTE_BOUNDARY_CHAR.test(haystack[pos - 1]);
+		const end = pos + needle.length;
+		const afterOk = end === haystack.length || !REMOTE_BOUNDARY_CHAR.test(haystack[end]);
+		if (beforeOk && afterOk) return true;
+		pos += 1;
 	}
-	const rawSegments = rest.split(":").filter((segment) => segment.length > 0);
-	if (rawSegments.length === 0) return null;
-	const tokens: string[] = [];
-	for (const segment of rawSegments) {
-		if (segment.includes("->")) {
-			for (const part of segment.split("->")) {
-				if (part.length > 0) tokens.push(part);
-			}
-			continue;
-		}
-		const runMatch = /^(.+)#run-(\d+)$/.exec(segment);
-		if (runMatch) {
-			tokens.push(runMatch[1], `run ${runMatch[2]}`);
-			continue;
-		}
-		tokens.push(segment);
-	}
-	return tokens.length > 0 ? tokens : null;
+	return false;
 }
 
 function effectCovered(
@@ -360,8 +334,8 @@ function effectCovered(
 	if (effect.kind === "remote-write") {
 		if (!isCleanDisplayText(effect.subject)) return false;
 		if (namesWhole(call.summary, effect.subject)) return true;
-		const tokens = remoteSubjectTokens(effect.subject, activeDirectory);
-		return tokens !== null && tokens.every((token) => matchesRemoteToken(call.summary, token));
+		if (!effect.targets || effect.targets.length === 0) return false;
+		return effect.targets.every((token) => isCleanDisplayText(token) && matchesRemoteToken(call.summary, token));
 	}
 	if (effect.kind === "local-exec") {
 		if (!isCleanDisplayText(effect.subject) || !isCleanDisplayText(effect.path)) return false;
@@ -383,8 +357,8 @@ function uncoveredEffects(
 	cwd: string,
 	activeDirectory: string | undefined,
 ): readonly StructuredEffect[] {
-	if (call.summaryCoversEffects !== true) return call.effects;
-	if (!isCleanDisplayText(call.summary) || `  ${call.summary}`.length > COMMAND_TRUNCATE_BUDGET) return call.effects;
+	if (call.showEffectRows === true) return call.effects;
+	if (!isCleanDisplayText(call.summary) || call.summary.length + 2 > COMMAND_TRUNCATE_BUDGET) return call.effects;
 	const anchor = localAnchor(call, cwd, activeDirectory);
 	return call.effects.filter((effect) => !effectCovered(effect, call, cwd, activeDirectory, anchor));
 }
@@ -423,12 +397,14 @@ function structuredTitleLines(input: StructuredTitleInput): string[] {
 		const effect = uncovered[i];
 		if (effect.kind === "remote-write") {
 			lines.push(`  ${effect.label} (${effect.subject})`);
-		} else if (effect.kind === "local-exec") {
-			lines.push(`  ${effect.label} (${effect.subject}) in ${formatEffectPath(effect.path, cwd, activeDirectory)}`);
-		} else if (effect.kind === "local-write-destructive") {
-			lines.push(`  ${effect.label} ${formatEffectPath(effect.path, cwd, activeDirectory)} (destructive)`);
+			continue;
+		}
+		const shownPath = formatEffectPath(effect.path, cwd, activeDirectory);
+		if (effect.kind === "local-exec") {
+			lines.push(`  ${effect.label} (${effect.subject}) in ${shownPath}`);
 		} else {
-			lines.push(`  ${effect.label} ${formatEffectPath(effect.path, cwd, activeDirectory)}`);
+			const suffix = effect.kind === "local-write-destructive" ? " (destructive)" : "";
+			lines.push(`  ${effect.label} ${shownPath}${suffix}`);
 		}
 	}
 	if (uncovered.length > STRUCTURED_ROW_CAP) {
@@ -444,6 +420,15 @@ function structuredTitleLines(input: StructuredTitleInput): string[] {
 	}
 	if (footer.length > 0) lines.push("", ...footer);
 	return lines;
+}
+
+/** Compute both dialog title and ledger display from one `structuredTitleLines` pass. */
+export function structuredPromptTexts(input: StructuredTitleInput): { title: string; display: string } {
+	const lines = structuredTitleLines(input);
+	return {
+		title: lines.map(displayLine).join("\n"),
+		display: lines.map((line) => truncateCommand(line)).join("\n"),
+	};
 }
 
 /** The structured approval title the user sees: every line sanitized and windowed. */

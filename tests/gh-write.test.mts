@@ -109,7 +109,7 @@ test("normalizeGhWrite and ghWriteAdapter validate every action and compute subj
 	assert.equal(ghWriteSubject(rerun), "run_rerun:o/r#run-9007199254740993");
 
 	const call = ghWriteAdapter({ action: "pr_merge", repo: "o/r", pr: 9, merge_method: "squash", sha: "1234567" }, "/tmp");
-	assert.deepEqual(call.effects, [{ kind: "remote-write", subject: "pr_merge:o/r#9", label: "merge PR" }]);
+	assert.deepEqual(call.effects, [{ kind: "remote-write", subject: "pr_merge:o/r#9", label: "merge PR", targets: ["o/r#9"] }]);
 	assert.match(call.identity, /squash/);
 });
 
@@ -840,7 +840,7 @@ test("gh_write names each action for the approval dialog without leaking content
 	]) {
 		assert.doesNotMatch(ghWriteAdapter(input, "/work/repo").summary, /leaked/);
 	}
-	assert.equal(ghWriteAdapter({ ...base, action: "pr_comment", body: "x" }, "/work/repo").summaryCoversEffects, true);
+	assert.equal(ghWriteAdapter({ ...base, action: "pr_comment", body: "x" }, "/work/repo").showEffectRows, undefined);
 
 	// Every gh_write action collapses cleanly in structuredPromptTitle, with and without account.
 	for (const input of [
