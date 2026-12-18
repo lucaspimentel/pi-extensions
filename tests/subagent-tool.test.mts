@@ -3070,40 +3070,38 @@ test("renderCall resolves defaults across single, chain, parallel, panel, sessio
 
 // ── Usage recording ───────────────────────────────────────────────────────────
 
-const jsonLine = (obj: unknown): string => `${JSON.stringify(obj)}\n`;
+const assistantEventLine = (
+	text: string,
+	usage: Record<string, unknown>,
+	extra: Record<string, unknown> = {},
+): string => `${JSON.stringify({
+	type: "message_end",
+	message: { role: "assistant", content: [{ type: "text", text }], usage, ...extra },
+})}\n`;
 
 test("usage recording: single-turn full payload records subagent UsageRecord and preserves result usage", async () => {
 	await withIsolatedAgents(async (cwd) => {
 		const h = makeHarness();
 
 		const spawnMode = installRecordingSpawn((spawn) => {
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					content: [{ type: "text", text: "done" }],
-					usage: {
-						input: 100,
-						output: 50,
-						cacheRead: 20,
-						cacheWrite: 10,
-						cacheWrite1h: 5,
-						reasoning: 12,
-						imageOutput: 1,
-						totalTokens: 180,
-						cost: {
-							input: 0.001,
-							output: 0.002,
-							cacheRead: 0.0001,
-							cacheWrite: 0.0002,
-							total: 0.0033,
-							totalFromProvider: true,
-						},
-					},
+			spawn.child.stdout.emit("data", assistantEventLine("done", {
+				input: 100,
+				output: 50,
+				cacheRead: 20,
+				cacheWrite: 10,
+				cacheWrite1h: 5,
+				reasoning: 12,
+				imageOutput: 1,
+				totalTokens: 180,
+				cost: {
+					input: 0.001,
+					output: 0.002,
+					cacheRead: 0.0001,
+					cacheWrite: 0.0002,
+					total: 0.0033,
+					totalFromProvider: true,
 				},
-			}));
+			}, { provider: "anthropic", model: "claude-sonnet-4-5" }));
 			return 0;
 		});
 
@@ -3150,28 +3148,18 @@ test("usage recording: multi-turn streaming records each assistant message_end i
 		const h = makeHarness();
 
 		const spawnMode = installRecordingSpawn((spawn) => {
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "openai",
-					model: "gpt-4o",
-					content: [{ type: "text", text: "step 1" }],
-					usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"step 1",
+				{ input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
+				{ provider: "openai", model: "gpt-4o" },
+			));
 			assert.equal(h.recordedUsage.length, 1);
 
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "openai",
-					model: "gpt-4o",
-					content: [{ type: "text", text: "step 2" }],
-					usage: { input: 20, output: 10, totalTokens: 30, cost: { total: 0.002 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"step 2",
+				{ input: 20, output: 10, totalTokens: 30, cost: { total: 0.002 } },
+				{ provider: "openai", model: "gpt-4o" },
+			));
 			assert.equal(h.recordedUsage.length, 2);
 			return 0;
 		});
@@ -3192,17 +3180,11 @@ test("usage recording: prefers responseModel over model when both are present", 
 		const h = makeHarness();
 
 		const spawnMode = installRecordingSpawn((spawn) => {
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					responseModel: "claude-sonnet-4-5-20250929",
-					content: [{ type: "text", text: "ok" }],
-					usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"ok",
+				{ input: 1, output: 1, totalTokens: 2, cost: { total: 0 } },
+				{ provider: "anthropic", model: "claude-sonnet-4-5", responseModel: "claude-sonnet-4-5-20250929" },
+			));
 			return 0;
 		});
 
@@ -3223,34 +3205,22 @@ test("usage recording: normalizes missing provider, fallback model, and partial 
 
 		const spawnMode = installRecordingSpawn((spawn) => {
 			// 1. model with slash, no provider
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					model: "reported/other",
-					content: [{ type: "text", text: "1" }],
-					usage: { input: 5, output: 2, totalTokens: 7, cost: { total: 0.001 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"1",
+				{ input: 5, output: 2, totalTokens: 7, cost: { total: 0.001 } },
+				{ model: "reported/other" },
+			));
 			// 2. bare model, no provider
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					model: "bare-model",
-					content: [{ type: "text", text: "2" }],
-					usage: { input: 3, output: 1, totalTokens: 4, cost: { total: 0.0005 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"2",
+				{ input: 3, output: 1, totalTokens: 4, cost: { total: 0.0005 } },
+				{ model: "bare-model" },
+			));
 			// 3. neither provider nor model: falls back to childSelection.model
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: "3" }],
-					usage: { input: 1, output: 1, totalTokens: 2 },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"3",
+				{ input: 1, output: 1, totalTokens: 2 },
+			));
 			return 0;
 		});
 
@@ -3287,33 +3257,25 @@ test("usage recording: normalizes missing provider, fallback model, and partial 
 
 test("usage recording: records usage across parallel, chain, and panel (including judge retry) modes", async () => {
 	await withIsolatedAgents(async (cwd, agentDir) => {
-		fs.writeFileSync(
-			path.join(agentDir, "subagent.json"),
-			JSON.stringify({
-				panels: {
-					review: {
-						panelists: [{ agent: "panelist", model: "google/gemini-2.5-pro" }],
-						judge: { agent: "judge", model: "anthropic/claude-opus" },
-					},
+		configure(agentDir, {
+			panels: {
+				review: {
+					panelists: [{ agent: "panelist", model: "google/gemini-2.5-pro" }],
+					judge: { agent: "judge", model: "anthropic/claude-opus" },
 				},
-			}),
-		);
+			},
+		});
 		const h = makeHarness({ tools: ["read"] });
 
 		// Parallel
 		let spawnMode = installRecordingSpawn((spawn) => {
 			const taskArg = spawn.args[spawn.args.length - 1] ?? "";
 			const agentLabel = taskArg.includes("p1") ? "scout" : "reviewer";
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					content: [{ type: "text", text: agentLabel }],
-					usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				agentLabel,
+				{ input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
+				{ provider: "anthropic", model: "claude-sonnet-4-5" },
+			));
 			return 0;
 		});
 
@@ -3330,16 +3292,11 @@ test("usage recording: records usage across parallel, chain, and panel (includin
 		// Chain
 		h.recordedUsage.length = 0;
 		spawnMode = installRecordingSpawn((spawn) => {
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					content: [{ type: "text", text: "chained" }],
-					usage: { input: 12, output: 6, totalTokens: 18, cost: { total: 0.002 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"chained",
+				{ input: 12, output: 6, totalTokens: 18, cost: { total: 0.002 } },
+				{ provider: "anthropic", model: "claude-sonnet-4-5" },
+			));
 			return 0;
 		});
 
@@ -3360,28 +3317,18 @@ test("usage recording: records usage across parallel, chain, and panel (includin
 			const isJudge = (spawn.args[spawn.args.length - 1] ?? "").includes("### PANELIST ");
 			if (isJudge) {
 				judgeCalls++;
-				spawn.child.stdout.emit("data", jsonLine({
-					type: "message_end",
-					message: {
-						role: "assistant",
-						provider: "anthropic",
-						model: "claude-opus",
-						content: [{ type: "text", text: judgeCalls === 1 ? "bad" : "merged" }],
-						usage: { input: 30, output: 10, totalTokens: 40, cost: { total: 0.005 } },
-					},
-				}));
+				spawn.child.stdout.emit("data", assistantEventLine(
+					judgeCalls === 1 ? "bad" : "merged",
+					{ input: 30, output: 10, totalTokens: 40, cost: { total: 0.005 } },
+					{ provider: "anthropic", model: "claude-opus" },
+				));
 				return judgeCalls === 1 ? 1 : 0;
 			}
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "google",
-					model: "gemini-2.5-pro",
-					content: [{ type: "text", text: "panelist" }],
-					usage: { input: 20, output: 8, totalTokens: 28, cost: { total: 0.003 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"panelist",
+				{ input: 20, output: 8, totalTokens: 28, cost: { total: 0.003 } },
+				{ provider: "google", model: "gemini-2.5-pro" },
+			));
 			return 0;
 		});
 
@@ -3402,16 +3349,11 @@ test("usage recording: records usage for failed and aborted children", async () 
 
 		// Failed child (exit code 1)
 		const failMode = installRecordingSpawn((spawn) => {
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					content: [{ type: "text", text: "partial" }],
-					usage: { input: 15, output: 5, totalTokens: 20, cost: { total: 0.001 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"partial",
+				{ input: 15, output: 5, totalTokens: 20, cost: { total: 0.001 } },
+				{ provider: "anthropic", model: "claude-sonnet-4-5" },
+			));
 			return 1;
 		});
 
@@ -3431,16 +3373,11 @@ test("usage recording: records usage for failed and aborted children", async () 
 			const promise = subagent.execute("tc-abort", { agent: "scout", task: "abort" }, ac.signal, undefined, toolCtx(cwd));
 			await waitFor(() => abortMode.spawns.length === 1);
 			const spawn = abortMode.spawns[0];
-			spawn.child.stdout.emit("data", jsonLine({
-				type: "message_end",
-				message: {
-					role: "assistant",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					content: [{ type: "text", text: "before abort" }],
-					usage: { input: 25, output: 5, totalTokens: 30, cost: { total: 0.002 } },
-				},
-			}));
+			spawn.child.stdout.emit("data", assistantEventLine(
+				"before abort",
+				{ input: 25, output: 5, totalTokens: 30, cost: { total: 0.002 } },
+				{ provider: "anthropic", model: "claude-sonnet-4-5" },
+			));
 			ac.abort();
 			spawn.child.emit("close", null, "SIGTERM");
 			await promise;

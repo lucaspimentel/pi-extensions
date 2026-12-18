@@ -28,6 +28,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message, Usage } from "@earendil-works/pi-ai";
+import { parseModelRef } from "../shared/model-pin.ts";
 import { stringEnum } from "../shared/string-enum.ts";
 import {
 	CONFIG_DIR_NAME,
@@ -957,11 +958,8 @@ function resolveUsageModel(
 	}
 	const combined = reportedModel || fallbackModel;
 	if (!combined) return { provider: "unknown", model: "unknown" };
-	const slash = combined.indexOf("/");
-	if (slash > 0 && slash < combined.length - 1) {
-		return { provider: combined.slice(0, slash), model: combined.slice(slash + 1) };
-	}
-	return { provider: "unknown", model: combined };
+	const parsed = parseModelRef(combined);
+	return parsed ? { provider: parsed.provider, model: parsed.modelId } : { provider: "unknown", model: combined };
 }
 
 function normalizeUsage(usage: Partial<Usage> & { cost?: Partial<Usage["cost"]> }): Usage {
