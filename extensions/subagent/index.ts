@@ -27,13 +27,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, Usage } from "@earendil-works/pi-ai";
 import { stringEnum } from "../shared/string-enum.ts";
 import {
 	CONFIG_DIR_NAME,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
+	type UsageRecord,
 	formatReadLineRange,
 	getAgentDir,
 	getMarkdownTheme,
@@ -943,6 +944,46 @@ interface ChildOptions {
 	timeoutMs?: number;
 	/** `verbatim` passes the task as the whole final argv entry (judge input). */
 	promptMode?: "task" | "verbatim";
+	onUsage?: (record: UsageRecord) => void;
+}
+
+function resolveUsageModel(
+	msg: { provider?: string; model?: string; responseModel?: string },
+	fallbackModel: string | undefined,
+): { provider: string; model: string } {
+	const reportedModel = msg.responseModel || msg.model;
+	if (msg.provider) {
+		return { provider: msg.provider, model: reportedModel || "unknown" };
+	}
+	const combined = reportedModel || fallbackModel;
+	if (!combined) return { provider: "unknown", model: "unknown" };
+	const slash = combined.indexOf("/");
+	if (slash > 0 && slash < combined.length - 1) {
+		return { provider: combined.slice(0, slash), model: combined.slice(slash + 1) };
+	}
+	return { provider: "unknown", model: combined };
+}
+
+function normalizeUsage(usage: Partial<Usage> & { cost?: Partial<Usage["cost"]> }): Usage {
+	const normalized: Usage = {
+		input: usage.input ?? 0,
+		output: usage.output ?? 0,
+		cacheRead: usage.cacheRead ?? 0,
+		cacheWrite: usage.cacheWrite ?? 0,
+		totalTokens: usage.totalTokens ?? 0,
+		cost: {
+			input: usage.cost?.input ?? 0,
+			output: usage.cost?.output ?? 0,
+			cacheRead: usage.cost?.cacheRead ?? 0,
+			cacheWrite: usage.cost?.cacheWrite ?? 0,
+			total: usage.cost?.total ?? 0,
+			...(usage.cost?.totalFromProvider !== undefined ? { totalFromProvider: usage.cost.totalFromProvider } : {}),
+		},
+	};
+	if (usage.cacheWrite1h !== undefined) normalized.cacheWrite1h = usage.cacheWrite1h;
+	if (usage.reasoning !== undefined) normalized.reasoning = usage.reasoning;
+	if (usage.imageOutput !== undefined) normalized.imageOutput = usage.imageOutput;
+	return normalized;
 }
 
 /** How one child process settled: exit code, termination signal, or a spawn failure. */
@@ -1211,6 +1252,12 @@ async function runSingleAgent(
 							currentResult.usage.cacheWrite += usage.cacheWrite || 0;
 							currentResult.usage.cost += usage.cost?.total || 0;
 							currentResult.usage.contextTokens = usage.totalTokens || 0;
+							child.onUsage?.({
+								kind: "subagent",
+								...resolveUsageModel(msg, childSelection.model),
+								usage: normalizeUsage(usage),
+								note: agentName,
+							});
 						}
 						if (!currentResult.model && msg.model) {
 							currentResult.model = msg.model;
@@ -1639,6 +1686,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const settings = pi.getSettings();
+			const onUsage = (record: UsageRecord) => pi.appendUsage(record);
 			const dispatchDefaults = defaultsOf(ctx);
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -2012,6 +2060,7 @@ export default function (pi: ExtensionAPI) {
 							modelInherited: false,
 							tools: panelTools[index],
 							timeoutMs: PANEL_CHILD_TIMEOUT_MS,
+							onUsage,
 						},
 					);
 					allResults[index] = result;
@@ -2084,6 +2133,7 @@ export default function (pi: ExtensionAPI) {
 								tools: judgeTools,
 								timeoutMs: PANEL_CHILD_TIMEOUT_MS,
 								promptMode: "verbatim",
+								onUsage,
 							},
 						);
 
@@ -2175,7 +2225,7 @@ export default function (pi: ExtensionAPI) {
 						chainUpdate,
 						makeDetails("chain"),
 						guardDispatch,
-						{ ...stepSelection, model: step.model },
+						{ ...stepSelection, model: step.model, onUsage },
 					);
 					results.push(result);
 
@@ -2260,7 +2310,7 @@ export default function (pi: ExtensionAPI) {
 						},
 						makeDetails("parallel"),
 						guardDispatch,
-						{ ...taskSelections[index], model: t.model },
+						{ ...taskSelections[index], model: t.model, onUsage },
 					);
 					allResults[index] = result;
 					emitParallelUpdate();
@@ -2304,7 +2354,7 @@ export default function (pi: ExtensionAPI) {
 					onUpdate,
 					makeDetails("single"),
 					guardDispatch,
-					{ ...singleSelection, model: params.model },
+					{ ...singleSelection, model: params.model, onUsage },
 				);
 				const isError = isFailedResult(result);
 				if (isError) {

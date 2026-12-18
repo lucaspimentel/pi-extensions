@@ -3068,6 +3068,389 @@ test("renderCall resolves defaults across single, chain, parallel, panel, sessio
 	});
 });
 
+// ── Usage recording ───────────────────────────────────────────────────────────
+
+const jsonLine = (obj: unknown): string => `${JSON.stringify(obj)}\n`;
+
+test("usage recording: single-turn full payload records subagent UsageRecord and preserves result usage", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+
+		const spawnMode = installRecordingSpawn((spawn) => {
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: "done" }],
+					usage: {
+						input: 100,
+						output: 50,
+						cacheRead: 20,
+						cacheWrite: 10,
+						cacheWrite1h: 5,
+						reasoning: 12,
+						imageOutput: 1,
+						totalTokens: 180,
+						cost: {
+							input: 0.001,
+							output: 0.002,
+							cacheRead: 0.0001,
+							cacheWrite: 0.0002,
+							total: 0.0033,
+							totalFromProvider: true,
+						},
+					},
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			const result = await runSubagent(h, cwd, { agent: "scout", task: "inspect" });
+			assert.equal(h.recordedUsage.length, 1);
+			assert.deepEqual(h.recordedUsage[0], {
+				kind: "subagent",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 100,
+					output: 50,
+					cacheRead: 20,
+					cacheWrite: 10,
+					cacheWrite1h: 5,
+					reasoning: 12,
+					imageOutput: 1,
+					totalTokens: 180,
+					cost: {
+						input: 0.001,
+						output: 0.002,
+						cacheRead: 0.0001,
+						cacheWrite: 0.0002,
+						total: 0.0033,
+						totalFromProvider: true,
+					},
+				},
+				note: "scout",
+			});
+			const details = result.details as { results: Array<{ usage: { turns: number; input: number; output: number; cost: number } }> };
+			assert.equal(details.results[0].usage.turns, 1);
+			assert.equal(details.results[0].usage.input, 100);
+			assert.equal(details.results[0].usage.output, 50);
+			assert.equal(details.results[0].usage.cost, 0.0033);
+		} finally {
+			spawnMode.restore();
+		}
+	});
+});
+
+test("usage recording: multi-turn streaming records each assistant message_end immediately before close", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+
+		const spawnMode = installRecordingSpawn((spawn) => {
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "openai",
+					model: "gpt-4o",
+					content: [{ type: "text", text: "step 1" }],
+					usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
+				},
+			}));
+			assert.equal(h.recordedUsage.length, 1);
+
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "openai",
+					model: "gpt-4o",
+					content: [{ type: "text", text: "step 2" }],
+					usage: { input: 20, output: 10, totalTokens: 30, cost: { total: 0.002 } },
+				},
+			}));
+			assert.equal(h.recordedUsage.length, 2);
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, { agent: "scout", task: "multi" });
+			assert.equal(h.recordedUsage.length, 2);
+			assert.equal(h.recordedUsage[0].usage.input, 10);
+			assert.equal(h.recordedUsage[1].usage.input, 20);
+		} finally {
+			spawnMode.restore();
+		}
+	});
+});
+
+test("usage recording: prefers responseModel over model when both are present", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+
+		const spawnMode = installRecordingSpawn((spawn) => {
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					responseModel: "claude-sonnet-4-5-20250929",
+					content: [{ type: "text", text: "ok" }],
+					usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0 } },
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, { agent: "scout", task: "check" });
+			assert.equal(h.recordedUsage.length, 1);
+			assert.equal(h.recordedUsage[0].provider, "anthropic");
+			assert.equal(h.recordedUsage[0].model, "claude-sonnet-4-5-20250929");
+		} finally {
+			spawnMode.restore();
+		}
+	});
+});
+
+test("usage recording: normalizes missing provider, fallback model, and partial usage fields", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+
+		const spawnMode = installRecordingSpawn((spawn) => {
+			// 1. model with slash, no provider
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					model: "reported/other",
+					content: [{ type: "text", text: "1" }],
+					usage: { input: 5, output: 2, totalTokens: 7, cost: { total: 0.001 } },
+				},
+			}));
+			// 2. bare model, no provider
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					model: "bare-model",
+					content: [{ type: "text", text: "2" }],
+					usage: { input: 3, output: 1, totalTokens: 4, cost: { total: 0.0005 } },
+				},
+			}));
+			// 3. neither provider nor model: falls back to childSelection.model
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "3" }],
+					usage: { input: 1, output: 1, totalTokens: 2 },
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, { agent: "scout", task: "norm", model: "fallback-prov/fallback-mod" });
+			assert.equal(h.recordedUsage.length, 3);
+
+			assert.equal(h.recordedUsage[0].provider, "reported");
+			assert.equal(h.recordedUsage[0].model, "other");
+			assert.deepEqual(h.recordedUsage[0].usage, {
+				input: 5,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 7,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 },
+			});
+			assert.equal("cacheWrite1h" in h.recordedUsage[0].usage, false);
+			assert.equal("reasoning" in h.recordedUsage[0].usage, false);
+			assert.equal("imageOutput" in h.recordedUsage[0].usage, false);
+			assert.equal("totalFromProvider" in h.recordedUsage[0].usage.cost, false);
+
+			assert.equal(h.recordedUsage[1].provider, "unknown");
+			assert.equal(h.recordedUsage[1].model, "bare-model");
+
+			assert.equal(h.recordedUsage[2].provider, "fallback-prov");
+			assert.equal(h.recordedUsage[2].model, "fallback-mod");
+			assert.equal(h.recordedUsage[2].usage.cost.total, 0);
+		} finally {
+			spawnMode.restore();
+		}
+	});
+});
+
+test("usage recording: records usage across parallel, chain, and panel (including judge retry) modes", async () => {
+	await withIsolatedAgents(async (cwd, agentDir) => {
+		fs.writeFileSync(
+			path.join(agentDir, "subagent.json"),
+			JSON.stringify({
+				panels: {
+					review: {
+						panelists: [{ agent: "panelist", model: "google/gemini-2.5-pro" }],
+						judge: { agent: "judge", model: "anthropic/claude-opus" },
+					},
+				},
+			}),
+		);
+		const h = makeHarness({ tools: ["read"] });
+
+		// Parallel
+		let spawnMode = installRecordingSpawn((spawn) => {
+			const taskArg = spawn.args[spawn.args.length - 1] ?? "";
+			const agentLabel = taskArg.includes("p1") ? "scout" : "reviewer";
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: agentLabel }],
+					usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.001 } },
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, {
+				tasks: [{ agent: "scout", task: "p1" }, { agent: "reviewer", task: "p2" }],
+			});
+			assert.equal(h.recordedUsage.length, 2);
+			assert.deepEqual(h.recordedUsage.map((r) => r.note).sort(), ["reviewer", "scout"]);
+		} finally {
+			spawnMode.restore();
+		}
+
+		// Chain
+		h.recordedUsage.length = 0;
+		spawnMode = installRecordingSpawn((spawn) => {
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: "chained" }],
+					usage: { input: 12, output: 6, totalTokens: 18, cost: { total: 0.002 } },
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, {
+				chain: [{ agent: "scout", task: "c1" }, { agent: "planner", task: "c2 {previous}" }],
+			});
+			assert.equal(h.recordedUsage.length, 2);
+			assert.deepEqual(h.recordedUsage.map((r) => r.note), ["scout", "planner"]);
+		} finally {
+			spawnMode.restore();
+		}
+
+		// Panel with judge retry
+		h.recordedUsage.length = 0;
+		let judgeCalls = 0;
+		spawnMode = installRecordingSpawn((spawn) => {
+			const isJudge = (spawn.args[spawn.args.length - 1] ?? "").includes("### PANELIST ");
+			if (isJudge) {
+				judgeCalls++;
+				spawn.child.stdout.emit("data", jsonLine({
+					type: "message_end",
+					message: {
+						role: "assistant",
+						provider: "anthropic",
+						model: "claude-opus",
+						content: [{ type: "text", text: judgeCalls === 1 ? "bad" : "merged" }],
+						usage: { input: 30, output: 10, totalTokens: 40, cost: { total: 0.005 } },
+					},
+				}));
+				return judgeCalls === 1 ? 1 : 0;
+			}
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "google",
+					model: "gemini-2.5-pro",
+					content: [{ type: "text", text: "panelist" }],
+					usage: { input: 20, output: 8, totalTokens: 28, cost: { total: 0.003 } },
+				},
+			}));
+			return 0;
+		});
+
+		try {
+			await runSubagent(h, cwd, { panel: "review", task: "review this" });
+			assert.equal(judgeCalls, 2);
+			assert.equal(h.recordedUsage.length, 3);
+			assert.equal(h.recordedUsage.filter((r) => r.note === "judge").length, 2);
+		} finally {
+			spawnMode.restore();
+		}
+	});
+});
+
+test("usage recording: records usage for failed and aborted children", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+
+		// Failed child (exit code 1)
+		const failMode = installRecordingSpawn((spawn) => {
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: "partial" }],
+					usage: { input: 15, output: 5, totalTokens: 20, cost: { total: 0.001 } },
+				},
+			}));
+			return 1;
+		});
+
+		try {
+			await runSubagent(h, cwd, { agent: "scout", task: "fail" });
+			assert.equal(h.recordedUsage.length, 1);
+		} finally {
+			failMode.restore();
+		}
+
+		// Aborted child
+		h.recordedUsage.length = 0;
+		const ac = new AbortController();
+		const abortMode = installControlledSpawn();
+		try {
+			const subagent = h.tools.get("subagent")!;
+			const promise = subagent.execute("tc-abort", { agent: "scout", task: "abort" }, ac.signal, undefined, toolCtx(cwd));
+			await waitFor(() => abortMode.spawns.length === 1);
+			const spawn = abortMode.spawns[0];
+			spawn.child.stdout.emit("data", jsonLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					content: [{ type: "text", text: "before abort" }],
+					usage: { input: 25, output: 5, totalTokens: 30, cost: { total: 0.002 } },
+				},
+			}));
+			ac.abort();
+			spawn.child.emit("close", null, "SIGTERM");
+			await promise;
+			assert.equal(h.recordedUsage.length, 1);
+		} finally {
+			abortMode.restore();
+		}
+	});
+});
+
 // ── Cleanup ───────────────────────────────────────────────────────────────────
 
 test("cleanup", () => {

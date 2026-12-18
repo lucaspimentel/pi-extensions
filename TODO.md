@@ -210,14 +210,14 @@ Audit of `extensions/` against `@earendil-works/pi-coding-agent` `1.7.0` -> `1.9
 ### Parity gaps & bugs
 
 - [ ] `colored-footer`: count `usage` (`pi.appendUsage()`, `1.8.0`), `toolResult.usage` (codemode `classify`/`generateImages`), and `compaction`/`branch_summary` `usage` entries like Pi's built-in footer (`footer.js:97-115`); `extensions/colored-footer.ts:372-383` currently sums `assistant` messages only (over `getBranch()`, not `getEntries()`). Combine with the `0.99.1` caching and `getThinkingLevel` cleanup below.
-- [ ] `subagent`: record child run usage via `pi.appendUsage()` (`1.8.0`) so subagent tokens and cost count toward Pi's session totals, built-in footer, and `/session` breakdown (`extensions/subagent/index.ts:1205-1213` currently accumulates `currentResult.usage` for tool display only). Guard on `typeof pi.appendUsage === "function"` while the floor stays `^1.7.0`, or bump the floor.
+- [x] Done (2026-12-18): `subagent`: record child run usage via `pi.appendUsage()` (`1.8.0`) so subagent tokens and cost count toward Pi's session totals, built-in footer, and `/session` breakdown (`extensions/subagent/index.ts`).
 - [x] Done (2026-12-16): `guard`: `blockedKind: "permission"` on `ctx.ui.select` and `ctx.ui.input` fallback calls (`extensions/guard/index.ts`, `ask-overlay.ts`).
 - [x] Superseded by Guard v2 (2026-12-16): `guard` Windows Git Bash discovery (`extensions/guard/tools/shell.ts` deleted; Pi's built-in `bash` handles shell discovery).
 
 ### Improvements
 
 - [ ] `ollama-models`: optionally populate `ProviderModelConfig.label` / `rank` (`1.9.0`) on discovered local models for `/model` display and ranking (`extensions/ollama-models.ts`).
-- [ ] Bump `@earendil-works/pi-coding-agent` peer/dev floor from `^1.7.0` to `^1.9.1` (and `pi-tui`/`pi-ai` from `^1.5.0`) in `package.json` when adopting `1.8.0`+ APIs unconditionally.
+- [x] Done (2026-12-18): Bump `@earendil-works/pi-coding-agent` peer/dev floor from `^1.7.0` to `^1.10.0` (and `pi-tui`/`pi-ai` from `^1.5.0` to `^1.10.0`) in `package.json`.
 
 ## pi 1.5.0 API and TUI follow-ups (2026-11-02)
 

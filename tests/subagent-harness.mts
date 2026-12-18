@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 
 import subagentExtension, { setAgentListCwd, setSpawnOverride } from "../extensions/subagent/index.ts";
 import {
@@ -86,6 +87,7 @@ export interface Harness {
 	handlers: Record<string, Array<(event: unknown, ctx: TestCtx) => unknown>>;
 	tools: Map<string, RegisteredTool>;
 	emitted: string[];
+	recordedUsage: UsageRecord[];
 	events: { on(channel: string, handler: (data: any) => void): () => void; emit(channel: string, data: unknown): void };
 }
 
@@ -255,7 +257,7 @@ export function makeHarness(fixtures: {
 			for (const fn of [...(listeners[channel] ?? [])]) fn(data);
 		},
 	};
-	const h: Harness = { handlers: {}, tools: new Map(), emitted: [], events };
+	const h: Harness = { handlers: {}, tools: new Map(), emitted: [], recordedUsage: [], events };
 	if (fixtures.guard) events.on(SUBAGENT_SNAPSHOT_REQUEST, (request) => {
 		events.emit(SUBAGENT_SNAPSHOT_ACK, { version: 1, id: request.id, ok: true, profile: "readonly" });
 	});
@@ -297,6 +299,7 @@ export function makeHarness(fixtures: {
 		getActiveTools: () => [],
 		getAllTools: () => (fixtures.tools ?? []).map((name) => ({ name })),
 		getSettings: () => fixtures.settings ?? {},
+		appendUsage: (record: UsageRecord) => { h.recordedUsage.push(record); },
 		events,
 	};
 	(subagentExtension as unknown as (api: unknown) => void)(api);

@@ -321,6 +321,7 @@ function makeSubagentHarness(options: { guardCommand?: "cli" | "package" | "pack
 		registerFlag: () => {},
 		// Mirrors the real API: guard records its prompts and refusals as custom entries.
 		appendEntry: () => {},
+		appendUsage: () => {},
 		getCommands: () => commands,
 		getActiveTools: () => [],
 		getAllTools: () => [],
