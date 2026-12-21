@@ -426,7 +426,7 @@ export function notExactStructuredRules(text: string, references: readonly strin
 export function parseReadRootInput(text: string, cwd: string): ReadRootParseResult {
 	const trimmed = text.trim();
 	if (!trimmed || /[\r\n]/.test(trimmed)) return { ok: false, error: "enter exactly one directory path" };
-	if (/\s/.test(trimmed)) return { ok: false, error: "the read root must be a single path without whitespace" };
+	if (/[\x00-\x1f\x7f]/.test(trimmed)) return { ok: false, error: "the read root cannot contain tabs or control characters" };
 	// Expand a leading ~ (normalizeMatchPath does not expand it).
 	const expanded = trimmed === "~" || trimmed.startsWith("~/") ? `${homedir()}${trimmed.slice(1)}` : trimmed;
 	return { ok: true, root: normalizeMatchPath(expanded, cwd) };

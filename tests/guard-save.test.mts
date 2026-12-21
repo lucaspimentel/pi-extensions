@@ -340,17 +340,30 @@ test("read-root input accepts exactly one plain path", () => {
 	const home = parseReadRootInput("~/docs", "/home/user/proj");
 	assert.ok(home.ok);
 	assert.match(home.root, /docs$/);
+	const absSpaced = parseReadRootInput("/Library/Application Support/Datadog/pi", "/home/user/proj");
+	assert.deepEqual(absSpaced, { ok: true, root: "/Library/Application Support/Datadog/pi" });
+	const homeSpaced = parseReadRootInput("~/Application Support/pi", "/home/user/proj");
+	assert.ok(homeSpaced.ok);
+	assert.ok(homeSpaced.root.startsWith(os.homedir().replace(/\\/g, "/")));
+	assert.ok(homeSpaced.root.endsWith("Application Support/pi"));
+	const multiTokenLookalike = parseReadRootInput("/a /b", "/home/user/proj");
+	assert.deepEqual(multiTokenLookalike, { ok: true, root: "/a /b" });
+	const quoted = parseReadRootInput('"/tmp/a b"', "/home/user/proj");
+	assert.deepEqual(quoted, { ok: true, root: '/home/user/proj/"/tmp/a b"' });
 });
 
-test("read-root input rejects multiple lines and multiple tokens", () => {
+test("read-root input rejects empty, multiline, tabs, and control characters", () => {
 	const multiline = parseReadRootInput("/a\n/b", "/home/user/proj");
 	assert.equal(multiline.ok, false);
-	assert.match(multiline.error, /exactly one/);
-	const spaced = parseReadRootInput("/a /b", "/home/user/proj");
-	assert.equal(spaced.ok, false);
-	assert.match(spaced.error, /single path/);
+	assert.match(multiline.error, /enter exactly one directory path/);
 	const empty = parseReadRootInput("", "/home/user/proj");
 	assert.equal(empty.ok, false);
+	assert.match(empty.error, /enter exactly one directory path/);
+	for (const bad of ["/a\t/b", "/a\x00/b", "/a\x7f/b"]) {
+		const res = parseReadRootInput(bad, "/home/user/proj");
+		assert.equal(res.ok, false);
+		assert.match(res.error, /cannot contain tabs or control characters/);
+	}
 });
 
 test("ordinary Bash and PowerShell prefills stay unchanged; deny prefills are exact", () => {
@@ -584,4 +597,15 @@ test("hard-excluded roots keep failing with the existing reason", () => {
 		if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
 		if (oldUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldUserProfile;
 	}
+});
+
+test("a real directory path containing spaces parses and validates", { skip: process.platform === "win32" ? "read grants require POSIX mount paths" : false }, () => {
+	const rootDir = makeFixtureDir("spaced", "Application Support", "pi");
+	const workspace = makeFixtureDir("spaced", "ws");
+	const parsed = parseReadRootInput(rootDir, workspace);
+	assert.ok(parsed.ok);
+	assert.equal(validateReadRootSave(parsed.root, path.join(rootDir, "file.txt"), workspace), rootDir);
+	const nonexistent = parseReadRootInput("/a /b", workspace);
+	assert.ok(nonexistent.ok);
+	assert.throws(() => validateReadRootSave(nonexistent.root, path.join(rootDir, "file.txt"), workspace), { code: "ENOENT" });
 });
