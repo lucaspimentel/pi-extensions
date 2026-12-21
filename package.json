@@ -10,9 +10,6 @@
   "pi": {
     "extensions": [
       "./extensions/colored-footer.ts",
-      "./extensions/herdr-ask-user-bridge.ts",
-      "./extensions/herdr-tab-name.ts",
-      "./extensions/herdr-fork-session",
       "./extensions/session-name-llm.ts",
       "./extensions/stash.ts",
       "./extensions/update-extensions.ts",
