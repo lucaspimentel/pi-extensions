@@ -13,7 +13,7 @@ Pi core packages (`pi-coding-agent`, `pi-ai`, `pi-tui`, `pi-agent-core`, `typebo
 ```bash
 npm ci                    # install (CI uses this)
 npx tsc --noEmit          # typecheck (covers extensions/**/*.ts only; tests are not typechecked)
-npm run test:ci           # CI suite (Node 22 and 26)
+npm run test:ci           # CI suite (Linux Node 22/26, Windows Node 22)
 npm run test:guard        # guard suite (also runs the git-read and gh-read tests)
 npm run test:gh-read      # also: test:git-read, test:jira
 node --test tests/<name>.test.mts   # single test file

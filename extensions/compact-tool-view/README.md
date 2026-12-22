@@ -90,9 +90,9 @@ gist is collapsed-only; expanded and streaming views render the call unmodified
 and delegate the result to the base renderer, or to a synthesized fallback body
 when the base has none.
 
-Guard's `bash`, `ffgrep`, and `fffind` are deliberate overrides of renderers those
-extensions register, and `codemode` is a deliberate collapsed-only override of
-pi's own codemode renderer.
+`bash`, `ffgrep`, and `fffind` are deliberate overrides of Pi's built-in `bash`
+renderer and the optional `@ff-labs/pi-fff` renderers, and `codemode` is a
+deliberate collapsed-only override of pi's own codemode renderer.
 
 ## Expanding
 
@@ -111,7 +111,7 @@ to.
 This matters for every table entry whose tool registers no `renderResult`:
 pi supplies built-in renderers for only `read`, `bash`, `powershell`, `edit`,
 `write`, `grep`, `find`, and `ls`, so `web_fetch` (the `Fetch <url>` row),
-`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `fs_list`, `fs_manage`,
+`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `fs_list`, `fs_manage`, `exec`,
 `jira_read`, `jira_update`,
 `session_search`, `session_excerpt`, `subagent_list`, `request_read_access`,
 `python`, `node`, the MCP resource tools, and the config-only names

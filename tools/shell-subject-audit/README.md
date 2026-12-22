@@ -111,6 +111,7 @@ Config rewrites are a separate, backed-up operation requiring reviewed
 manifest/slot/index/text/command-ID/subject/transition evidence. Do not edit
 user rules or regenerate curated fixtures just to hide unexplained differences.
 
-Focused tests: `tests/guard-shell-subject-audit.test.mts`, registered in both
-CI and guard scripts. Test-results snapshots under `build/canonical-validation-*`
+Focused tests: `tests/guard-shell-subject-audit.test.mts` was removed when Guard
+v2 retired v1 modules (`e6dcf37`) and is no longer in `test:ci` or `test:guard`.
+Test-results snapshots under `build/canonical-validation-*`
 are not migration evidence and must not be confused with this audit.

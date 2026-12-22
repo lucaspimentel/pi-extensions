@@ -1,6 +1,6 @@
 # herdr-fork-session
 
-`/herdr-fork-session [branch]` creates an isolated git worktree for a piece of planned work and, when pi runs inside [herdr](https://herdr.dev), opens a new unfocused tab whose root pane runs a pi session forked from the current one (`pi --fork <file|id>`). The command only creates and reports: it never installs dependencies in the new worktree, never passes a project-trust flag to the forked pi, and never sends input to, or answers dialogs in, the forked session.
+`/herdr-fork-session [branch]` creates an isolated git worktree for a piece of planned work and, when pi runs inside [herdr](https://herdr.dev), opens a new unfocused tab whose root pane runs a pi session forked from the current one (`pi --fork <file|id>`). This extension is opt-in (not listed in `package.json`'s default `pi.extensions`); load it explicitly to enable it. The command only creates and reports: it never installs dependencies in the new worktree, never passes a project-trust flag to the forked pi, and never sends input to, or answers dialogs in, the forked session.
 
 ## Requirements
 

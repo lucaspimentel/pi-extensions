@@ -182,8 +182,11 @@ Notes:
   command. Only the profile is inherited: a child that loads its own guard
   configuration still uses it, and the ambient environment is passed through
   untouched. This is profile inheritance and startup validation, not complete
-  child-tool containment: non-owned tools other than write/edit remain
-  observe-only, and running children keep their launch snapshot.
+  child-tool containment: Guard v2 enforces `bash`, `read`, `write`/`edit`,
+  `web_fetch`, MCP tools, and enrolled structured tools (`fs_list`, `fs_manage`,
+  `git_read`, `git_write`, `gh_write`, `exec`), while other non-enrolled tools
+  remain observe-only (`grep`/`ffgrep` results are secret-filtered) and running
+  children keep their launch snapshot.
 
 ## Discovering agents
 
