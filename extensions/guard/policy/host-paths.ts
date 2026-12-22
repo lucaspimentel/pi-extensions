@@ -12,7 +12,8 @@ export function isWithin(candidate: string, root: string): boolean {
 export function pathAliases(p: string, realpath: (target: string) => string = realpathSync): string[] {
 	const normalized = path.resolve(p);
 	try {
-		return [...new Set([normalized, realpath(normalized)])];
+		const real = realpath(normalized);
+		return real === normalized ? [normalized] : [normalized, real];
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return [normalized];

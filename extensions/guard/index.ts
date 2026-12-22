@@ -116,7 +116,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	let promptRecordWarned = false;
 	let lastReloadWarningKey: string | null = null;
 
-	function refreshSkillReadRoots(force = false, ctx?: ExtensionContext): void {
+	function refreshSkillReadRoots(force: boolean, ctx: ExtensionContext): void {
 		try {
 			const commands = pi.getCommands?.();
 			const key = Array.isArray(commands)
@@ -134,7 +134,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			skillReadRoots = [];
 			lastSkillPathsKey = null;
 			lastSkillRefreshError = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
-			if (ctx && lastSkillRefreshError !== lastSkillRefreshWarningKey) {
+			if (lastSkillRefreshError !== lastSkillRefreshWarningKey) {
 				lastSkillRefreshWarningKey = lastSkillRefreshError;
 				notify(ctx, `guard: failed to refresh skill read roots: ${lastSkillRefreshError}`, "warning");
 			}

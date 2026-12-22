@@ -1990,13 +1990,15 @@ test("refreshSkillReadRoots surfaces errors in /guard list, deduplicates warning
 		};
 
 		const warningNotifications = () => notified.filter((n) => n.level === "warning" && n.message.includes("guard: failed to refresh skill read roots:"));
+		const listOutput = async () => {
+			h.notifications.length = 0;
+			await h.commandHandlers.get("guard")!("list", ctx);
+			return h.notifications.join("\n");
+		};
 
 		await h.handlers.session_start[0]({}, ctx);
 		assert.deepEqual(warningNotifications(), [{ message: "guard: failed to refresh skill read roots: EPERM: denied", level: "warning" }]);
-
-		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /^skill roots: \(none\) \(error: EPERM: denied\)$/m);
+		assert.match(await listOutput(), /^skill roots: \(none\) \(error: EPERM: denied\)$/m);
 
 		// Repeated turns with the same error do not emit duplicate warnings
 		notified.length = 0;
@@ -2014,18 +2016,14 @@ test("refreshSkillReadRoots surfaces errors in /guard list, deduplicates warning
 		currentError = new Error("EIO: disk error");
 		await h.handlers.before_agent_start[0](stateEvent(), ctx);
 		assert.deepEqual(warningNotifications(), [{ message: "guard: failed to refresh skill read roots: EIO: disk error", level: "warning" }]);
-		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /^skill roots: \(none\) \(error: EIO: disk error\)$/m);
+		assert.match(await listOutput(), /^skill roots: \(none\) \(error: EIO: disk error\)$/m);
 
 		// Recovery loads skill roots, removes the error suffix, and clears the dedupe key
 		notified.length = 0;
 		currentError = null;
 		await h.handlers.before_agent_start[0](stateEvent(), ctx);
 		assert.equal(warningNotifications().length, 0);
-		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("list", ctx);
-		const recoveredList = h.notifications.join("\n");
+		const recoveredList = await listOutput();
 		assert.match(recoveredList, /^skill roots: \d+ loaded$/m);
 		assert.doesNotMatch(recoveredList, /\(error:/);
 
@@ -2040,9 +2038,7 @@ test("refreshSkillReadRoots surfaces errors in /guard list, deduplicates warning
 		currentError = new Error("EIO:\nline   two\n");
 		await h.handlers.before_agent_start[0](stateEvent(), ctx);
 		assert.deepEqual(warningNotifications(), [{ message: "guard: failed to refresh skill read roots: EIO: line two", level: "warning" }]);
-		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /^skill roots: \(none\) \(error: EIO: line two\)$/m);
+		assert.match(await listOutput(), /^skill roots: \(none\) \(error: EIO: line two\)$/m);
 
 		await h.handlers.session_shutdown[0]({}, ctx);
 
@@ -2050,9 +2046,7 @@ test("refreshSkillReadRoots surfaces errors in /guard list, deduplicates warning
 		notified.length = 0;
 		await h.handlers.session_tree[0]({}, ctx);
 		assert.deepEqual(warningNotifications(), [{ message: "guard: failed to refresh skill read roots: EIO: line two", level: "warning" }]);
-		h.notifications.length = 0;
-		await h.commandHandlers.get("guard")!("list", ctx);
-		assert.match(h.notifications.join("\n"), /^skill roots: \(none\) \(error: EIO: line two\)$/m);
+		assert.match(await listOutput(), /^skill roots: \(none\) \(error: EIO: line two\)$/m);
 
 		await h.handlers.session_shutdown[0]({}, ctx);
 	});
