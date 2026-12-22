@@ -290,12 +290,12 @@ file and `memory_read` `daily` with no `details.path`, which gist `empty` and
 mutation matched (a `done` for a string that is not there returns `details: {}`),
 so gating on args would report a change that never happened.
 
-### External tools (typed lines, not in the defaults)
+### External tools (typed lines)
 
 `gitlab_read` and the `pup_*` family are registered outside this repository
-(`lucas-pimentel-coding-agent-tools` and the local `dd-pup-pi` user extension),
-so none of them is a code default: each needs a key in the config file, and the
-family is meant to be covered by a single prefix pattern. Their typed lines
+(`lucas-pimentel-coding-agent-tools` and the local `dd-pup-pi` user extension).
+`gitlab_read` is in the code defaults; the `pup_*` family is not and is meant to
+be covered by a single prefix pattern in the config file. Their typed lines
 (shapes verified on 2026-11-07 against the installed tools) are:
 
 | Tool | Gist |

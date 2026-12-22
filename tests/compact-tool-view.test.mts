@@ -671,7 +671,7 @@ test("config: a missing file is pure defaults with no warning", () => {
 
 test("config: the shipped defaults include codemode, tool_search, and the MCP resource tools", () => {
 	const { table } = loadModes(join(emptyDir(), "compact-tool-view.json"));
-	for (const name of ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "fs_list", "fs_manage"]) {
+	for (const name of ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", "fs_list", "fs_manage", "gitlab_read"]) {
 		assert.equal(resolveMode(table, name), "gist");
 	}
 	// Still excluded on purpose: it renders itself.

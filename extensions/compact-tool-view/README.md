@@ -46,9 +46,9 @@ summaries (`PROJ-1 (In Progress)`, `20/57 comments`, `, spilled`).
 Nothing hides by default. `subagent` is deliberately absent from the defaults
 because it renders itself. The `pi-memory` tools (`memory_write`, `scratchpad`,
 `memory_read`, `memory_forget`, `memory_restore`, `memory_search`,
-`memory_status`) are absent as well, and so are `gitlab_read` and the `pup_*`
-family (`pup_*` is meant to be enabled as one pattern); each has a typed line of
-its own, so adding its name or pattern to the file enables that line.
+`memory_status`) are absent as well, and so is the `pup_*` family (`pup_*` is
+meant to be enabled as one pattern); each has a typed line of its own, so adding
+its name or pattern to the file enables that line.
 
 In the defaults even though they ship their own renderers: `codemode` and
 `tool_search`. Their gists are
@@ -111,11 +111,11 @@ to.
 This matters for every table entry whose tool registers no `renderResult`:
 pi supplies built-in renderers for only `read`, `bash`, `powershell`, `edit`,
 `write`, `grep`, `find`, and `ls`, so `web_fetch` (the `Fetch <url>` row),
-`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `fs_list`, `fs_manage`, `exec`,
+`web_search`, `gh_read`, `gh_write`, `git_read`, `git_write`, `gitlab_read`, `fs_list`, `fs_manage`, `exec`,
 `jira_read`, `jira_update`,
 `session_search`, `session_excerpt`, `subagent_list`, `request_read_access`,
 `python`, `node`, the MCP resource tools, and the config-only names
-(`gitlab_read`, the `pup_*` and `memory_*` families) all rely on it.
+(the `pup_*` and `memory_*` families) all rely on it.
 
 See [docs/compact-tool-view-design.md](../../docs/compact-tool-view-design.md)
 for the full contract.
