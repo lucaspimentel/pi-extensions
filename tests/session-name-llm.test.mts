@@ -959,7 +959,7 @@ try {
 	};
 
 	// A named session renames the pane and the single-pane tab.
-	await tabHandlers.session_info_changed({ name: "  my   title " }, {});
+	await tabHandlers.session_info_changed({ name: "  my   title " }, { mode: "tui" });
 	const lines = await waitForLog(
 		(ls) => ls.includes("tab rename w1:t9 my title"),
 		"tab rename to 'my title'",
@@ -971,8 +971,8 @@ try {
 
 	// Cleared/empty names reset both labels: the pane is cleared and the tab
 	// gets the placeholder label. One reset per event.
-	await tabHandlers.session_info_changed({ name: undefined }, {});
-	await tabHandlers.session_info_changed({ name: "" }, {});
+	await tabHandlers.session_info_changed({ name: undefined }, { mode: "tui" });
+	await tabHandlers.session_info_changed({ name: "" }, { mode: "tui" });
 	const resets = await waitForLog(
 		(ls) => ls.filter((l) => l === "tab rename w1:t9 pi").length === 2,
 		"two tab resets to the placeholder",
@@ -985,7 +985,7 @@ try {
 	if (windowsRunner) assert.equal(windowsCalls.filter((args) => JSON.stringify(args) === JSON.stringify(["pane", "rename", "p1", "--clear"])).length, 2);
 
 	// A second rename queues after the first; last label wins server-side.
-	await tabHandlers.session_info_changed({ name: "renamed again" }, {});
+	await tabHandlers.session_info_changed({ name: "renamed again" }, { mode: "tui" });
 	await waitForLog((ls) => ls.includes("tab rename w1:t9 renamed again"), "second rename");
 
 	// ── Subagent child sessions (pi-subagents) must never rename the tab ──────
@@ -1013,9 +1013,9 @@ try {
 	} as any, windowsRunner);
 
 	// Header stamped with parentSession: skipped regardless of the name.
-	const stampedCtx = { sessionManager: { getHeader: () => ({ parentSession: "/x/session.jsonl" }) } };
+	const stampedCtx = { mode: "tui", sessionManager: { getHeader: () => ({ parentSession: "/x/session.jsonl" }) } };
 	// Header without parentSession: the name pattern alone must skip these.
-	const emptyHeaderCtx = { sessionManager: { getHeader: () => ({}) } };
+	const emptyHeaderCtx = { mode: "tui", sessionManager: { getHeader: () => ({}) } };
 
 	await subHandlers.session_start({}, stampedCtx);
 	await subHandlers.session_info_changed({ name: "general#123455AB" }, stampedCtx);
@@ -1034,13 +1034,13 @@ try {
 	assert.equal(lines3[seen + 2], "tab rename w1:t9 my title");
 	seen += 3;
 
-	// Fail-open: a ctx without a usable header must not block the parent.
-	await subHandlers.session_info_changed({ name: "renamed third" }, {});
+	// Fail-open: a TUI ctx without a usable header must not block the parent.
+	await subHandlers.session_info_changed({ name: "renamed third" }, { mode: "tui" });
 	const lines4 = await waitForLog((ls) => ls.length >= seen + 3, "fail-open rename");
 	assert.equal(lines4[seen + 2], "tab rename w1:t9 renamed third");
 	seen += 3;
 
-	// Fail-open on session_start too: no ctx at all, normal name from getSessionName.
+	// Fail-closed on missing ctx or missing mode, fail-open on missing header in TUI.
 	const mainHandlers: Record<string, (event: any, ctx: any) => unknown> = {};
 	tabMod.default({
 		on(event: string, handler: any) {
@@ -1049,6 +1049,13 @@ try {
 		getSessionName: () => "fresh session",
 	} as any, windowsRunner);
 	await mainHandlers.session_start({}, undefined);
+	await mainHandlers.session_start({}, {});
+	await mainHandlers.session_info_changed({ name: "ignored without ctx" }, undefined);
+	await mainHandlers.session_info_changed({ name: "ignored without mode" }, {});
+	await sleep(150);
+	assert.equal(logLines().length, seen, "missing ctx or missing mode must not rename anything");
+
+	await mainHandlers.session_start({}, { mode: "tui" });
 	const lines5 = await waitForLog((ls) => ls.length >= seen + 3, "session_start rename");
 	assert.equal(lines5[seen + 2], "tab rename w1:t9 fresh session");
 } finally {

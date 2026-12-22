@@ -47,6 +47,7 @@ let confirmResult = true;
 
 function makeCtx(overrides: Partial<any> = {}) {
 	return {
+		mode: "tui",
 		hasUI: true,
 		cwd: process.cwd(),
 		ui: {
@@ -334,6 +335,82 @@ async function main() {
 	const afterRestoreShortcut = lastStashStatus();
 	assert.ok(afterRestoreShortcut, "ctrl+alt+r must (re)write the stash status key");
 	assert.equal(afterRestoreShortcut.text, undefined, "ctrl+alt+r must clear the stale widget after resyncing");
+
+	// 17. Non-TUI mode gating: UI/editor/status actions are skipped outside "tui".
+	for (const mode of ["rpc", "print", "json"] as const) {
+		const nonTuiCtx = makeCtx({ mode, hasUI: mode === "rpc" });
+		stashModule.saveStash({
+			version: 1,
+			entries: [{ text: "kept entry", savedAt: Date.now(), cwd: process.cwd() }],
+		});
+		editorText = "unsaved draft";
+		notifications.length = 0;
+		statuses.length = 0;
+
+		sessionStartHandler?.({}, nonTuiCtx);
+		assert.equal(statuses.length, 0, `${mode}: session_start must not emit status updates`);
+
+		await shortcuts["ctrl+alt+s"].handler(nonTuiCtx);
+		assert.equal(notifications.at(-1)?.message, "Stash requires the TUI editor.", `${mode}: ctrl+alt+s warning`);
+		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: ctrl+alt+s warning type`);
+		assert.equal(editorText, "unsaved draft", `${mode}: ctrl+alt+s must leave editorText untouched`);
+		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: ctrl+alt+s must leave stash untouched`);
+		assert.equal(statuses.length, 0, `${mode}: ctrl+alt+s must not emit status updates`);
+
+		await shortcuts["ctrl+alt+r"].handler(nonTuiCtx);
+		assert.equal(notifications.at(-1)?.message, "Pop requires the TUI editor.", `${mode}: ctrl+alt+r warning`);
+		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: ctrl+alt+r warning type`);
+		assert.equal(editorText, "unsaved draft", `${mode}: ctrl+alt+r must leave editorText untouched`);
+		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: ctrl+alt+r must leave stash untouched`);
+		assert.equal(statuses.length, 0, `${mode}: ctrl+alt+r must not emit status updates`);
+
+		await commands.stash.handler("pop", nonTuiCtx);
+		assert.equal(notifications.at(-1)?.message, "Pop requires the TUI editor.", `${mode}: /stash pop warning`);
+		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: /stash pop warning type`);
+		assert.equal(editorText, "unsaved draft", `${mode}: /stash pop must leave editorText untouched`);
+		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: /stash pop must leave stash untouched`);
+		assert.equal(statuses.length, 0, `${mode}: /stash pop must not emit status updates`);
+	}
+
+	// Non-editor subcommands continue to work in "rpc" mode without status updates.
+	{
+		const rpcCtx = makeCtx({ mode: "rpc", hasUI: true });
+		stashModule.saveStash({
+			version: 1,
+			entries: [
+				{ text: "first rpc entry", savedAt: Date.now(), cwd: process.cwd() },
+				{ text: "second rpc entry", savedAt: Date.now(), cwd: process.cwd() },
+			],
+		});
+		statuses.length = 0;
+
+		notifications.length = 0;
+		await commands.stash.handler("help", rpcCtx);
+		assert.match(lastNotification(), /\/stash/i, "rpc: /stash help should respond");
+		assert.equal(statuses.length, 0, "rpc: /stash help must not emit status updates");
+
+		notifications.length = 0;
+		await commands.stash.handler("list", rpcCtx);
+		assert.match(lastNotification(), /second rpc entry/, "rpc: /stash list should show entries");
+		assert.equal(statuses.length, 0, "rpc: /stash list must not emit status updates");
+
+		notifications.length = 0;
+		await commands.stash.handler("drop 1", rpcCtx);
+		assert.equal(stashModule.loadStash().entries.length, 1, "rpc: /stash drop 1 should drop newest entry");
+		assert.equal(statuses.length, 0, "rpc: /stash drop 1 must not emit status updates");
+
+		notifications.length = 0;
+		confirmResult = false;
+		await commands.stash.handler("clear", rpcCtx);
+		assert.equal(stashModule.loadStash().entries.length, 1, "rpc: declined /stash clear must keep entries");
+		assert.equal(statuses.length, 0, "rpc: declined /stash clear must not emit status updates");
+
+		notifications.length = 0;
+		confirmResult = true;
+		await commands.stash.handler("clear", rpcCtx);
+		assert.equal(stashModule.loadStash().entries.length, 0, "rpc: confirmed /stash clear must remove entries");
+		assert.equal(statuses.length, 0, "rpc: confirmed /stash clear must not emit status updates");
+	}
 
 	console.log("All stash tests passed.");
 }

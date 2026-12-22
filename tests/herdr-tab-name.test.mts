@@ -70,6 +70,7 @@ type Harness = {
 	calls: Call[];
 	handlers: Map<string, (event: unknown, ctx: unknown) => Promise<void>>;
 	fire: (event: string, payload: unknown) => Promise<void>;
+	fireWithCtx: (event: string, payload: unknown, customCtx: unknown) => Promise<void>;
 	setName: (name: string | undefined) => void;
 	setHeader: (header: { parentSession?: string } | undefined) => void;
 	setPaneCount: (count: number | undefined) => void;
@@ -99,11 +100,14 @@ const makeHarness = (): Harness => {
 		},
 		getSessionName: () => currentName,
 	};
-	const ctx = { sessionManager: { getHeader: () => header } };
-	const fire = async (event: string, payload: unknown) => {
+	const ctx = { mode: "tui", sessionManager: { getHeader: () => header } };
+	const fireWithCtx = async (event: string, payload: unknown, customCtx: unknown) => {
 		const handler = handlers.get(event);
 		assert.ok(handler, `no ${event} handler registered`);
-		await handler(payload, ctx);
+		await handler(payload, customCtx);
+	};
+	const fire = async (event: string, payload: unknown) => {
+		await fireWithCtx(event, payload, ctx);
 	};
 	return {
 		run,
@@ -111,6 +115,7 @@ const makeHarness = (): Harness => {
 		handlers,
 		pi,
 		fire,
+		fireWithCtx,
 		setName: (n) => {
 			currentName = n;
 		},
@@ -283,6 +288,31 @@ for (const reason of ["startup", "reload"] as const) {
 	const tabLabels = h.calls.filter((c) => c.args[0] === "tab" && c.args[1] === "rename");
 	assert.equal(paneLabels.at(-1)?.args[3], "Third Title");
 	assert.equal(tabLabels.at(-1)?.args[3], "Third Title");
+}
+
+// Fail closed outside TUI: rpc, print, json, missing mode, and missing ctx emit no herdr calls.
+{
+	const nonTuiContexts: Array<[string, unknown]> = [
+		["rpc", { mode: "rpc", sessionManager: { getHeader: () => undefined } }],
+		["print", { mode: "print", sessionManager: { getHeader: () => undefined } }],
+		["json", { mode: "json", sessionManager: { getHeader: () => undefined } }],
+		["missing mode", { sessionManager: { getHeader: () => undefined } }],
+		["missing ctx", undefined],
+	];
+	for (const [label, customCtx] of nonTuiContexts) {
+		const h = makeHarness();
+		loadExtension(h.pi, { run: h.run });
+
+		h.setName("Named Session");
+		await h.fireWithCtx("session_start", { type: "session_start", reason: "startup" }, customCtx);
+		h.setName(undefined);
+		await h.fireWithCtx("session_start", { type: "session_start", reason: "new" }, customCtx);
+		await h.fireWithCtx("session_info_changed", { type: "session_info_changed", name: "Renamed" }, customCtx);
+		await h.fireWithCtx("session_info_changed", { type: "session_info_changed", name: undefined }, customCtx);
+
+		await flush();
+		assert.deepEqual(h.calls, [], `${label}: expected zero herdr calls`);
+	}
 }
 
 // No-op outside herdr: missing env registers no handlers at all.

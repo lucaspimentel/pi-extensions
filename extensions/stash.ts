@@ -155,6 +155,7 @@ export function formatList(state: StashState, now: Date = new Date()): string {
 
 export default function stash(pi: ExtensionAPI) {
 	function updateStatus(ctx: ExtensionContext) {
+		if (ctx.mode !== "tui") return;
 		const count = loadStash().entries.length;
 		try {
 			ctx.ui.setStatus("stash", count > 0 ? ctx.ui.theme.fg("dim", `📥 ${count}`) : undefined);
@@ -167,8 +168,8 @@ export default function stash(pi: ExtensionAPI) {
 	}
 
 	function doStash(ctx: ExtensionContext): void {
-		if (!ctx.hasUI) {
-			ctx.ui.notify("Stash requires an interactive UI.", "warning");
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify("Stash requires the TUI editor.", "warning");
 			return;
 		}
 		const text = ctx.ui.getEditorText();
@@ -185,8 +186,8 @@ export default function stash(pi: ExtensionAPI) {
 	}
 
 	function doPop(ctx: ExtensionContext, displayIndex: string | undefined): void {
-		if (!ctx.hasUI) {
-			ctx.ui.notify("Pop requires an interactive UI.", "warning");
+		if (ctx.mode !== "tui") {
+			ctx.ui.notify("Pop requires the TUI editor.", "warning");
 			return;
 		}
 		let state = loadStash();

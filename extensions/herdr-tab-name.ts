@@ -180,6 +180,7 @@ export default function (pi: ExtensionAPI, deps?: { run?: HerdrRun }) {
 	};
 
 	pi.on("session_start", async (event, ctx) => {
+		if (ctx?.mode !== "tui") return;
 		try {
 			const name = pi.getSessionName() ?? undefined;
 			if (isSubagentSession(name ?? "", getHeader(ctx))) return;
@@ -194,6 +195,7 @@ export default function (pi: ExtensionAPI, deps?: { run?: HerdrRun }) {
 	});
 
 	pi.on("session_info_changed", async (event, ctx) => {
+		if (ctx?.mode !== "tui") return;
 		try {
 			const name = typeof event.name === "string" && event.name ? event.name : undefined;
 			if (isSubagentSession(name ?? "", getHeader(ctx))) return;
