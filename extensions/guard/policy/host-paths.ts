@@ -9,13 +9,13 @@ export function isWithin(candidate: string, root: string): boolean {
 }
 
 /** Keep the configured spelling and any real target, so aliases cannot bypass exclusions. */
-export function pathAliases(p: string): string[] {
+export function pathAliases(p: string, realpath: (target: string) => string = realpathSync): string[] {
 	const normalized = path.resolve(p);
 	try {
-		return [...new Set([normalized, realpathSync(normalized)])];
+		return [...new Set([normalized, realpath(normalized)])];
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return [normalized];
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return [normalized];
 		throw err;
 	}
 }
@@ -38,5 +38,5 @@ export function sensitiveHostPaths(homePath: string): string[] {
 		paths.push(path.join(process.env.XDG_DATA_HOME, "pup"));
 	}
 	if (process.env.SSH_AUTH_SOCK && path.isAbsolute(process.env.SSH_AUTH_SOCK)) paths.push(process.env.SSH_AUTH_SOCK);
-	return [...new Set(paths.flatMap(pathAliases))];
+	return [...new Set(paths.flatMap((p) => pathAliases(p)))];
 }

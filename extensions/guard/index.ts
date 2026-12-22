@@ -109,12 +109,14 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	let sessionReadRoots: string[] = [];
 	let skillReadRoots: readonly string[] = [];
 	let lastSkillPathsKey: string | null = null;
+	let lastSkillRefreshError: string | null = null;
+	let lastSkillRefreshWarningKey: string | null = null;
 	let annotationSnapshot: Array<{ name: string; annotations?: ToolAnnotations }> | null = null;
 	let shellAstNotified = false;
 	let promptRecordWarned = false;
 	let lastReloadWarningKey: string | null = null;
 
-	function refreshSkillReadRoots(force = false): void {
+	function refreshSkillReadRoots(force = false, ctx?: ExtensionContext): void {
 		try {
 			const commands = pi.getCommands?.();
 			const key = Array.isArray(commands)
@@ -126,9 +128,16 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			if (!force && key === lastSkillPathsKey) return;
 			skillReadRoots = discoverSkillReadRoots(commands);
 			lastSkillPathsKey = key;
-		} catch {
+			lastSkillRefreshError = null;
+			lastSkillRefreshWarningKey = null;
+		} catch (err) {
 			skillReadRoots = [];
 			lastSkillPathsKey = null;
+			lastSkillRefreshError = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
+			if (ctx && lastSkillRefreshError !== lastSkillRefreshWarningKey) {
+				lastSkillRefreshWarningKey = lastSkillRefreshError;
+				notify(ctx, `guard: failed to refresh skill read roots: ${lastSkillRefreshError}`, "warning");
+			}
 		}
 	}
 
@@ -591,6 +600,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			shellAstNotified = false;
 			promptRecordWarned = false;
 			lastReloadWarningKey = null;
+			lastSkillRefreshError = null;
+			lastSkillRefreshWarningKey = null;
 		}
 		dialogs.invalidate("approval expired after a session replacement");
 		if (fresh || !state || !config) {
@@ -620,7 +631,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			shellAstNotified = true;
 			notify(ctx, `guard: bash parser unavailable (${astStatus.diagnostic ?? "unknown reason"}); host shell commands fail closed to a prompt`, "warning");
 		}
-		refreshSkillReadRoots(true);
+		refreshSkillReadRoots(true, ctx);
 		publish(ctx);
 	}
 
@@ -628,7 +639,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 	pi.on("session_tree", async (_event, ctx) => { await startSession(ctx, false); });
 
 	pi.on("before_agent_start", (event, ctx) => {
-		refreshSkillReadRoots();
+		refreshSkillReadRoots(false, ctx);
 		const inherited = state?.inherited ?? null;
 		let line: string | null;
 		try {
@@ -663,6 +674,8 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 		sessionCwd = null;
 		skillReadRoots = [];
 		lastSkillPathsKey = null;
+		lastSkillRefreshError = null;
+		lastSkillRefreshWarningKey = null;
 	});
 
 	// ── Prompt records ───────────────────────────────────────────────────────
@@ -2071,7 +2084,7 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 			`session dir-write grants: ${dirWriteList.map((grant) => formatScope(grant.scope)).join("; ") || "(none)"}`,
 			...(shellAstStatus().available ? [] : [`bash parser: UNAVAILABLE (${shellAstStatus().diagnostic ?? "unknown reason"}); host shell commands fail closed to a prompt`]),
 			`read roots: ${cfg.readRoots.join(", ") || "(none)"}`,
-			`skill roots: ${cfg.skillReadRoots?.length ? `${cfg.skillReadRoots.length} loaded` : "(none)"}`,
+			`skill roots: ${cfg.skillReadRoots?.length ? `${cfg.skillReadRoots.length} loaded` : "(none)"}${lastSkillRefreshError !== null ? ` (error: ${lastSkillRefreshError})` : ""}`,
 			`write roots: ${cfg.writeRoots.join(", ") || "(none)"}`,
 			`debug: ${debugEnabled ? "on" : "off"}`,
 		].join("\n"));
@@ -2120,9 +2133,10 @@ export default function guard(pi: ExtensionAPI, structuredAdapters: StructuredRe
 				if (!state || !isSessionOperational()) { notify(ctx, "guard: no active session (an invalid inheritance blocks this session); nothing to reload.", "warning"); return; }
 				clearWorkspaceRootsCache();
 				lastReloadWarningKey = null;
+				lastSkillRefreshWarningKey = null;
 				reloader = createConfigReloader(ctx.cwd);
 				const nextConfig = reloader.get();
-				refreshSkillReadRoots(true);
+				refreshSkillReadRoots(true, ctx);
 				transition({ ...state }, nextConfig, ctx);
 				for (const warning of (nextConfig as ResolvedGuardConfig & { warnings?: string[] }).warnings ?? []) notify(ctx, warning, "warning");
 				warnUnknownStructuredTools(ctx, nextConfig);

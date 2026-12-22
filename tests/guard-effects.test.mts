@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
 	decideHostShellCommand,
@@ -32,6 +32,10 @@ import {
 	type EffectEvalContext,
 	type PolicyEffect,
 } from "../extensions/guard/policy/effects.ts";
+import {
+	pathAliases,
+	sensitiveHostPaths,
+} from "../extensions/guard/policy/host-paths.ts";
 import {
 	isMaskedName,
 	nameMatchesPattern,
@@ -1021,5 +1025,30 @@ test("skillReadRoots allow reads and read-only bash on skill files while keeping
 		}
 	} finally {
 		rmSync(base, { recursive: true, force: true });
+	}
+});
+
+test("pathAliases keeps lexical path on EPERM/EACCES/ENOENT/ENOTDIR, rethrows unexpected errors, and sensitiveHostPaths avoids flatMap index bug", () => {
+	const input = join(tmpdir(), "guard-host-paths-alias-test");
+	for (const code of ["EPERM", "EACCES", "ENOENT", "ENOTDIR"]) {
+		const aliases = pathAliases(input, () => {
+			throw Object.assign(new Error(`mock ${code}`), { code });
+		});
+		assert.deepEqual(aliases, [resolve(input)]);
+	}
+
+	assert.throws(
+		() => pathAliases(input, () => {
+			throw Object.assign(new Error("io failed"), { code: "EIO" });
+		}),
+		(err: NodeJS.ErrnoException) => err.code === "EIO",
+	);
+
+	const home = mkdtempSync(join(tmpdir(), "guard-sensitive-home-"));
+	try {
+		const sensitive = sensitiveHostPaths(home);
+		assert.ok(sensitive.includes(resolve(join(home, ".ssh"))));
+	} finally {
+		rmSync(home, { recursive: true, force: true });
 	}
 });
