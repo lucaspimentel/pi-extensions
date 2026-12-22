@@ -2517,7 +2517,7 @@ export default function (pi: ExtensionAPI) {
 			return new Text(text, 0, 0);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme, _context) {
+		renderResult(result, { expanded, isPartial }, theme, context) {
 			const details = result.details as SubagentDetails | undefined;
 			if (!details || details.results.length === 0) {
 				const text = result.content[0];
@@ -2526,6 +2526,8 @@ export default function (pi: ExtensionAPI) {
 
 			const mdTheme = getMarkdownTheme();
 			const modelLabel = (r: SingleResult) => theme.fg("muted", ` · ${formatModelLabel(r)}`);
+			const expandHint = () =>
+				`${theme.fg("muted", "(")}${context.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
 
 			const renderDisplayItems = (items: DisplayItem[], limit?: number) => {
 				const toShow = limit ? items.slice(-limit) : items;
@@ -2632,7 +2634,7 @@ export default function (pi: ExtensionAPI) {
 					const styled = lines
 						.map((line, index) => (dimmed.has(index) ? theme.fg("dim", line) : line))
 						.join("\n");
-					return new Text(`${statusIcon} ${styled}\n${theme.fg("muted", "(Ctrl+O to expand)")}`, 0, 0);
+					return new Text(`${statusIcon} ${styled}\n${expandHint()}`, 0, 0);
 				}
 
 				// Expanded (running or finished): one section per panelist, then the judge
@@ -2770,7 +2772,7 @@ export default function (pi: ExtensionAPI) {
 						: `\n${theme.fg("muted", "(no output)")}`;
 				} else {
 					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
-					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${expandHint()}`;
 				}
 				const usageStr = formatUsageStats(r.usage);
 				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
@@ -2860,7 +2862,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const usageStr = formatUsageStats(aggregateUsage(details.results.map((r) => r.usage)));
 				if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
-				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += `\n${expandHint()}`;
 				return new Text(text, 0, 0);
 			}
 
@@ -2943,7 +2945,7 @@ export default function (pi: ExtensionAPI) {
 					const usageStr = formatUsageStats(aggregateUsage(details.results.map((r) => r.usage)));
 					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
 				}
-				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				text += `\n${expandHint()}`;
 				return new Text(text, 0, 0);
 			}
 

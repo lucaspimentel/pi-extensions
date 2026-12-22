@@ -763,7 +763,8 @@ with survivors, `✗` zero survivors) followed by the model-facing content
 reproduced verbatim, with dim styling on only its metadata lines: the header,
 the notice lines that follow it, and the trailing usage block plus `Total:`,
 found by walking back from the final `Total:` line to the blank line that
-precedes the usage run. The row always ends with `(Ctrl+O to expand)`.
+precedes the usage run. The row always ends with the dynamic expand hint from
+`context.keyHint("app.tools.expand", "to expand")` wrapped in parentheses.
 
 Expanding renders a container: the status icon and header, the dim notice
 lines, a dim `Task:` line printed once, and, only when a merge was produced, a

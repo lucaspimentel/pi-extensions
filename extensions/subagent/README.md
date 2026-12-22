@@ -328,8 +328,9 @@ What a call does:
   honoring `expanded` while parallel tasks run), while usage lines show
   turns/tokens/cost/context only. In `panel`, the collapsed finished row
   reproduces the model-facing content with only its metadata lines dimmed (the
-  header, the notices, and the trailing usage block), always ending with
-  `(Ctrl+O to expand)`. Expanding shows the merged review when there is one,
+  header, the notices, and the trailing usage block), always ending with the
+  dynamic expand hint rendered via `context.keyHint("app.tools.expand", "to expand")`
+  wrapped in parentheses. Expanding shows the merged review when there is one,
   then a section per panelist (mark, tool calls, error line and answer, usage)
   and the judge with every attempt, then a `Total:`. A running panel shows
   progress from details instead, with `⏳` for pending sections and no expand

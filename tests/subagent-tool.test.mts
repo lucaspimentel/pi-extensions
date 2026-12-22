@@ -1616,14 +1616,20 @@ function stripAnsi(text: string): string {
 	return text.replace(/\u001b\[[0-9;]*m/g, "");
 }
 
-function renderPanel(h: Harness, result: unknown, options: { expanded: boolean; isPartial?: boolean }, width = 160): string[] {
+function renderPanel(
+	h: Harness,
+	result: unknown,
+	options: { expanded: boolean; isPartial?: boolean; keyHint?: (keybinding: string, description: string) => string },
+	width = 160,
+): string[] {
 	const tool = h.tools.get("subagent");
 	assert.ok(tool?.renderResult, "subagent renderResult is registered");
+	const keyHint = options.keyHint ?? ((keybinding, description) => `[${keybinding}: ${description}]`);
 	const component = tool.renderResult!(
 		result as any,
 		{ expanded: options.expanded, isPartial: options.isPartial ?? false },
 		renderTheme,
-		{},
+		{ keyHint } as any,
 	);
 	return (component.render(width) as string[]).map((line) => stripAnsi(line).trimEnd());
 }
@@ -1669,10 +1675,96 @@ test("the collapsed panel row reproduces the merged content with only metadata l
 				"[dim]- judge p/judge (inherit): 1 turn ↑1 ↓1 $0.0001",
 				"",
 				"[dim]Total: 2 turns ↑2 ↓2 $0.0002",
-				"[muted](Ctrl+O to expand)",
+				"[muted]([app.tools.expand: to expand][muted])",
 			]);
 		} finally { recording.restore(); }
 	});
+});
+
+test("collapsed modes render the injected keyHint for a rebound expand key", () => {
+	const h = makeHarness({ guard: true, tools: ["read"] });
+	const calls: Array<[string, string]> = [];
+	const keyHint = (keybinding: string, description: string) => {
+		calls.push([keybinding, description]);
+		return "[dim]Alt+E[muted] to expand";
+	};
+	const expectedHint = "[muted]([dim]Alt+E[muted] to expand[muted])";
+	const emptyUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
+	const baseChild = {
+		agent: "worker",
+		agentSource: "user",
+		model: "p/a",
+		task: "do work",
+		status: "completed",
+		exitCode: 0,
+		messages: [],
+		stderr: "",
+		usage: emptyUsage,
+	};
+
+	const panelFixture = {
+		content: [{ type: "text", text: "Panel pair\n\nok" }],
+		details: {
+			mode: "panel",
+			agentScope: "user",
+			projectAgentsDir: null,
+			panel: { name: "pair", panelists: [{ model: "p/a" }], judge: null },
+			notices: [],
+			mergedOutput: "ok",
+			judge: null,
+			results: [baseChild],
+		},
+	};
+	const singleFixture = {
+		content: [{ type: "text", text: "ok" }],
+		details: {
+			mode: "single",
+			agentScope: "user",
+			projectAgentsDir: null,
+			results: [{
+				...baseChild,
+				messages: [{
+					role: "assistant",
+					content: Array.from({ length: 11 }, (_, i) => ({ type: "text", text: `line ${i + 1}` })),
+				}],
+			}],
+		},
+	};
+	const chainFixture = {
+		content: [{ type: "text", text: "ok" }],
+		details: {
+			mode: "chain",
+			agentScope: "user",
+			projectAgentsDir: null,
+			results: [{ ...baseChild, step: 1 }],
+		},
+	};
+	const parallelFixture = {
+		content: [{ type: "text", text: "ok" }],
+		details: {
+			mode: "parallel",
+			agentScope: "user",
+			projectAgentsDir: null,
+			results: [baseChild],
+		},
+	};
+
+	for (const [mode, fixture] of [
+		["panel", panelFixture],
+		["single", singleFixture],
+		["chain", chainFixture],
+		["parallel", parallelFixture],
+	] as const) {
+		const lines = renderPanel(h, fixture, { expanded: false, keyHint });
+		assert.equal(lines.at(-1), expectedHint, `${mode} collapsed row should end with rebound expand hint`);
+	}
+
+	assert.deepEqual(calls, [
+		["app.tools.expand", "to expand"],
+		["app.tools.expand", "to expand"],
+		["app.tools.expand", "to expand"],
+		["app.tools.expand", "to expand"],
+	]);
 });
 
 test("the expanded panel row shows the merged review, one section per panelist, the judge, and the total", async () => {
