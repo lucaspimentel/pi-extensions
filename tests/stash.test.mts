@@ -350,26 +350,19 @@ async function main() {
 		sessionStartHandler?.({}, nonTuiCtx);
 		assert.equal(statuses.length, 0, `${mode}: session_start must not emit status updates`);
 
-		await shortcuts["ctrl+alt+s"].handler(nonTuiCtx);
-		assert.equal(notifications.at(-1)?.message, "Stash requires the TUI editor.", `${mode}: ctrl+alt+s warning`);
-		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: ctrl+alt+s warning type`);
-		assert.equal(editorText, "unsaved draft", `${mode}: ctrl+alt+s must leave editorText untouched`);
-		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: ctrl+alt+s must leave stash untouched`);
-		assert.equal(statuses.length, 0, `${mode}: ctrl+alt+s must not emit status updates`);
-
-		await shortcuts["ctrl+alt+r"].handler(nonTuiCtx);
-		assert.equal(notifications.at(-1)?.message, "Pop requires the TUI editor.", `${mode}: ctrl+alt+r warning`);
-		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: ctrl+alt+r warning type`);
-		assert.equal(editorText, "unsaved draft", `${mode}: ctrl+alt+r must leave editorText untouched`);
-		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: ctrl+alt+r must leave stash untouched`);
-		assert.equal(statuses.length, 0, `${mode}: ctrl+alt+r must not emit status updates`);
-
-		await commands.stash.handler("pop", nonTuiCtx);
-		assert.equal(notifications.at(-1)?.message, "Pop requires the TUI editor.", `${mode}: /stash pop warning`);
-		assert.equal(notifications.at(-1)?.type, "warning", `${mode}: /stash pop warning type`);
-		assert.equal(editorText, "unsaved draft", `${mode}: /stash pop must leave editorText untouched`);
-		assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: /stash pop must leave stash untouched`);
-		assert.equal(statuses.length, 0, `${mode}: /stash pop must not emit status updates`);
+		const editorActions: Array<[string, string, () => Promise<void>]> = [
+			["ctrl+alt+s", "Stash requires the TUI editor.", () => shortcuts["ctrl+alt+s"].handler(nonTuiCtx)],
+			["ctrl+alt+r", "Pop requires the TUI editor.", () => shortcuts["ctrl+alt+r"].handler(nonTuiCtx)],
+			["/stash pop", "Pop requires the TUI editor.", () => commands.stash.handler("pop", nonTuiCtx)],
+		];
+		for (const [label, expectedMessage, invoke] of editorActions) {
+			await invoke();
+			assert.equal(notifications.at(-1)?.message, expectedMessage, `${mode}: ${label} warning`);
+			assert.equal(notifications.at(-1)?.type, "warning", `${mode}: ${label} warning type`);
+			assert.equal(editorText, "unsaved draft", `${mode}: ${label} must leave editorText untouched`);
+			assert.equal(stashModule.loadStash().entries.length, 1, `${mode}: ${label} must leave stash untouched`);
+			assert.equal(statuses.length, 0, `${mode}: ${label} must not emit status updates`);
+		}
 	}
 
 	// Non-editor subcommands continue to work in "rpc" mode without status updates.
