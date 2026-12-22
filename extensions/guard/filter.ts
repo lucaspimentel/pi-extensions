@@ -97,6 +97,7 @@ interface ParsedText {
 }
 
 const NO_MATCH = new Set(["No matches found", "No matches found."]);
+const FFGREP_HEADER_ANNOTATION = /  \[(?:[a-z][a-z_]* in git|(?:VERY )?often touched file)\]$/;
 
 function safeNotice(row: string, tool: string): boolean {
 	if (tool === "ffgrep") {
@@ -183,8 +184,9 @@ function parseText(text: string, tool: string, masked: (file: string) => boolean
 				}
 			} else {
 				flush();
-				if (!validPath(row)) invalid();
-				block = { file: row, rows: [row], matches: 0, hidden: masked(row) };
+				const file = row.replace(FFGREP_HEADER_ANNOTATION, "");
+				if (!validPath(file)) invalid();
+				block = { file, rows: [row], matches: 0, hidden: masked(file) };
 			}
 		}
 	}

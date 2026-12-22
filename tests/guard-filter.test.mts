@@ -100,6 +100,58 @@ test("ffgrep content after a trailing notice still fails closed", () => {
 	assert.deepEqual(filtered(`file.ts\n 1: public\n\n[Continue with cursor="x"]\nfile2.ts\n 1: PRIVATE`, { toolName: "ffgrep" }), suppression);
 });
 
+test("ffgrep annotated headers preserve valid suffixes verbatim", () => {
+	for (const suffix of [
+		"  [modified in git]",
+		"  [staged_new in git]",
+		"  [VERY often touched file]",
+		"  [often touched file]",
+	]) {
+		const text = `src/a.ts${suffix}\n 1: public`;
+		assert.equal(output(text, { toolName: "ffgrep" }), text, suffix);
+	}
+});
+
+test("ffgrep annotated masked headers drop the entire block and count omissions", () => {
+	const input = [
+		".env  [modified in git]",
+		" 1- PRIVATE_BEFORE",
+		" 2: PRIVATE_MATCH",
+		"",
+		"config/.env  [VERY often touched file]",
+		" 3: PRIVATE_MATCH_2",
+		" 4- PRIVATE_AFTER",
+		"",
+		"src/a.ts  [often touched file]",
+		" 10- before",
+		" 11: public",
+		" 12- after",
+	].join("\n");
+	const expected = "src/a.ts  [often touched file]\n 10- before\n 11: public\n 12- after\n2 matches in masked files omitted";
+	assert.equal(output(input, { toolName: "ffgrep" }), expected);
+});
+
+test("ffgrep malformed or spoofed annotated headers and grep annotations fail closed", () => {
+	const cases: Array<[string, string]> = [
+		["ffgrep", "src/a.ts  [modified in git]  [often touched file]\n 1: public"],
+		["ffgrep", "src/a.ts [modified in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [Modified in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [staged-new in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [staged new in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [ in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [in git]\n 1: public"],
+		["ffgrep", "  [modified in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [unknown tag]\n 1: public"],
+		["ffgrep", "src/a.ts   [modified in git]\n 1: public"],
+		["ffgrep", "src/a.ts  [modified in git]"],
+		["ffgrep", "src/a.ts  [modified in git]\n 1- context"],
+		["grep", "src/a.ts  [modified in git]:1: public"],
+	];
+	for (const [toolName, text] of cases) {
+		assert.deepEqual(filtered(text, { toolName }), suppression, `${toolName}: ${text}`);
+	}
+});
+
 const suppression = {
 	content: [{ type: "text", text: "Search result suppressed by guard: unable to safely filter masked files." }],
 	details: { guard: { suppressed: true } },
