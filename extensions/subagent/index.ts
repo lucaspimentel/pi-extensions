@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message, Usage } from "@earendil-works/pi-ai";
@@ -35,6 +36,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
+	type JsonAgentSessionEvent,
 	type UsageRecord,
 	formatReadLineRange,
 	getAgentDir,
@@ -353,7 +355,9 @@ export function getFailureEvidence(result: SingleResult): string {
 	};
 
 	add("Error", result.errorMessage);
-	add("Signal", result.terminationSignal);
+	if (result.errorMessage?.trim() !== `Subagent terminated by signal ${result.terminationSignal}`) {
+		add("Signal", result.terminationSignal);
+	}
 	add("stderr", result.stderr);
 	add("Assistant output", getFinalOutput(result.messages));
 	return evidence.join("\n\n") || "(no output)";
@@ -694,10 +698,17 @@ async function writePromptToTempFile(agentName: string, prompt: string): Promise
 	return { dir: tmpDir, filePath };
 }
 
+/** True for Bun standalone virtual entry paths on POSIX (`/$bunfs/root/...`) and Windows (`B:/~BUN/root/...`). */
+export function isBunVirtualScript(scriptPath: string | undefined): boolean {
+	return (
+		scriptPath !== undefined &&
+		(scriptPath.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(scriptPath))
+	);
+}
+
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
-	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-	if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
+	if (currentScript && !isBunVirtualScript(currentScript) && fs.existsSync(currentScript)) {
 		return { command: process.execPath, args: [currentScript, ...args] };
 	}
 
@@ -992,7 +1003,7 @@ interface ProcessOutcome {
 }
 
 interface ChildKillController {
-	terminate(): void;
+	terminate(): boolean;
 	dispose(): void;
 }
 
@@ -1017,13 +1028,14 @@ function createChildKillController(proc: ChildProcess): ChildKillController {
 	proc.once("close", markExited);
 	return {
 		terminate() {
-			if (terminated || disposed || exited) return;
+			if (terminated || disposed || exited || proc.exitCode != null || proc.signalCode != null) return false;
+			if (!proc.kill("SIGTERM")) return false;
 			terminated = true;
-			proc.kill("SIGTERM");
 			escalation = setTimeout(() => {
 				escalation = undefined;
-				if (!exited) proc.kill("SIGKILL");
+				if (!disposed && !exited && proc.exitCode == null && proc.signalCode == null) proc.kill("SIGKILL");
 			}, CHILD_KILL_GRACE_MS);
+			return true;
 		},
 		dispose() {
 			if (disposed) return;
@@ -1125,13 +1137,25 @@ async function runSingleAgent(
 	let wasAborted = false;
 	let timedOut = false;
 
+	const abortBeforeSpawn = () => {
+		wasAborted = true;
+		currentResult.status = "aborted";
+		currentResult.terminationReason = "aborted";
+		currentResult.errorMessage = "Subagent was aborted";
+		return currentResult;
+	};
+
 	try {
+		if (signal?.aborted) return abortBeforeSpawn();
+
 		if (agent.systemPrompt.trim()) {
 			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
 			tmpPromptDir = tmp.dir;
 			tmpPromptPath = tmp.filePath;
 			args.push("--append-system-prompt", tmpPromptPath);
 		}
+
+		if (signal?.aborted) return abortBeforeSpawn();
 
 		args.push(child.promptMode === "verbatim" ? task : `Task: ${task}`);
 		// A dispatched child counts as running from this point, before its first
@@ -1145,13 +1169,6 @@ async function runSingleAgent(
 		// the ungated path: an unanswered snapshot plus silence on the load-time
 		// presence ping plus no guard-layout command registration. Anything else
 		// refuses instead of defaulting to an unguarded or default-profile run.
-		if (signal?.aborted) {
-			wasAborted = true;
-			currentResult.status = "aborted";
-			currentResult.terminationReason = "aborted";
-			currentResult.errorMessage = "Subagent was aborted";
-			return currentResult;
-		}
 		const bootstrapPath = bootstrapOverride ?? guard.bootstrapPath;
 		const snapshot = guard.snapshot(sessionCwd);
 		if (!snapshot.ok) {
@@ -1195,8 +1212,7 @@ async function runSingleAgent(
 			let killController: ChildKillController | undefined;
 
 			const killProc = () => {
-				wasAborted = true;
-				killController?.terminate();
+				if (killController?.terminate()) wasAborted = true;
 			};
 
 			const settle = (result: ProcessOutcome) => {
@@ -1229,64 +1245,76 @@ async function runSingleAgent(
 
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
-				let event: any;
+				let event: JsonAgentSessionEvent;
 				try {
-					event = JSON.parse(line);
+					event = JSON.parse(line) as JsonAgentSessionEvent;
 				} catch {
 					return;
 				}
 
-				if (event.type === "message_end" && event.message) {
-					const msg = event.message as Message;
-					currentResult.messages.push(msg);
+				if (event.type !== "message_end" || !event.message) return;
 
-					if (msg.role === "assistant") {
-						currentResult.usage.turns++;
-						const usage = msg.usage;
-						if (usage) {
-							currentResult.usage.input += usage.input || 0;
-							currentResult.usage.output += usage.output || 0;
-							currentResult.usage.cacheRead += usage.cacheRead || 0;
-							currentResult.usage.cacheWrite += usage.cacheWrite || 0;
-							currentResult.usage.cost += usage.cost?.total || 0;
-							currentResult.usage.contextTokens = usage.totalTokens || 0;
-							child.onUsage?.({
-								kind: "subagent",
-								...resolveUsageModel(msg, childSelection.model),
-								usage: normalizeUsage(usage),
-								note: agentName,
-							});
-						}
-						if (!currentResult.model && msg.model) {
-							currentResult.model = msg.model;
-							if (child.model === null || (child.model === undefined && !agent.model)) {
-								currentResult.modelInherited = true;
-							}
-						}
-						if (msg.stopReason) currentResult.stopReason = msg.stopReason;
-						if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
+				const eventMessage = event.message;
+				if (
+					eventMessage.role !== "user" &&
+					eventMessage.role !== "assistant" &&
+					eventMessage.role !== "toolResult"
+				) {
+					return;
+				}
+
+				const msg = eventMessage as Message;
+				currentResult.messages.push(msg);
+
+				if (msg.role === "assistant") {
+					currentResult.usage.turns++;
+					const usage = msg.usage;
+					if (usage) {
+						currentResult.usage.input += usage.input || 0;
+						currentResult.usage.output += usage.output || 0;
+						currentResult.usage.cacheRead += usage.cacheRead || 0;
+						currentResult.usage.cacheWrite += usage.cacheWrite || 0;
+						currentResult.usage.cost += usage.cost?.total || 0;
+						currentResult.usage.contextTokens = usage.totalTokens || 0;
+						child.onUsage?.({
+							kind: "subagent",
+							...resolveUsageModel(msg, childSelection.model),
+							usage: normalizeUsage(usage),
+							note: agentName,
+						});
 					}
-					emitUpdate();
+					if (!currentResult.model && msg.model) {
+						currentResult.model = msg.model;
+						if (child.model === null || (child.model === undefined && !agent.model)) {
+							currentResult.modelInherited = true;
+						}
+					}
+					if (msg.stopReason) currentResult.stopReason = msg.stopReason;
+					if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
 				}
-
-				if (event.type === "tool_result_end" && event.message) {
-					currentResult.messages.push(event.message as Message);
-					emitUpdate();
-				}
+				emitUpdate();
 			};
 
+			const stdoutDecoder = new StringDecoder("utf8");
+			const stderrDecoder = new StringDecoder("utf8");
+
 			proc.stdout?.on("data", (data) => {
-				buffer += data.toString();
-				const lines = buffer.split("\n");
+				// Decode across chunk boundaries so split multibyte UTF-8 characters are not corrupted.
+				const chunk = typeof data === "string" ? data : stdoutDecoder.write(data);
+				// Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
+				const lines = chunk.split("\n");
+				lines[0] = buffer + lines[0];
 				buffer = lines.pop() || "";
 				for (const line of lines) processLine(line);
 			});
 
 			proc.stderr?.on("data", (data) => {
-				currentResult.stderr += data.toString();
+				currentResult.stderr += typeof data === "string" ? data : stderrDecoder.write(data);
 			});
 
 			proc.on("close", (code, terminationSignal) => {
+				buffer += stdoutDecoder.end();
+				currentResult.stderr += stderrDecoder.end();
 				if (buffer.trim()) processLine(buffer);
 				settle({ code, signal: terminationSignal });
 			});
@@ -1303,8 +1331,7 @@ async function runSingleAgent(
 			if (child.timeoutMs !== undefined) {
 				timeoutTimer = setTimeout(() => {
 					timeoutTimer = undefined;
-					timedOut = true;
-					killController.terminate();
+					if (killController.terminate()) timedOut = true;
 				}, child.timeoutMs);
 			}
 		});
@@ -1326,8 +1353,14 @@ async function runSingleAgent(
 			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
 		} else if (outcome.signal) {
 			currentResult.status = "failed";
+			if (!currentResult.errorMessage && !currentResult.stderr.trim()) {
+				currentResult.errorMessage = `Subagent terminated by signal ${outcome.signal}`;
+			}
 		} else if (outcome.code !== 0) {
 			currentResult.status = "failed";
+			if (!currentResult.errorMessage && !currentResult.stderr.trim()) {
+				currentResult.errorMessage = `Subagent exited with code ${outcome.code}`;
+			}
 		} else if (currentResult.stopReason === "error") {
 			currentResult.status = "failed";
 		} else if (currentResult.stopReason === "aborted") {
@@ -2556,7 +2589,7 @@ export default function (pi: ExtensionAPI) {
 			const addDiagnostics = (container: Container, child: SingleResult) => {
 				if (isFailedResult(child) && child.errorMessage)
 					container.addChild(new Text(theme.fg("error", `Error: ${child.errorMessage}`), 0, 0));
-				if (child.terminationSignal)
+				if (child.terminationSignal && child.errorMessage?.trim() !== `Subagent terminated by signal ${child.terminationSignal}`)
 					container.addChild(new Text(theme.fg("error", `Signal: ${child.terminationSignal}`), 0, 0));
 				if (child.stderr.trim())
 					container.addChild(new Text(theme.fg("error", `stderr: ${boundedStderr(child.stderr.trim())}`), 0, 0));

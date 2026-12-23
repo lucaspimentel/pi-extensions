@@ -98,6 +98,8 @@ export interface SpawnMode {
 export interface CapturedChild extends EventEmitter {
 	stdout: EventEmitter;
 	stderr: EventEmitter;
+	exitCode: number | null;
+	signalCode: NodeJS.Signals | null;
 	/** Set on the first kill call, SIGTERM included, so escalation cannot use it. */
 	killed: boolean;
 	/** Every signal passed to `kill`, in order. */
@@ -159,6 +161,8 @@ function makeCapturedChild(): CapturedChild {
 	const child = new EventEmitter() as CapturedChild;
 	child.stdout = new EventEmitter();
 	child.stderr = new EventEmitter();
+	child.exitCode = null;
+	child.signalCode = null;
 	child.killed = false;
 	child.killedWith = [];
 	child.kill = (signal?: string) => {

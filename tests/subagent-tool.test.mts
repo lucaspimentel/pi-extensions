@@ -16,6 +16,7 @@ import { test } from "node:test";
 import {
 	getFailureEvidence,
 	getFailureSummary,
+	isBunVirtualScript,
 	setAgentListCwd,
 	setBootstrapPathOverride,
 	truncateModelOutput,
@@ -3476,6 +3477,301 @@ test("usage recording: records usage for failed and aborted children", async () 
 			assert.equal(h.recordedUsage.length, 1);
 		} finally {
 			abortMode.restore();
+		}
+	});
+});
+
+// ── Upstream robustness ports ─────────────────────────────────────────────────
+
+test("isBunVirtualScript detects POSIX and Windows Bun virtual entry paths", () => {
+	assert.equal(isBunVirtualScript("/$bunfs/root/pi"), true);
+	assert.equal(isBunVirtualScript("B:/~BUN/root/pi.js"), true);
+	assert.equal(isBunVirtualScript("C:\\~BUN\\root\\pi.js"), true);
+	assert.equal(isBunVirtualScript("b:\\~BUN/root\\cli.js"), true);
+	assert.equal(isBunVirtualScript("/usr/local/bin/pi"), false);
+	assert.equal(isBunVirtualScript("C:\\Users\\pi\\cli.js"), false);
+	assert.equal(isBunVirtualScript(""), false);
+	assert.equal(isBunVirtualScript(undefined), false);
+});
+
+test("incremental stdout line splitting handles chunked, empty, batched, and unterminated lines", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const line1 = `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "one" }] } })}`;
+		const line2 = `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "two" }] } })}`;
+		const line3 = `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "three" }] } })}`;
+		const line4 = `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "four" }] } })}`;
+
+		const mode = installControlledSpawn();
+		try {
+			const promise = runSubagent(h, cwd, { agent: "scout", task: "chunked" });
+			await waitFor(() => mode.spawns.length === 1);
+			const { stdout } = mode.spawns[0].child;
+
+			// Single JSON line split across 3+ chunks with an empty chunk mid-line.
+			stdout.emit("data", line1.slice(0, 15));
+			stdout.emit("data", "");
+			stdout.emit("data", line1.slice(15, 40));
+			stdout.emit("data", `${line1.slice(40)}\n`);
+
+			// One chunk containing two full lines plus a partial third.
+			stdout.emit("data", `${line2}\n${line3}\n${line4.slice(0, 20)}`);
+			stdout.emit("data", line4.slice(20));
+
+			// Unterminated final line flushed on close.
+			mode.spawns[0].child.emit("close", 0, null);
+			const res = await promise;
+			const texts = (res.details.results[0].messages as Array<{ content: Array<{ text: string }> }>).map(
+				(m) => m.content[0].text,
+			);
+			assert.deepEqual(texts, ["one", "two", "three", "four"]);
+			assert.equal(res.content[0].text, "four");
+		} finally {
+			mode.restore();
+		}
+	});
+});
+
+test("incremental stdout and stderr decoding preserves multibyte UTF-8 split across chunks", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const text = "hello 你好 🚀";
+		const line = `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } })}\n`;
+		const stdoutBuf = Buffer.from(line, "utf8");
+		// Split directly inside the 3-byte UTF-8 sequence for '你' and the 4-byte sequence for '🚀'.
+		const cjkSplit = stdoutBuf.indexOf(Buffer.from("你", "utf8")) + 1;
+		const emojiSplit = stdoutBuf.indexOf(Buffer.from("🚀", "utf8")) + 2;
+
+		const stderrBuf = Buffer.from(`err: ${text}`, "utf8");
+		const stderrSplit = stderrBuf.indexOf(Buffer.from("🚀", "utf8")) + 1;
+
+		const mode = installControlledSpawn();
+		try {
+			const promise = runSubagent(h, cwd, { agent: "scout", task: "utf8" });
+			await waitFor(() => mode.spawns.length === 1);
+			const { stdout, stderr } = mode.spawns[0].child;
+
+			stdout.emit("data", stdoutBuf.subarray(0, cjkSplit));
+			stdout.emit("data", stdoutBuf.subarray(cjkSplit, emojiSplit));
+			stdout.emit("data", stdoutBuf.subarray(emojiSplit));
+
+			stderr.emit("data", stderrBuf.subarray(0, stderrSplit));
+			stderr.emit("data", stderrBuf.subarray(stderrSplit));
+
+			mode.spawns[0].child.emit("close", 0, null);
+			const res = await promise;
+			const sr = res.details.results[0];
+			assert.equal(res.content[0].text, text);
+			assert.equal(sr.stderr, `err: ${text}`);
+		} finally {
+			mode.restore();
+		}
+	});
+});
+
+test("default errorMessage on silent exit/signal avoids masking stderr or duplicating Signal:", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const mode = installControlledSpawn();
+		try {
+			// Silent non-zero exit.
+			const p1 = runSubagent(h, cwd, { agent: "scout", task: "silent exit" });
+			await waitFor(() => mode.spawns.length === 1);
+			mode.spawns[0].child.emit("close", 2, null);
+			const r1 = await p1;
+			const sr1 = r1.details.results[0];
+			assert.equal(sr1.errorMessage, "Subagent exited with code 2");
+			assert.equal(getFailureEvidence(sr1), "Error: Subagent exited with code 2");
+			assert.equal(getFailureSummary(sr1), "Subagent exited with code 2");
+			assert.ok(r1.content[0].text.includes("Error: Subagent exited with code 2"), r1.content[0].text);
+
+			// Non-zero exit with stderr preserves stderr diagnosis without generic errorMessage.
+			const p2 = runSubagent(h, cwd, { agent: "scout", task: "stderr exit" });
+			await waitFor(() => mode.spawns.length === 2);
+			mode.spawns[1].child.stderr.emit("data", "real cause");
+			mode.spawns[1].child.emit("close", 1, null);
+			const r2 = await p2;
+			const sr2 = r2.details.results[0];
+			assert.equal(sr2.errorMessage, undefined);
+			assert.equal(getFailureSummary(sr2), "real cause");
+			assert.equal(getFailureEvidence(sr2), "stderr: real cause");
+
+			// Silent signal close sets default errorMessage and suppresses duplicate Signal: line.
+			const p3 = runSubagent(h, cwd, { agent: "scout", task: "silent signal" });
+			await waitFor(() => mode.spawns.length === 3);
+			mode.spawns[2].child.emit("close", null, "SIGKILL");
+			const r3 = await p3;
+			const sr3 = r3.details.results[0];
+			assert.equal(sr3.errorMessage, "Subagent terminated by signal SIGKILL");
+			assert.equal(getFailureEvidence(sr3), "Error: Subagent terminated by signal SIGKILL");
+			const rendered = renderPanel(h, r3, { expanded: true });
+			assert.ok(rendered.includes("[error]Error: Subagent terminated by signal SIGKILL"), rendered.join("\n"));
+			assert.ok(!rendered.some((line) => line.includes("[error]Signal: SIGKILL")), rendered.join("\n"));
+
+			// Existing assistant errorMessage is preserved on non-zero exit.
+			const p4 = runSubagent(h, cwd, { agent: "scout", task: "assistant err" });
+			await waitFor(() => mode.spawns.length === 4);
+			mode.spawns[3].child.stdout.emit(
+				"data",
+				`${JSON.stringify({
+					type: "message_end",
+					message: { role: "assistant", content: [], stopReason: "error", errorMessage: "rate limited" },
+				})}\n`,
+			);
+			mode.spawns[3].child.emit("close", 1, null);
+			const r4 = await p4;
+			assert.equal(r4.details.results[0].errorMessage, "rate limited");
+		} finally {
+			mode.restore();
+		}
+	});
+});
+
+test("pre-temp-file abort skips mkdtemp and post-mkdtemp abort cleans up temp dir", async (t) => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const mode = installControlledSpawn();
+		try {
+			// Pre-aborted signal against bundled scout (non-empty systemPrompt) never calls mkdtemp.
+			const mkdtempMock = t.mock.method(fs.promises, "mkdtemp");
+			const preAc = new AbortController();
+			preAc.abort();
+			const preRes = await h.tools
+				.get("subagent")!
+				.execute("tc-pre-abort", { agent: "scout", task: "never" }, preAc.signal, undefined, toolCtx(cwd));
+			assert.equal(mkdtempMock.mock.callCount(), 0);
+			assert.equal(mode.spawns.length, 0);
+			assert.equal(h.emitted.length, 0);
+			const preSr = preRes.details.results[0];
+			assert.equal(preSr.status, "aborted");
+			assert.equal(preSr.terminationReason, "aborted");
+			assert.equal(preSr.errorMessage, "Subagent was aborted");
+			assert.equal(preSr.exitCode, null);
+			mkdtempMock.mock.restore();
+
+			// Abort triggered during mkdtemp cleans up the created temp dir and never spawns.
+			const origMkdtemp = fs.promises.mkdtemp.bind(fs.promises);
+			const midAc = new AbortController();
+			let createdDir: string | undefined;
+			t.mock.method(fs.promises, "mkdtemp", async (prefix: string) => {
+				const dir = await origMkdtemp(prefix);
+				createdDir = dir;
+				midAc.abort();
+				return dir;
+			});
+			const midRes = await h.tools
+				.get("subagent")!
+				.execute("tc-mid-abort", { agent: "scout", task: "mid" }, midAc.signal, undefined, toolCtx(cwd));
+			assert.ok(createdDir, "mkdtemp should have been called");
+			assert.equal(fs.existsSync(createdDir!), false, "temp dir should be cleaned up in finally");
+			assert.equal(mode.spawns.length, 0);
+			assert.equal(h.emitted.length, 0);
+			const midSr = midRes.details.results[0];
+			assert.equal(midSr.status, "aborted");
+			assert.equal(midSr.terminationReason, "aborted");
+			assert.equal(midSr.errorMessage, "Subagent was aborted");
+		} finally {
+			mode.restore();
+		}
+	});
+});
+
+test("createChildKillController respects exitCode, signalCode, and failed SIGTERM", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const mode = installControlledSpawn();
+		try {
+			// Case 1: exitCode already set before abort.
+			const ac1 = new AbortController();
+			const p1 = h.tools.get("subagent")!.execute("tc-kill-exit", { agent: "scout", task: "t1" }, ac1.signal, undefined, toolCtx(cwd));
+			await waitFor(() => mode.spawns.length === 1);
+			const c1 = mode.spawns[0].child;
+			c1.exitCode = 0;
+			ac1.abort();
+			t.mock.timers.tick(KILL_GRACE_MS);
+			assert.deepEqual(c1.killedWith, []);
+			c1.emit("close", 0, null);
+			const r1 = await p1;
+			assert.equal(r1.details.results[0].status, "completed");
+			assert.equal(r1.details.results[0].terminationReason, undefined);
+
+			// Case 2: signalCode already set before abort.
+			const ac2 = new AbortController();
+			const p2 = h.tools.get("subagent")!.execute("tc-kill-sig", { agent: "scout", task: "t2" }, ac2.signal, undefined, toolCtx(cwd));
+			await waitFor(() => mode.spawns.length === 2);
+			const c2 = mode.spawns[1].child;
+			c2.signalCode = "SIGTERM";
+			ac2.abort();
+			t.mock.timers.tick(KILL_GRACE_MS);
+			assert.deepEqual(c2.killedWith, []);
+			c2.emit("close", null, "SIGTERM");
+			const r2 = await p2;
+			assert.equal(r2.details.results[0].status, "failed");
+			assert.equal(r2.details.results[0].terminationReason, undefined);
+
+			// Case 3: kill("SIGTERM") returns false -> does not schedule SIGKILL escalation.
+			const ac3 = new AbortController();
+			const p3 = h.tools.get("subagent")!.execute("tc-kill-false", { agent: "scout", task: "t3" }, ac3.signal, undefined, toolCtx(cwd));
+			await waitFor(() => mode.spawns.length === 3);
+			const c3 = mode.spawns[2].child;
+			c3.kill = (sig?: string) => {
+				if (sig) c3.killedWith.push(sig);
+				return false;
+			};
+			ac3.abort();
+			t.mock.timers.tick(KILL_GRACE_MS);
+			assert.deepEqual(c3.killedWith, ["SIGTERM"]);
+			c3.emit("close", 0, null);
+			const r3 = await p3;
+			assert.equal(r3.details.results[0].status, "completed");
+			assert.equal(r3.details.results[0].terminationReason, undefined);
+		} finally {
+			mode.restore();
+		}
+	});
+});
+
+test("processLine filters message_end to LLM roles, drops tool_result_end, and preserves earlier error state", async () => {
+	await withIsolatedAgents(async (cwd) => {
+		const h = makeHarness();
+		const mode = installControlledSpawn();
+		try {
+			const promise = runSubagent(h, cwd, { agent: "scout", task: "filter" });
+			await waitFor(() => mode.spawns.length === 1);
+			const { stdout } = mode.spawns[0].child;
+
+			const events = [
+				{ type: "message_end", message: { role: "user", content: [{ type: "text", text: "u" }] } },
+				{ type: "message_end", message: { role: "custom", customType: "note", content: "ignored" } },
+				{ type: "message_end", message: { role: "bashExecution", command: "ls", output: "ignored" } },
+				{ type: "tool_result_end", message: { role: "toolResult", toolCallId: "1", toolName: "read", content: [] } },
+				{
+					type: "message_end",
+					message: { role: "assistant", content: [], stopReason: "error", errorMessage: "first failure" },
+				},
+				{
+					type: "message_end",
+					message: { role: "toolResult", toolCallId: "1", toolName: "read", content: [{ type: "text", text: "tr" }] },
+				},
+				{
+					type: "message_end",
+					message: { role: "assistant", content: [{ type: "text", text: "follow-up" }] },
+				},
+			];
+			for (const ev of events) stdout.emit("data", `${JSON.stringify(ev)}\n`);
+			mode.spawns[0].child.emit("close", 0, null);
+
+			const res = await promise;
+			const sr = res.details.results[0];
+			assert.deepEqual(
+				(sr.messages as Array<{ role: string }>).map((m) => m.role),
+				["user", "assistant", "toolResult", "assistant"],
+			);
+			assert.equal(sr.stopReason, "error");
+			assert.equal(sr.errorMessage, "first failure");
+		} finally {
+			mode.restore();
 		}
 	});
 });

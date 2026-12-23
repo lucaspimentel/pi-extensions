@@ -18,11 +18,13 @@ where this fork diverges.
 - **Failure reporting**: a failed child reports every distinct diagnosis, labeled
   in the order `Error`, `Signal`, `stderr`, `Assistant output` and deduplicated,
   instead of only the first one that happens to be set, and a spawn failure
-  names the real error (`Failed to spawn subagent: <message>`). An expanded
-  result row prints the error, the termination signal, and at most the first
-  2 KiB of stderr; collapsed rows show a one-line failure summary, and the
-  tool details keep the full stderr. Parallel mode reports its tool result as an
-  error whenever any child failed (`isError`), instead of only when the call
+  names the real error (`Failed to spawn subagent: <message>`). A silent
+  non-zero exit or terminating signal (no `errorMessage` or `stderr`) fills in
+  a default `Subagent exited with code N` or `Subagent terminated by signal
+  <signal>` message. An expanded result row prints the error, the termination
+  signal (omitted when it repeats the error), and at most the first 2 KiB of
+  stderr; collapsed rows show a one-line failure summary, and the tool details
+  keep the full stderr. Parallel mode reports its tool result as an error whenever any child failed (`isError`), instead of only when the call
   itself could not run.
 - **Output limits**: single and chain model-visible text is capped at pi's read
   limits (2000 lines / 50 KB) with an omitted-bytes notice, and the untruncated
