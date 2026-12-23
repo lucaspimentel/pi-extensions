@@ -37,8 +37,8 @@
  *
  * A second /name-llm while a run is in flight is refused rather than racing
  * the first one on setSessionName, and a run is aborted via a generation
- * counter when the session is replaced (/new, /resume, /fork): see
- * idle-summary/index.ts for the full rationale.
+ * counter and an AbortSignal on session_shutdown when the session is replaced
+ * (/new, /resume, /fork): see idle-summary/index.ts for the full rationale.
  */
 
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -303,6 +303,8 @@ export const pinNote = (pin: PinInfo | undefined): string => {
 // Noop reason that means "no input yet" (as opposed to an internal skip like a
 // rename during generation); /name-llm phrases it differently.
 const NOOP_NO_CONVERSATION = "no conversation to summarize yet";
+// Emitted after session_shutdown, when the command ctx is already stale.
+const NOOP_SESSION_REPLACED = "session replaced during generation";
 
 /** Collapse whitespace and cap a failure reason for a user-facing toast. */
 const clampReason = (reason: string): string => {
@@ -328,6 +330,7 @@ export default function (pi: ExtensionAPI) {
 	// rather than racing the first one on setSessionName. Cleared on
 	// session_start so a replacement session cannot inherit the entry.
 	const titleRunsInFlight = new Set<string>();
+	const activeControllers = new Set<AbortController>();
 	// Once-per-session dedupe for the pin diagnostics (an unusable pin, or a
 	// pin file that cannot be read); reset on every session_start.
 	const pinNotifier = createIgnoredPinNotifier();
@@ -355,7 +358,7 @@ export default function (pi: ExtensionAPI) {
 		),
 	});
 
-	async function generateTitle(ctx: ExtensionContext, prompt: string): Promise<TitleGeneration> {
+	async function generateTitle(ctx: ExtensionContext, prompt: string, signal: AbortSignal): Promise<TitleGeneration> {
 		const read = readModelPin(configPath());
 		const resolved = resolveModel(read.ref, ctx.model, ctx.modelRegistry);
 		const model = resolved.model;
@@ -384,7 +387,7 @@ export default function (pi: ExtensionAPI) {
 						},
 					],
 				},
-				{ maxTokens: MAX_TOKENS },
+				{ maxTokens: MAX_TOKENS, signal },
 			).result();
 		} catch (err) {
 			return { ok: false, reason: clampReason(err instanceof Error ? err.message : String(err)), pin };
@@ -429,8 +432,17 @@ export default function (pi: ExtensionAPI) {
 
 		const runGeneration = generation;
 		const before = snapshotName(ctx);
-		const generated = await generateTitle(ctx, prompt);
-		if (generation !== runGeneration) return { status: "noop", reason: "session replaced during generation" };
+		const controller = new AbortController();
+		activeControllers.add(controller);
+		let generated: TitleGeneration;
+		try {
+			generated = await generateTitle(ctx, prompt, controller.signal);
+		} finally {
+			activeControllers.delete(controller);
+		}
+		if (generation !== runGeneration || controller.signal.aborted) {
+			return { status: "noop", reason: NOOP_SESSION_REPLACED };
+		}
 		// A rename that landed while the model call was in flight wins over the
 		// generated title, whether it came through the live manager (a /name in
 		// this process) or only through the session file (session selector, a
@@ -551,6 +563,9 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify(`Title unchanged: ${outcome.title}${note}`, "info");
 						break;
 					case "noop": {
+						// After session_shutdown the command ctx is stale; stay silent
+						// instead of calling notify on it.
+						if (outcome.reason === NOOP_SESSION_REPLACED) break;
 						// "Nothing to title yet" only fits missing input; internal
 						// skips (a rename during generation, a stale runner) get a
 						// neutral prefix.
@@ -582,5 +597,8 @@ export default function (pi: ExtensionAPI) {
 		// Emitted before the runner is invalidated, so an in-flight title run
 		// can observe the bump after its model await and bail.
 		generation++;
+		const controllers = [...activeControllers];
+		activeControllers.clear();
+		for (const controller of controllers) controller.abort();
 	});
 }

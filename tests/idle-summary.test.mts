@@ -17,6 +17,7 @@
 // /idle-summary model clear, and the picker write/cancel/error paths.
 //
 // Run: node tests/idle-summary.test.mts
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,6 +49,7 @@ let selectCalls = 0;
 let selectItems: string[][] = [];
 let selectAnswer: string | undefined;
 let streamModels: any[] = [];
+let streamCalls: Array<{ model: any; context: any; options: any }> = [];
 
 const pi: any = {
 	on(event: string, handler: any) {
@@ -133,18 +135,22 @@ function makeCtx(overrides: Partial<any> = {}): any {
 		signal: new AbortController().signal,
 		sessionManager: {
 			// A non-empty conversation so buildConversationText returns content.
-			getBranch: () => [
-				{ type: "message", message: { role: "user", content: "hello" } },
-			],
+			buildSessionProjection: () => ({
+				entries: [],
+				messages: [{ role: "user", content: "hello", timestamp: 0 }],
+				thinkingLevel: "off",
+				model: null,
+			}),
 		},
 		modelRegistry: {
 			getAvailable: () => pool,
 			hasConfiguredAuth: () => true,
 			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
-			// streamSimple(model, { messages }).result() is the call shape the
-			// extension uses (since bcf1d8f); every call awaits the same deferred.
-			streamSimple: (model: any) => {
+			// streamSimple(model, { messages }, options).result() is the call shape
+			// the extension uses; every call awaits the same deferred.
+			streamSimple: (model: any, context: any, options: any) => {
 				streamModels.push(model);
+				streamCalls.push({ model, context, options });
 				return { result: async () => completePromise };
 			},
 		},
@@ -173,6 +179,7 @@ function resetScenario() {
 	selectItems = [];
 	selectAnswer = undefined;
 	streamModels = [];
+	streamCalls = [];
 	completePromise = new Promise<any>((r) => {
 		resolveComplete = r;
 	});
@@ -333,6 +340,9 @@ async function main() {
 
 	await testModelPin();
 	console.log("  ✓ idle-summary model pin: resolution, notices, clear, picker");
+
+	await testProjectionAndAbort();
+	console.log("  ✓ idle-summary projection, options, aborts, overlapping runs");
 }
 
 const resolved = (text: string) => resolveComplete({ content: [{ type: "text", text }] });
@@ -447,6 +457,277 @@ async function testModelPin() {
 	assert.ok(!notifyCalls.some((n) => n.message.startsWith("Summary model set to")), "no success after a failed write");
 	setConfig(undefined);
 	assert.equal(existsSync(configFile), false);
+}
+
+async function testProjectionAndAbort() {
+	const makeAssistant = (text: string, toolCall?: { name: string; arguments: Record<string, unknown> }) => ({
+		role: "assistant" as const,
+		content: [
+			{ type: "text" as const, text },
+			...(toolCall ? [{ type: "toolCall" as const, id: "call-1", name: toolCall.name, arguments: toolCall.arguments }] : []),
+		],
+		api: "openai-responses" as const,
+		provider: "openai",
+		model: "gpt-5.6-luna",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: toolCall ? ("toolUse" as const) : ("stop" as const),
+		timestamp: Date.now(),
+	});
+
+	// 1. Projection & formatting via real SessionManager.inMemory().
+	resetScenario();
+	const sm = SessionManager.inMemory();
+	sm.appendMessage({ role: "user", content: "pre-compaction secret", timestamp: 1 });
+	const keptId = sm.appendMessage({ role: "user", content: "kept user message", timestamp: 2 });
+	sm.appendMessage(makeAssistant("kept assistant reply", { name: "read", arguments: { path: "foo.ts" } }));
+	sm.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "read",
+		content: [{ type: "text", text: "tool result body" }],
+		isError: false,
+		timestamp: 3,
+	});
+	sm.appendCompaction("compacted work summary", keptId, 500);
+	const omitId = sm.appendMessage({ role: "user", content: "omitted user text", timestamp: 4 });
+	sm.appendContextEdit(omitId, null);
+	const editId = sm.appendMessage({ role: "user", content: "original pre-edit text", timestamp: 5 });
+	sm.appendContextEdit(editId, { content: "replaced user text" });
+	sm.appendCustomMessageEntry("idle-summary", "old idle summary", true);
+	sm.appendMessage({
+		role: "bashExecution",
+		command: "echo hi",
+		output: "bash output secret",
+		exitCode: 0,
+		cancelled: false,
+		truncated: false,
+		timestamp: 6,
+	} as any);
+
+	const projRun = commands["idle-summary"].handler("", makeCtx({ sessionManager: sm }));
+	// 2. Assert streamSimple options while in flight.
+	assert.equal(streamCalls.length, 1);
+	assert.equal(streamCalls[0].options.maxTokens, 2048);
+	assert.ok(streamCalls[0].options.signal instanceof AbortSignal);
+	assert.equal(streamCalls[0].options.signal.aborted, false);
+	assert.equal(streamCalls[0].options.reasoning, undefined);
+	resolved("projection summary");
+	await projRun;
+
+	const promptText = streamCalls[0].context.messages[0].content[0].text as string;
+	assert.ok(promptText.includes("Compaction summary: compacted work summary"));
+	assert.ok(promptText.includes("User: kept user message"));
+	assert.ok(promptText.includes("Assistant: kept assistant reply"));
+	assert.ok(promptText.includes('Tool read called with args {"path":"foo.ts"}'));
+	assert.ok(promptText.includes("User: replaced user text"));
+	assert.ok(!promptText.includes("pre-compaction secret"));
+	assert.ok(!promptText.includes("omitted user text"));
+	assert.ok(!promptText.includes("original pre-edit text"));
+	assert.ok(!promptText.includes("old idle summary"));
+	assert.ok(!promptText.includes("bash output secret"));
+	assert.ok(!promptText.includes("tool result body"));
+
+	// Branch summary via SessionManager.inMemory() + branchWithSummary.
+	resetScenario();
+	const branchSm = SessionManager.inMemory();
+	const parentId = branchSm.appendMessage({ role: "user", content: "root prompt", timestamp: 1 });
+	branchSm.appendMessage({ role: "user", content: "spike branch detail", timestamp: 2 });
+	branchSm.branchWithSummary(parentId, "returned from spike branch");
+	const branchRun = commands["idle-summary"].handler("", makeCtx({ sessionManager: branchSm }));
+	resolved("branch summary");
+	await branchRun;
+	const branchPrompt = streamCalls[0].context.messages[0].content[0].text as string;
+	assert.ok(branchPrompt.includes("Branch summary: returned from spike branch"));
+
+	// Empty/whitespace-only summaries + custom/bashExecution bail silently.
+	resetScenario();
+	const emptySm = {
+		buildSessionProjection: () => ({
+			entries: [],
+			messages: [
+				{ role: "compactionSummary", summary: "   \n  ", tokensBefore: 0, timestamp: 1 },
+				{ role: "branchSummary", summary: "\t", fromId: "x", timestamp: 2 },
+				{ role: "custom", customType: "idle-summary", content: "ignore me", display: true, timestamp: 3 },
+				{ role: "bashExecution", command: "ls", output: "ignore me", exitCode: 0, cancelled: false, truncated: false, timestamp: 4 },
+				{ role: "system", content: "ignore system", timestamp: 5 },
+			],
+			thinkingLevel: "off",
+			model: null,
+		}),
+	};
+	await commands["idle-summary"].handler("", makeCtx({ sessionManager: emptySm }));
+	assert.equal(streamCalls.length, 0);
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// 3. session_shutdown abort handling: reject path.
+	resetScenario();
+	let capturedSignal!: AbortSignal;
+	const rejectOnAbortCtx = makeCtx({
+		modelRegistry: {
+			getAvailable: () => pool,
+			hasConfiguredAuth: () => true,
+			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
+			streamSimple: (_model: any, _context: any, options: any) => {
+				capturedSignal = options.signal;
+				return {
+					result: () =>
+						new Promise((_resolve, reject) => {
+							options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+						}),
+				};
+			},
+		},
+	});
+	const shutdownReject = commands["idle-summary"].handler("", rejectOnAbortCtx);
+	handlers.session_shutdown({}, makeCtx());
+	stale = true;
+	await shutdownReject;
+	assert.equal(capturedSignal.aborted, true);
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// session_shutdown abort handling: resolve with stopReason: "aborted".
+	resetScenario();
+	const resolveOnAbortCtx = makeCtx({
+		modelRegistry: {
+			getAvailable: () => pool,
+			hasConfiguredAuth: () => true,
+			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
+			streamSimple: (_model: any, _context: any, options: any) => {
+				capturedSignal = options.signal;
+				return {
+					result: () =>
+						new Promise((resolve) => {
+							options.signal.addEventListener(
+								"abort",
+								() => resolve({ content: [], stopReason: "aborted" }),
+								{ once: true },
+							);
+						}),
+				};
+			},
+		},
+	});
+	const shutdownResolve = commands["idle-summary"].handler("", resolveOnAbortCtx);
+	handlers.session_shutdown({}, makeCtx());
+	stale = true;
+	await shutdownResolve;
+	assert.equal(capturedSignal.aborted, true);
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// 4. agent_start abort handling: reject path.
+	resetScenario();
+	const agentStartReject = commands["idle-summary"].handler("", rejectOnAbortCtx);
+	handlers.agent_start({}, makeCtx());
+	await agentStartReject;
+	assert.equal(capturedSignal.aborted, true);
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// agent_start abort handling: late text resolution path.
+	resetScenario();
+	let resolveLate!: (v: any) => void;
+	const lateCtx = makeCtx({
+		modelRegistry: {
+			getAvailable: () => pool,
+			hasConfiguredAuth: () => true,
+			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
+			streamSimple: (_model: any, _context: any, options: any) => {
+				capturedSignal = options.signal;
+				return {
+					result: () => new Promise((r) => { resolveLate = r; }),
+				};
+			},
+		},
+	});
+	const agentStartLate = commands["idle-summary"].handler("", lateCtx);
+	handlers.agent_start({}, makeCtx());
+	assert.equal(capturedSignal.aborted, true);
+	resolveLate({ content: [{ type: "text", text: "late agent_start summary" }] });
+	await agentStartLate;
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// 5. Overlapping runs and finally ownership.
+	resetScenario();
+	const deferreds: Array<{ signal: AbortSignal; resolve: (v: any) => void }> = [];
+	const overlapCtx = makeCtx({
+		modelRegistry: {
+			getAvailable: () => pool,
+			hasConfiguredAuth: () => true,
+			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
+			streamSimple: (_model: any, _context: any, options: any) => ({
+				result: () =>
+					new Promise((resolve) => {
+						deferreds.push({ signal: options.signal, resolve });
+					}),
+			}),
+		},
+	});
+	const run1 = commands["idle-summary"].handler("", overlapCtx);
+	const run2 = commands["idle-summary"].handler("", overlapCtx);
+	assert.equal(deferreds.length, 2);
+	assert.equal(deferreds[0].signal.aborted, true);
+	assert.equal(deferreds[1].signal.aborted, false);
+
+	// Settle run 1 first so its finally executes while run 2 is active.
+	deferreds[0].resolve({ content: [{ type: "text", text: "stale run 1" }] });
+	await run1;
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// agent_start must still abort run 2 (run 1's finally must not clear it).
+	handlers.agent_start({}, makeCtx());
+	assert.equal(deferreds[1].signal.aborted, true);
+	deferreds[1].resolve({ content: [{ type: "text", text: "aborted run 2" }] });
+	await run2;
+	assert.equal(sendMessageCalls.length, 0);
+	assert.equal(notifyCalls.length, 0);
+
+	// Early-bail invocations must NOT abort an active run.
+	resetScenario();
+	const activeDeferreds: Array<{ signal: AbortSignal; resolve: (v: any) => void }> = [];
+	const activeCtx = makeCtx({
+		modelRegistry: {
+			getAvailable: () => pool,
+			hasConfiguredAuth: () => true,
+			find: (provider: string, id: string) => pool.find((m) => m.provider === provider && m.id === id),
+			streamSimple: (_model: any, _context: any, options: any) => ({
+				result: () =>
+					new Promise((resolve) => {
+						activeDeferreds.push({ signal: options.signal, resolve });
+					}),
+			}),
+		},
+	});
+	const activeRun = commands["idle-summary"].handler("", activeCtx);
+	assert.equal(activeDeferreds.length, 1);
+	await commands["idle-summary"].handler("", makeCtx({
+		sessionManager: {
+			buildSessionProjection: () => ({ entries: [], messages: [], thinkingLevel: "off", model: null }),
+		},
+	}));
+	await commands["idle-summary"].handler("", makeCtx({ model: undefined }));
+	await commands["idle-summary"].handler("", makeCtx({
+		modelRegistry: {
+			...activeCtx.modelRegistry,
+			hasConfiguredAuth: () => false,
+		},
+	}));
+	assert.equal(activeDeferreds[0].signal.aborted, false);
+	activeDeferreds[0].resolve({ content: [{ type: "text", text: "still completed" }] });
+	await activeRun;
+	assert.equal(sendMessageCalls.length, 1);
+	assert.equal(sendMessageCalls[0].content, "still completed");
 }
 
 main().catch((err) => {

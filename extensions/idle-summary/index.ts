@@ -17,6 +17,7 @@
  * cannot be used is reported once per session at session_start.
  */
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
@@ -47,18 +48,12 @@ type ContentBlock = {
 	arguments?: Record<string, unknown>;
 };
 
-type SessionEntry = {
-	type: string;
-	message?: {
-		role?: string;
-		content?: unknown;
-	};
-};
-
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const CUSTOM_TYPE = "idle-summary";
 const CONFIG_FILE = "idle-summary.json";
+// Reasoning and the answer share max_tokens on openai-completions providers.
+const MAX_TOKENS = 2048;
 
 // ── Config persistence ──────────────────────────────────────────────────────
 // The user's summary model pin and idle timeout live in the global agent dir
@@ -122,25 +117,37 @@ const extractToolCallLines = (content: unknown): string[] => {
 	return calls;
 };
 
-const buildConversationText = (entries: SessionEntry[]): string => {
+const buildConversationText = (messages: readonly AgentMessage[]): string => {
 	const sections: string[] = [];
 
-	for (const entry of entries) {
-		if (entry.type !== "message" || !entry.message?.role) continue;
-
-		const { role, content } = entry.message;
-		const isUser = role === "user";
-		const isAssistant = role === "assistant";
-		if (!isUser && !isAssistant) continue;
-
-		const lines: string[] = [];
-		const textParts = extractTextParts(content);
-		if (textParts.length > 0) {
-			const text = textParts.join("\n").trim();
-			if (text) lines.push(`${isUser ? "User" : "Assistant"}: ${text}`);
+	for (const message of messages) {
+		switch (message.role) {
+			case "user": {
+				const text = extractTextParts(message.content).join("\n").trim();
+				if (text) sections.push(`User: ${text}`);
+				break;
+			}
+			case "assistant": {
+				const lines: string[] = [];
+				const text = extractTextParts(message.content).join("\n").trim();
+				if (text) lines.push(`Assistant: ${text}`);
+				lines.push(...extractToolCallLines(message.content));
+				if (lines.length > 0) sections.push(lines.join("\n"));
+				break;
+			}
+			case "compactionSummary": {
+				const summary = typeof message.summary === "string" ? message.summary.trim() : "";
+				if (summary) sections.push(`Compaction summary: ${summary}`);
+				break;
+			}
+			case "branchSummary": {
+				const summary = typeof message.summary === "string" ? message.summary.trim() : "";
+				if (summary) sections.push(`Branch summary: ${summary}`);
+				break;
+			}
+			default:
+				break;
 		}
-		if (isAssistant) lines.push(...extractToolCallLines(content));
-		if (lines.length > 0) sections.push(lines.join("\n"));
 	}
 
 	return sections.join("\n\n");
@@ -161,6 +168,7 @@ const buildSummaryPrompt = (conversationText: string): string =>
 
 export default function (pi: ExtensionAPI) {
 	let idleTimer: ReturnType<typeof setTimeout> | null = null;
+	let activeController: AbortController | null = null;
 	// Set on the first arming that observes an invalid `timeoutMinutes` config
 	// value, so the warning shows once instead of on every agent_end.
 	let warnedInvalidTimeout = false;
@@ -181,6 +189,14 @@ export default function (pi: ExtensionAPI) {
 		if (idleTimer) {
 			clearTimeout(idleTimer);
 			idleTimer = null;
+		}
+	}
+
+	function abortActiveSummary() {
+		if (activeController) {
+			const controller = activeController;
+			activeController = null;
+			controller.abort();
 		}
 	}
 
@@ -209,8 +225,7 @@ export default function (pi: ExtensionAPI) {
 
 	async function generateAndShowSummary(ctx: ExtensionContext) {
 		const runGeneration = generation;
-		const branch = ctx.sessionManager.getBranch();
-		const conversationText = buildConversationText(branch as SessionEntry[]);
+		const conversationText = buildConversationText(ctx.sessionManager.buildSessionProjection().messages);
 		if (!conversationText.trim()) return;
 
 		const messages = [
@@ -229,10 +244,20 @@ export default function (pi: ExtensionAPI) {
 		if (!usedModel) return; // No model selected: bail silently
 		if (!resolved.pinned && !ctx.modelRegistry.hasConfiguredAuth(usedModel)) return; // No auth: bail silently
 
+		abortActiveSummary();
+		const controller = new AbortController();
+		activeController = controller;
+
 		let lastError: string | undefined;
 		let summary: string | undefined;
 		try {
-			const response = await ctx.modelRegistry.streamSimple(usedModel, { messages }).result();
+			// Do not pass reasoning here: omitting it disables thinking on
+			// Anthropic's streamSimple, while passing "off" enables high-effort thinking.
+			const response = await ctx.modelRegistry.streamSimple(
+				usedModel,
+				{ messages },
+				{ maxTokens: MAX_TOKENS, signal: controller.signal },
+			).result();
 			summary = response.content
 				.filter((c): c is { type: "text"; text: string } => c.type === "text")
 				.map((c) => c.text)
@@ -241,6 +266,8 @@ export default function (pi: ExtensionAPI) {
 			if (!summary) lastError = response.errorMessage;
 		} catch (e) {
 			lastError = e instanceof Error ? e.message : String(e);
+		} finally {
+			if (activeController === controller) activeController = null;
 		}
 
 		// The model await above can take several seconds. If a /reload or session
@@ -249,7 +276,7 @@ export default function (pi: ExtensionAPI) {
 		// belongs to a now-dead session, so bail silently before touching the stale
 		// ctx/pi (which would throw and, on the /idle-summary command path, propagate as a
 		// "command:idle-summary" error after the reload/replacement finishes).
-		if (generation !== runGeneration) return;
+		if (generation !== runGeneration || controller.signal.aborted) return;
 
 		if (!summary) {
 			// The model failed. Surface it instead of bailing silently so the
@@ -319,6 +346,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_start", () => {
 		clearIdleTimer();
+		abortActiveSummary();
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
@@ -427,5 +455,6 @@ export default function (pi: ExtensionAPI) {
 		// generateAndShowSummary can observe the bump after its model await.
 		generation++;
 		clearIdleTimer();
+		abortActiveSummary();
 	});
 }

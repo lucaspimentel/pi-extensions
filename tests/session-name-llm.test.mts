@@ -510,6 +510,8 @@ async function waitFor(fn: () => boolean, ms = 2000): Promise<void> {
 	assert.equal(optionCalls.length, 1, "the command must make exactly one model call");
 	assert.equal(optionCalls[0].maxTokens, 2048, "the cap must leave room for reasoning + answer");
 	assert.equal(optionCalls[0].reasoning, undefined, "no reasoning option must be passed");
+	assert.ok(optionCalls[0].signal instanceof AbortSignal, "an AbortSignal must be passed");
+	assert.equal(optionCalls[0].signal.aborted, false, "the signal must not be aborted during the call");
 	assert.equal(pi.name(), "t");
 }
 
@@ -631,13 +633,15 @@ async function waitFor(fn: () => boolean, ms = 2000): Promise<void> {
 	rmSync(dir, { recursive: true, force: true });
 }
 
-// 14. A run that outlives its session is discarded: /new, /resume or /fork
-// bumps the generation counter and the title is never written.
+// 14. A run that outlives its session is discarded silently: /new, /resume or
+// /fork bumps the generation counter and the title is never written, and the
+// stale command ctx is never notified.
 {
 	const pi = makePi("before shutdown");
 	const { commands, handlers } = load(pi);
 	let release!: () => void;
 	const gate = new Promise<void>((r) => { release = r; });
+	let shutDown = false;
 	const ctx = makeCtx({
 		complete: async () => {
 			await gate;
@@ -645,14 +649,119 @@ async function waitFor(fn: () => boolean, ms = 2000): Promise<void> {
 		},
 		entries: [msgEntry("user", "recent")],
 	});
+	const origNotify = ctx.ui.notify;
+	ctx.ui.notify = (msg: string, level?: string) => {
+		if (shutDown) throw new Error("stale ctx notify");
+		origNotify(msg, level);
+	};
 	const run = commands["name-llm"].handler("", ctx);
 	await waitFor(() => true);
 	await handlers.session_shutdown({}, makeCtx());
+	shutDown = true;
 	release();
 	await run;
 	assert.equal(pi.name(), "before shutdown", "a stale run must not write");
 	assert.equal(pi.setCallCount(), 0);
-	assert.ok(toastWith(ctx, "session replaced during generation."));
+	assert.equal(ctx.notifies.length, 0);
+}
+
+// 14a. session_shutdown aborts an in-flight title stream (reject path) and
+// stays silent without calling notify on the stale ctx.
+{
+	const pi = makePi("before shutdown");
+	const { commands, handlers } = load(pi);
+	let capturedSignal: AbortSignal | undefined;
+	let shutDown = false;
+	const ctx = makeCtx({
+		complete: (_model, _context, options) => {
+			capturedSignal = options?.signal;
+			return new Promise((_resolve, reject) => {
+				options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		},
+		entries: [msgEntry("user", "recent")],
+	});
+	const origNotify = ctx.ui.notify;
+	ctx.ui.notify = (msg: string, level?: string) => {
+		if (shutDown) throw new Error("stale ctx notify");
+		origNotify(msg, level);
+	};
+	const run = commands["name-llm"].handler("", ctx);
+	await waitFor(() => capturedSignal !== undefined);
+	shutDown = true;
+	await handlers.session_shutdown({}, makeCtx());
+	assert.equal(capturedSignal?.aborted, true, "session_shutdown must abort the in-flight signal");
+	await run;
+	assert.equal(pi.name(), "before shutdown");
+	assert.equal(pi.setCallCount(), 0);
+	assert.equal(ctx.notifies.length, 0);
+}
+
+// 14b. session_shutdown aborts an in-flight title stream (resolve with
+// stopReason: "aborted" / empty content) and stays silent without notifying
+// the stale ctx.
+{
+	const pi = makePi("before shutdown");
+	const { commands, handlers } = load(pi);
+	let capturedSignal: AbortSignal | undefined;
+	let shutDown = false;
+	const ctx = makeCtx({
+		complete: (_model, _context, options) => {
+			capturedSignal = options?.signal;
+			return new Promise((resolve) => {
+				options?.signal?.addEventListener(
+					"abort",
+					() => resolve({ content: [], stopReason: "aborted" }),
+					{ once: true },
+				);
+			});
+		},
+		entries: [msgEntry("user", "recent")],
+	});
+	const origNotify = ctx.ui.notify;
+	ctx.ui.notify = (msg: string, level?: string) => {
+		if (shutDown) throw new Error("stale ctx notify");
+		origNotify(msg, level);
+	};
+	const run = commands["name-llm"].handler("", ctx);
+	await waitFor(() => capturedSignal !== undefined);
+	shutDown = true;
+	await handlers.session_shutdown({}, makeCtx());
+	assert.equal(capturedSignal?.aborted, true, "session_shutdown must abort the in-flight signal");
+	await run;
+	assert.equal(pi.name(), "before shutdown");
+	assert.equal(pi.setCallCount(), 0);
+	assert.equal(ctx.notifies.length, 0);
+}
+
+// 14c. Context source stays getBranch() so early prompts survive compaction.
+{
+	const pi = makePi();
+	const { commands } = load(pi);
+	const sent: any[] = [];
+	const ctx = makeCtx({
+		complete: async (_model, context) => {
+			sent.push(context);
+			return textResponse("Kept anchor title");
+		},
+	});
+	ctx.sessionManager = {
+		getSessionId: () => "s-branch",
+		getBranch: () => [
+			msgEntry("user", "initial theme anchor prompt"),
+			{ type: "compaction", summary: "compacted earlier turns" },
+			msgEntry("user", "later follow-up"),
+		],
+		getSessionFile: () => undefined,
+		buildSessionProjection: () => {
+			throw new Error("must not call buildSessionProjection");
+		},
+	};
+	await commands["name-llm"].handler("", ctx);
+	assert.equal(pi.name(), "Kept anchor title");
+	const prompt = JSON.stringify(sent[0]);
+	assert.ok(prompt.includes("<original_requests>"));
+	assert.ok(prompt.includes("initial theme anchor prompt"));
 }
 
 // 15. An unauthed (or absent) model is a reported failure, not a fallback name.
